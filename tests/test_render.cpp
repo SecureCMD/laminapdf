@@ -7790,3 +7790,104 @@ TEST_CASE("render: fills of very many needles draw their union") {
         CHECK(std::abs(gray(a.at(40, 60)) - gray(b.at(40, 60))) <= 12);
     }
 }
+
+namespace leyenda {
+extern int g_parLexMode;
+extern int g_parInterpMode;
+extern uint32_t g_parInterpOps;
+}  // namespace leyenda
+
+TEST_CASE("render: clips above a soft mask pushed by the segments' threads give the page they give without them") {
+    // Masks set, replaced and ended under one to three clips, painted with and without a fill, with q ... Q and
+    // plain shapes between them, and long paths as clips: segments may start and end anywhere.
+    std::string s;
+    unsigned seed = 7;
+    const auto r = [&seed](unsigned n) { return (seed = seed * 1103515245u + 12345u) / 65536u % n; };
+    const auto num = [&](unsigned n) { return std::to_string(r(n)) + " "; };
+    const auto fills = [&](unsigned n) {
+        std::string f = "0." + num(9) + "0." + num(9) + "0." + num(9) + "rg\n";
+        for (unsigned k = r(n); k > 0; --k) f += num(95) + num(95) + "6 6 re f\n";
+        // Translucent, filled and stroked at once: its segment is run again by the page's thread.
+        if (r(24) == 0) f += "q /T gs 2 w " + num(60) + num(60) + "35 35 re B Q\n";
+        return f;
+    };
+    const auto clip = [&]() -> std::string {
+        switch (r(4)) {
+            case 0: return num(50) + num(50) + "60 45 re W n\n";
+            case 1: return num(50) + num(50) + "45 60 re W* f\n";
+            case 2: return num(60) + num(60) + "m 95 " + num(99) + "l " + num(99) + "98 l h W n\n";
+            default: {
+                std::string p = "0 0 m\n";
+                for (int k = 0; k < 40; ++k) p += std::to_string(k * 2) + " " + std::to_string(60 + int(r(40))) + " l\n";
+                return p + "100 0 l h W n\n";
+            }
+        }
+    };
+    for (int i = 0; i < 150; ++i) {
+        s += "q /M gs\n";
+        for (unsigned k = 1 + r(3); k > 0; --k) s += clip() + fills(6);
+        if (r(2)) s += "q " + clip() + fills(5) + "Q\n";
+        if (r(2)) s += clip() + fills(3);  // in the place of the one just ended
+        if (r(3) == 0) s += "q /L gs " + clip() + fills(9) + "0 0 100 100 re f Q\n" + fills(4);
+        if (r(2)) s += "/L gs " + fills(7) + "0 0 100 100 re f\n";
+        s += r(3) ? "/N gs " : "BT /N gs ET ";  // inside a text object no segment can end
+        s += fills(8) + "0 0 100 100 re f Q\n" + fills(12);
+    }
+    const auto mask = [](const char* gray) {
+        const std::string g = std::string(gray) + " g 0 0 100 100 re f";
+        return "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> /Length " +
+               std::to_string(g.size()) + " >>\nstream\n" + g + "\nendstream";
+    };
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << /M << /SMask << /S "
+          "/Luminosity /G 5 0 R >> >> /L << /SMask << /S /Luminosity /G 6 0 R >> >> /N << /SMask /None >> /T << /ca 0.6 /CA 0.7 >> "
+          ">> >> >>");
+    b.add("<< /Length " + std::to_string(s.size()) + " >>\nstream\n" + s + "\nendstream");
+    b.add(mask("0.7"));
+    b.add(mask("0.4"));
+    const std::string pdf = b.build();
+    // What the page's list draws, whatever the places its geometry is kept at.
+    const auto listOf = [](const Rendered& x) {
+        std::string t;
+        const DL& d = x.pd.dls[0];
+        for (const Cmd& c : d.cmds) {
+            t += char(c.op), t += char(c.flags);
+            t.append(reinterpret_cast<const char*>(c.bb), sizeof c.bb);
+            if (c.op != Op::Path && c.op != Op::ClipPush) continue;
+            t.append(reinterpret_cast<const char*>(d.verbs.data()) + c.a, c.b);
+            size_t np = 0;
+            for (uint32_t k = 0; k < c.b; ++k) {
+                const Verb v = Verb(d.verbs[c.a + k]);
+                np += v == Verb::Close ? 0 : v == Verb::Cubic ? 3 : 1;
+            }
+            t.append(reinterpret_cast<const char*>(d.pts.data() + 2 * size_t(c.c)), np * 2 * sizeof(float));
+        }
+        return t;
+    };
+    leyenda::g_parLexMode = 1;
+    for (const bool live : {false, true}) {
+        RenderSetup rs;
+        rs.compactLive = rs.compact = live;  // the lists compared below hold their geometry as interpreted
+        if (live) rs.compactBatch = 256;
+        leyenda::g_parInterpMode = 2;
+        const Rendered one = render(pdf, rs);
+        CHECK(one.ok);
+        leyenda::g_parInterpMode = 1;
+        for (const uint32_t ops : {1u, 3u, 11u, 40u, 150u, 600u}) {
+            leyenda::g_parInterpOps = ops;
+            for (const uint32_t bits : {uint32_t(kFastAll), uint32_t(kFastMaskClips), 0u, uint32_t(kFastAll & ~kFastMaskClips)}) {
+                rs.fastPaths = bits;
+                const Rendered x = render(pdf, rs);
+                const std::string what = std::to_string(ops) + " operators, bits " + std::to_string(bits);
+                CHECK_MSG(x.px == one.px, what);
+                if (!live) CHECK_MSG(listOf(x) == listOf(one), what);
+                CHECK_MSG((x.pd.st.maskClips > 0) == ((bits & kFastMaskClips) != 0), what);
+                CHECK_MSG(x.pd.st.clips == one.pd.st.clips, what);
+            }
+        }
+    }
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
+}

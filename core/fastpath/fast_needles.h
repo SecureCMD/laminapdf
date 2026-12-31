@@ -181,8 +181,8 @@ inline bool buildNeedles(const uint8_t* verbs, uint32_t nv, const float* pts, co
         const V2 A = P[sh], B = P[(sh + 1) % 3], C = P[(sh + 2) % 3];
         // Where it overlaps the needle before it in the path's order, on each of the two (both nearly straight
         // strips narrowing to their apex: the distance from one's median to the other's against their widths).
-        const V2 M{0.5f * (A.x + B.x), 0.5f * (A.y + B.y)}, D{C.x - M.x, C.y - M.y};
-        const float dl = std::hypot(D.x, D.y), wb = dl > 0 ? float(std::fabs(a2)) / dl : 0.f;
+        const V2 bm{0.5f * (A.x + B.x), 0.5f * (A.y + B.y)}, bd{C.x - bm.x, C.y - bm.y};
+        const float dl = std::hypot(bd.x, bd.y), wb = dl > 0 ? float(std::fabs(a2)) / dl : 0.f;
         float lo = 1, hi = 0;
         const size_t first = out.needles.size();
         if (prevTri.ok && tris - prevTri.seq <= kGap) {
@@ -194,25 +194,25 @@ inline bool buildNeedles(const uint8_t* verbs, uint32_t nv, const float* pts, co
                 const float W = 0.5f * (w + w2);
                 // |d0 + d1 t| < W (1 - t), t in [0, 1]
                 float a = 0, b = 1;
-                auto less = [&](float k, float c) {  // k t < c
-                    if (k > 0) b = std::min(b, c / k);
-                    else if (k < 0) a = std::max(a, c / k);
+                auto less = [&](float q, float c) {  // q t < c
+                    if (q > 0) b = std::min(b, c / q);
+                    else if (q < 0) a = std::max(a, c / q);
                     else if (!(c > 0)) a = 2;
                 };
                 less(d1 + W, W - d0);
                 less(W - d1, W + d0);
                 if (a < b) olo = std::min(olo, a), ohi = std::max(ohi, b);
             };
-            overlap(M, D, wb, prevTri.M, prevTri.D, prevTri.w, lo, hi);
+            overlap(bm, bd, wb, prevTri.M, prevTri.D, prevTri.w, lo, hi);
             float plo = 1, phi = 0;
-            overlap(prevTri.M, prevTri.D, prevTri.w, M, D, wb, plo, phi);
+            overlap(prevTri.M, prevTri.D, prevTri.w, bm, bd, wb, plo, phi);
             if (plo < phi)
                 for (size_t i = prevTri.first; i < first; ++i) {
                     out.needles[i].ovLo = std::min(out.needles[i].ovLo, plo);
                     out.needles[i].ovHi = std::max(out.needles[i].ovHi, phi);
                 }
         }
-        prevTri = {true, tris, M, D, wb, first};
+        prevTri = {true, tris, bm, bd, wb, first};
         // Its area lies along the median, so a needle is cut lengthwise into slivers of base at most kSliver: what
         // lies across a pixel's side (a needle along it) is then shared between the pixels as it should be.
         ++kept;

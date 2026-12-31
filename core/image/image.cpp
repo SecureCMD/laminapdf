@@ -917,6 +917,23 @@ bool ImageEntry::decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLe
 }
 
 
+namespace {
+// Every sample's alpha 255: their alphas ANDed together are 255. In blocks, with no exit per sample, so that the
+// loop vectorises; a block with a translucent sample ends it.
+bool allOpaque(const std::vector<uint32_t>& px) {
+    constexpr size_t kBlock = 64;
+    uint32_t all = 0xffffffffu;
+    size_t i = 0;
+    for (; i + kBlock <= px.size() && (all >> 24) == 255; i += kBlock) {
+        uint32_t b = all;
+        for (size_t k = 0; k < kBlock; ++k) b &= px[i + k];
+        all = b;
+    }
+    for (; i < px.size(); ++i) all &= px[i];
+    return (all >> 24) == 255;
+}
+}  // namespace
+
 bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast, const BoxGrid* box) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
@@ -1478,7 +1495,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
         }
     }
     (void)boolean;
-    out.opaque = std::all_of(px.begin(), px.end(), [](uint32_t v) { return (v >> 24) == 255; });
+    out.opaque = allOpaque(px);
     return true;
 }
 

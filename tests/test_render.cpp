@@ -2743,6 +2743,35 @@ TEST_CASE("render: an image of one colour reduced in blocks with a short last on
         }
 }
 
+TEST_CASE("render: one transparent sample anywhere in an image keeps it from being drawn as opaque") {
+    // A 13 x 11 image under a soft mask that is opaque but for one sample: first, last of a run of 64, first of
+    // the next, in the last partial run, and the very last. Drawn over red, that sample shows the red; an image
+    // taken for opaque would cover it with its blue.
+    const int w = 13, h = 11;
+    std::string rgb;
+    for (int i = 0; i < w * h; ++i) rgb += std::string("\x00\x00\xff", 3);
+    for (int hole : {0, 63, 64, 127, 128, 135, w * h - 1}) {
+        std::string alpha(size_t(w * h), '\xff');
+        alpha[size_t(hole)] = '\0';
+        const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 13 /Height 11 /ColorSpace /DeviceRGB "
+                                          "/BitsPerComponent 8 /SMask 6 0 R", rgb);
+        const std::string smask = streamObj("/Type /XObject /Subtype /Image /Width 13 /Height 11 /ColorSpace /DeviceGray "
+                                            "/BitsPerComponent 8", alpha);
+        RenderSetup rs;
+        rs.width = 130;
+        const Rendered r = render(onePage("1 0 0 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /I0 Do Q",
+                                          "/XObject << /I0 5 0 R >>", "", {img, smask}), rs);
+        CHECK(r.ok);
+        if (!r.ok) return;
+        // the hole's sample centre (sample rows from the top)
+        const int cx = int((hole % w + 0.5) * r.w / w), cy = int((hole / w + 0.5) * r.h / h);
+        const uint32_t c = r.at(cx, cy);
+        CHECK_MSG((c & 0xff) > 200 && ((c >> 16) & 0xff) < 50, "hole " + std::to_string(hole) + ": " + std::to_string(c));
+        const uint32_t o = r.at(int((((hole + 2) % w) + 0.5) * r.w / w), int((((hole + 2 * w) / w % h) + 0.5) * r.h / h));
+        CHECK_MSG(((o >> 16) & 0xff) > 200, "beside hole " + std::to_string(hole) + ": " + std::to_string(o));
+    }
+}
+
 TEST_CASE("render: dots thinner than a pixel drawn by coverage carry their own area") {
     // 400 zero-length round-capped strokes 0.8 units wide, 2 units apart, each its own stroke (points as a CAD
     // plan writes them). By coverage a dot is widened to a pixel at an opacity of its width, as lines are; a dot's

@@ -1842,6 +1842,7 @@ private:
         if ((c.flags & kStroke) && ((p.stroke >> 24) || knocking())) {
             // wdev in device pixels; vpx_ band pixels make one (more than one in a tile standing for a few pixels)
             float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
+            if (!(p.width > 0.f) && opt_.hairline > 0.f && !thinFull_) wdev = opt_.hairline;
             // In a texture whose samples are kept, a line at least a texel wide is drawn as it is, as a wide one:
             // a point takes its samples, which widened to a point it would not have.
             const float wtrue = wdev;

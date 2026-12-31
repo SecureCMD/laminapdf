@@ -53,6 +53,10 @@ struct RasterOptions {
     // With thinFull: where many thin strokes pack a region (hatches drawn line by line), they fade towards their
     // own ink instead of merging into a solid area; isolated ones stay 1 px opaque.
     bool thinDensity = false;
+    // Lines of width 0 ("the thinnest line the device can draw") in coverage mode: this many device pixels wide,
+    // drawn as thinner lines are when under one (0: one device pixel). For bitmaps shown enlarged, such as a
+    // viewer's page previews, where one of their pixels stands for several on the screen.
+    float hairline = 0.f;
     bool strictJpx = false;  // JPX images ignore their Decode array (ImageEntry::strictJpx)
     uint32_t fastPaths = kFastAll;  // FastPath bits: which fast paths may draw what fits them (0: general path only)
     // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes

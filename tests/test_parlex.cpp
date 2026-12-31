@@ -399,3 +399,64 @@ TEST_CASE("numbers: tokens close to an ordinary number are left to the general r
     is("0.00000000000001", 0.00000000000001);
     for (const char* end : {"/N", "[", "(s)", "<41>", "%c", "]", ")", "\n", "\r"}) CHECK_MSG(takes("12.5" + std::string(end) + pad) && v == 12.5, end);
 }
+
+namespace {
+
+// The page drawn on one thread, then several times in segments of each size: every picture must be the same.
+void sameHoweverCut(const std::string& pdf, const char* name) {
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/" + name + ".pdf";
+    std::ofstream(path, std::ios::binary).write(pdf.data(), std::streamsize(pdf.size()));
+    const auto draw = [&](int mode, uint32_t ops) {
+        lp_context_options co;  // a context each time: its fonts start with no glyph loaded
+        lp_context_options_init(&co);
+        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(&co, &ctx) == LP_OK);
+        leyenda::g_parLexMode = 1;
+        leyenda::g_parInterpMode = mode;
+        leyenda::g_parInterpOps = ops;
+        uint32_t problems = 0;
+        std::vector<uint8_t> px = render(ctx, path, problems);
+        lp_context_destroy(ctx);
+        return px;
+    };
+    const std::vector<uint8_t> one = draw(2, 0);
+    CHECK(!one.empty());
+    for (const uint32_t ops : {3u, 17u, 60u, 200u})
+        for (int run = 0; run < 4; ++run) CHECK_MSG(draw(1, ops) == one, std::string(name) + ", segments of " + std::to_string(ops));
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
+    std::remove(path.c_str());
+}
+
+std::string pageOf(const std::string& contents, const std::string& resources) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] /Contents 4 0 R /Resources << " + resources + " >> >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(contents)));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>");
+    return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("parallel interpretation: once the page's thread draws the rest itself, it keeps the order") {
+    // Translucent shapes filled and stroked at once need groups, which the segments' threads leave to the page's
+    // thread; after a few in a row it stops giving segments out. Overlapping shapes show any change of order.
+    const auto shapes = [](int n) {
+        std::string s;
+        for (int i = 0; i < n; ++i)
+            s += std::to_string(0.1 * (i % 11)) + " " + std::to_string(0.1 * (i % 7)) + " 0.4 rg " +
+                 std::to_string((i * 37) % 150) + " " + std::to_string((i * 53) % 220) + " 45 50 re B\n";
+        return s;
+    };
+    std::string path = "0.9 0.1 0.2 rg 10 10 m\n";  // longer than a segment: the last cut falls inside it
+    for (int i = 0; i < 900; ++i) path += std::to_string((i * 71) % 190) + " " + std::to_string((i * 43) % 270) + " l\n";
+    path += "h f*\n";
+    const std::string gs = "/ExtGState << /G << /ca 0.6 /CA 0.7 >> >>";
+    sameHoweverCut(pageOf("/G gs 3 w " + shapes(1200), gs), "order-shapes");
+    sameHoweverCut(pageOf("/G gs 3 w " + shapes(40) + path + shapes(40) + path + shapes(300), gs), "order-path");
+    sameHoweverCut(pageOf("/G gs 3 w " + shapes(5) + path + shapes(400), gs), "order-early-path");
+}

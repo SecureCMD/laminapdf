@@ -4200,13 +4200,15 @@ private:
                     if (clean || canCutPath(c)) {
                         resolvePoints(c);
                         closeSegment();
-                        if (parInterp_) {
+                        if (parInterp_ || !clean) {
                             openSegment(c);
                             if (!clean) {
                                 seg_->contIn = true;
                                 seg_->start.contPath = true;
                             }
                         }
+                        // No more cuts (see rerun): this thread draws from here on, after every segment given out.
+                        if (!parInterp_) settleSegments(c);
                     }
                 }
                 return;

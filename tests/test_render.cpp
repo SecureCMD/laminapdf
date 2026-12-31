@@ -7716,6 +7716,7 @@ TEST_CASE("render: clouds of tiny shapes draw the same with and without their fa
                 on.thinFull = off.thinFull = full;
                 on.compactLive = off.compactLive = ops > 100;
                 off.fastPaths = 0;
+                if (!full) on.fastPaths = kFastAll & ~kFastMarkUnion;  // judged by coverage: see its own tests
                 const Rendered a = render(pdf, on), b = render(pdf, off);
                 const std::string where = std::string(c.name) + (full ? ", full" : ", coverage") + ", " + std::to_string(ops);
                 CHECK_MSG(a.ok && b.ok && a.px == b.px, where);
@@ -7725,6 +7726,76 @@ TEST_CASE("render: clouds of tiny shapes draw the same with and without their fa
                 CHECK(b.pd.st.tinyShapes == 0 && b.st.tinyShapes == 0);
             }
     }
+}
+
+TEST_CASE("render: a run of tiny marks of one colour is drawn as the area they cover together") {
+    // A square of 20.3 x 20.3 pixels covered by dots 0.24 wide every 0.08 (and, between them, squares of 0.2): about
+    // 160 marks a pixel. Composited one by one, each by its own share, they add up: the square's partial columns
+    // and rows came out nearly opaque. Drawn as their union, the edge columns show the share they really cover.
+    std::string content = "0.8 0 0 RG 0.8 0 0 rg 0.24 w 1 J ";
+    char buf[96];
+    const double x0 = 40, y0 = 40, step = 0.08;
+    const int n = int(20.3 / step);
+    for (int j = 0; j <= n; ++j)
+        for (int i = 0; i <= n; ++i) {
+            const double x = x0 + i * step, y = y0 + j * step;
+            if ((i + j) % 3 == 0) std::snprintf(buf, sizeof buf, "%.3f %.3f 0.2 0.2 re f ", x - 0.1, y - 0.1);
+            else std::snprintf(buf, sizeof buf, "%.3f %.3f m %.3f %.3f l S ", x, y, x, y);
+            content += buf;
+        }
+    const std::string pdf = onePage(content);
+    // the union: [x0 - 0.12, x0 + n step + 0.12] on each axis, near enough (dots round, squares 0.1 out)
+    const double lo = x0 - 0.12, hi = x0 + n * step + 0.12;
+    for (const uint32_t bits : {uint32_t(kFastAll), uint32_t(kFastAll & ~kFastMarkUnion)}) {
+        RenderSetup cov;
+        cov.thinFull = false;
+        cov.fastPaths = bits;
+        const Rendered r = render(pdf, cov);
+        CHECK(r.ok);
+        if (!r.ok) return;
+        // the page is 100 x 100 pt drawn 100 px wide: a pixel a point, rows from the top
+        double inside = 0, left = 0, right = 0;
+        for (int y = 45; y < 55; ++y) {
+            inside += 255 - G(r.at(50, 99 - y));
+            left += 255 - G(r.at(int(lo), 99 - y));
+            right += 255 - G(r.at(int(hi), 99 - y));
+        }
+        const double shareL = left / inside, shareR = right / inside;  // of a covered pixel's ink
+        const double exactL = 1 - (lo - std::floor(lo)), exactR = hi - std::floor(hi);
+        const bool judged = bits & kFastMarkUnion;
+        const std::string where = std::string(judged ? "union" : "one by one") + ": left " + std::to_string(shareL) +
+                                  " of " + std::to_string(exactL) + ", right " + std::to_string(shareR) + " of " + std::to_string(exactR);
+        if (judged) {
+            CHECK_MSG(std::fabs(shareL - exactL) < 0.06 && std::fabs(shareR - exactR) < 0.06, where);
+            CHECK_MSG(r.st.tinyShapes > 30000, where);
+        } else {
+            CHECK_MSG(std::fabs(shareL - exactL) > 0.1 || std::fabs(shareR - exactR) > 0.1, where);  // what it mends
+        }
+    }
+}
+
+TEST_CASE("render: a run of tiny thin marks apart from each other is left to the other paths") {
+    // A trace drawn as 3000 separate segments 0.05 wide, and a hatch of short strokes: the marks touch each other only
+    // at their ends, covering little of the pixels they cross. Sampled 8 x 8, lines that thin would break into dots:
+    // such runs keep what the other paths draw.
+    std::string content = "0 0 0.6 RG 0.05 w 1 J ";
+    char buf[96];
+    for (int i = 0; i < 3000; ++i) {
+        const double x = 5 + i * 0.03, y = 50 + 20 * std::sin(i * 0.02), xn = x + 0.03, yn = 50 + 20 * std::sin((i + 1) * 0.02);
+        std::snprintf(buf, sizeof buf, "%.4f %.4f m %.4f %.4f l S ", x, y, xn, yn);
+        content += buf;
+    }
+    for (int i = 0; i < 2000; ++i) {
+        const double x = 5 + (i % 100) * 0.9, y = 75 + (i / 100) * 1.1;
+        std::snprintf(buf, sizeof buf, "%.4f %.4f m %.4f %.4f l S ", x, y, x + 0.6, y + 0.6);
+        content += buf;
+    }
+    const std::string pdf = onePage(content);
+    RenderSetup on, off;
+    on.thinFull = off.thinFull = false;
+    off.fastPaths = kFastAll & ~kFastMarkUnion;
+    const Rendered a = render(pdf, on), b = render(pdf, off);
+    CHECK(a.ok && b.ok && a.px == b.px);
 }
 
 TEST_CASE("render: contents close to a cloud of tiny shapes are left to the general path") {
@@ -7778,6 +7849,7 @@ TEST_CASE("render: contents close to a cloud of tiny shapes are left to the gene
             on.width = off.width = 120;
             on.thinFull = off.thinFull = full;
             off.fastPaths = 0;
+            if (!full) on.fastPaths = kFastAll & ~kFastMarkUnion;  // judged by coverage: see its own tests
             const Rendered a = render(pdf, on), b = render(pdf, off);
             const std::string where = std::string(c.name) + (full ? ", full" : ", coverage");
             CHECK_MSG(a.ok && b.ok && a.px == b.px, where);

@@ -20,6 +20,7 @@
 #include "fastpath/fast_clip_chain.h"
 #include "fastpath/fast_clip_rings.h"
 #include "fastpath/fast_dot_cloud.h"
+#include "fastpath/fast_mark_union.h"
 #include "fastpath/fast_paths.h"
 #include "fastpath/fast_needles.h"
 #include "fastpath/fast_point_quadrature.h"
@@ -707,6 +708,11 @@ public:
             if (!inChain_) flushPending();
             if (clouds && !inChain_ && c.op == Op::Path) {
                 loneNow_ = false;
+                if (opt_.fastPaths & kFastMarkUnion)
+                    if (const size_t n = fastpath::MarkUnion::draw(*this, d, bin, k, M, sc, marks_)) {
+                        k += n - 1;
+                        continue;
+                    }
                 if (const size_t n = fastpath::DotCloud::draw(*this, d, bin, k, M, sc)) {
                     k += n - 1;
                     continue;
@@ -745,6 +751,8 @@ public:
 
 private:
     friend struct fastpath::DotCloud;
+    friend struct fastpath::MarkUnion;
+    fastpath::MarkUnion::Scratch marks_;  // kFastMarkUnion: samples of the run being drawn
     using Point = Pt;
     static constexpr float kLeast = kMinCov;
     static Pt toDevice(const Mat& m, float x, float y) { return xf(m, x, y); }

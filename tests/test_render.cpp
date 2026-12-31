@@ -5827,6 +5827,37 @@ TEST_CASE("render: sixty-four nested forms are drawn whole on a 512 KB thread") 
 }
 #endif
 
+TEST_CASE("render: a band takes only the clips around what it draws, with the same pixels") {
+    // Fifty columns as tall as the page, each clipping one small fill in a different band, inside an outer clip;
+    // a round clip with a fill crossing many bands; clips around nothing; a pop with no clip open.
+    std::string c = "Q q 5 5 90 90 re W n ";
+    for (int k = 0; k < 50; ++k) {
+        const int x = 5 + (k % 9) * 10, y = 95 - k * 9 / 5;
+        c += "q " + std::to_string(x) + " 0 6 100 re W n " + std::to_string(k % 3 == 0) + " " +
+             std::to_string(k % 3 == 1) + " 0.6 rg " + std::to_string(x - 2) + " " + std::to_string(y - 3) +
+             " 9 2.5 re f Q ";
+    }
+    c += "q 50 50 m 80 50 l 80 80 50 80 50 50 c h W n 0 0 1 rg 30 10 60 80 re f Q ";
+    c += "q 10 10 20 20 re W n q 0 0 5 5 re W n Q Q Q";
+    const std::string pdf = onePage(c);
+    RenderSetup one;
+    one.bandH = 100;  // the whole page in one band
+    Rendered ref = render(pdf, one);
+    CHECK(ref.ok);
+    for (bool index : {false, true})
+        for (int threads : {1, 4}) {
+            RenderSetup rs;
+            rs.bandH = 4;
+            rs.index = index;
+            rs.threads = threads;
+            Rendered r = render(pdf, rs);
+            CHECK(r.ok);
+            CHECK(r.px == ref.px);
+            // Every column clip is pushed in the bands its fill is drawn in, not in all twenty-five.
+            CHECK(r.st.clipsRect < 50 * 4);
+        }
+}
+
 TEST_CASE("render: a band's pixels do not depend on the bands drawn before it") {
     // At 10 px per unit, in bands of 16 rows. The bands above hold rows of more than two thousand edges that
     // cancel out (summed in doubles, then put back in floats) just left of a 16-px block; the last band, drawn

@@ -5273,6 +5273,72 @@ private:
                 }
             }
         };
+        // Fast path kFastLatticeMesh: the same triangle, its colour plane worked out only once a pixel centre is
+        // found inside it (most cells of a lattice at its pixel-sized level hold none, or one), with the same
+        // arithmetic, so it writes the same pixels.
+        // Drawn from the last triangle back (rev), a pixel already written keeps its colour: the last triangle
+        // over a pixel is the one that sets it either way. 'left' counts the pixels of each row not yet written,
+        // and leftAll those of the band; once none are left, no earlier triangle can change anything.
+        std::vector<int>& left = meshLeft_;
+        size_t leftAll = 0;
+        bool rev = false;
+        auto drawTriLazy = [&](const float (&X)[3], const float (&Y)[3], const float (&C)[3][3], bool useT) {
+            float ymin = std::min({Y[0], Y[1], Y[2]}), ymax = std::max({Y[0], Y[1], Y[2]});
+            float xmin = std::min({X[0], X[1], X[2]}), xmax = std::max({X[0], X[1], X[2]});
+            if (ymax <= Y0_ || ymin >= Y1_ || xmax <= 0 || xmin >= W_) return;
+            int ry0 = std::max(Y0_, iceil(ymin - 0.5f)), ry1 = std::min(Y1_, iceil(ymax - 0.5f));
+            if (rev) {  // rows already full at either end need no work
+                while (ry0 < ry1 && left[size_t(ry0 - Y0_)] == 0) ++ry0;
+                while (ry1 > ry0 && left[size_t(ry1 - 1 - Y0_)] == 0) --ry1;
+            }
+            if (ry0 >= ry1) return;
+            float area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+            if (std::fabs(area) < 1e-12f) return;
+            float gA[3], gB[3], gK[3];
+            bool plane = false;
+            const int nch = useT ? 1 : 3;
+            for (int y = ry0; y < ry1; ++y) {
+                if (rev && left[size_t(y - Y0_)] == 0) continue;
+                float py = y + 0.5f, xl = 1e30f, xr = -1e30f;
+                for (int e = 0; e < 3; ++e) {
+                    float ax = X[e], ay = Y[e], bx = X[(e + 1) % 3], by = Y[(e + 1) % 3];
+                    if ((py < ay) == (py < by)) continue;  // half-open crossing
+                    float xx = ax + (py - ay) * (bx - ax) / (by - ay);
+                    xl = std::min(xl, xx); xr = std::max(xr, xx);
+                }
+                if (xl > xr) continue;
+                int x0 = std::max(0, iceil(xl - 0.5f)), x1 = std::min(W_, iceil(xr - 0.5f));
+                if (x0 >= x1) continue;
+                if (!plane) {
+                    plane = true;
+                    for (int ch = 0; ch < nch; ++ch) {
+                        float c0 = C[0][ch], c1 = C[1][ch], c2 = C[2][ch];
+                        gA[ch] = ((c1 - c0) * (Y[2] - Y[0]) - (c2 - c0) * (Y[1] - Y[0])) / area;
+                        gB[ch] = ((c2 - c0) * (X[1] - X[0]) - (c1 - c0) * (X[2] - X[0])) / area;
+                        gK[ch] = c0 - gA[ch] * X[0] - gB[ch] * Y[0];
+                    }
+                }
+                uint32_t* row = meshBuf_.data() + size_t(y - Y0_) * W_;
+                int wrote = 0;
+                for (int x = x0; x < x1; ++x) {
+                    if (rev && row[x]) continue;  // written pixels are opaque, never 0
+                    ++wrote;
+                    float px = x + 0.5f;
+                    if (useT) {
+                        float t = gA[0] * px + gB[0] * py + gK[0];
+                        row[x] = S.lut[lutIndex(t)] | 0xff000000u;
+                    } else {
+                        auto ch = [&](int k) { return uint32_t(std::clamp(gA[k] * px + gB[k] * py + gK[k] + 0.5f, 0.f, 255.f)); };
+                        row[x] = 0xff000000u | ch(2) << 16 | ch(1) << 8 | ch(0);
+                    }
+                }
+                if (rev) {
+                    left[size_t(y - Y0_)] -= wrote;
+                    leftAll -= size_t(wrote);
+                }
+            }
+        };
+        const bool fastMesh = (opt_.fastPaths & kFastLatticeMesh) != 0;
         auto setC = [&](float* c, uint32_t v) { c[0] = float(v & 0xff); c[1] = float((v >> 8) & 0xff); c[2] = float((v >> 16) & 0xff); };
         if (!S.lattice.empty()) {
             // Pick the coarsest level whose average cell is at most about a pixel.
@@ -5304,13 +5370,29 @@ private:
                 size_t b = a + 1, c = a + size_t(L.w), e = c + 1;
                 float X[3], Y[3], C[3][3];
                 vert(a, X[0], Y[0], C[0]); vert(b, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
-                drawTri(X, Y, C, useT);
+                if (fastMesh) drawTriLazy(X, Y, C, useT);
+                else drawTri(X, Y, C, useT);
                 vert(b, X[0], Y[0], C[0]); vert(e, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
-                drawTri(X, Y, C, useT);
+                if (fastMesh) drawTriLazy(X, Y, C, useT);
+                else drawTri(X, Y, C, useT);
             };
-            if ((opt_.fastPaths & kFastLatticeMesh) && !lat_->strips.empty()) {  // the cells that may reach this band
+            if (fastMesh && !lat_->strips.empty()) {  // the cells that may reach this band, the last first
                 const size_t cw = size_t(L.w - 1);
-                forStripRuns(lat_->strips, Y0_, Y1_, triSpan_, [&](uint32_t k) { cell(size_t(k / cw) * size_t(L.w) + k % cw); });
+                meshOrder_.clear();
+                forStripRuns(lat_->strips, Y0_, Y1_, triSpan_, [&](uint32_t k) { meshOrder_.push_back(k); });
+                left.assign(size_t(H_), W_);
+                leftAll = size_t(W_) * size_t(H_);
+                rev = true;
+                for (size_t i = meshOrder_.size(); i-- > 0 && leftAll;) {
+                    const uint32_t k = meshOrder_[i];
+                    const size_t a = size_t(k / cw) * size_t(L.w) + k % cw;
+                    const size_t b = a + 1, c = a + size_t(L.w), e = c + 1;
+                    float X[3], Y[3], C[3][3];
+                    vert(b, X[0], Y[0], C[0]); vert(e, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
+                    drawTriLazy(X, Y, C, useT);
+                    vert(a, X[0], Y[0], C[0]); vert(b, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
+                    drawTriLazy(X, Y, C, useT);
+                }
                 return meshBuf_.data();
             }
             for (int r = 0; r + 1 < L.h; ++r) {
@@ -5331,7 +5413,8 @@ private:
                 if (useT) { C[k][0] = S.triT[v + k]; C[k][1] = C[k][2] = 0; }
                 else setC(C[k], S.triC[v + k]);
             }
-            drawTri(X, Y, C, useT);
+            if (fastMesh) drawTriLazy(X, Y, C, useT);
+            else drawTri(X, Y, C, useT);
         };
         const size_t ntri = nv / 3;
         // A band visits only the triangles that may reach its rows, in their order (later ones paint over
@@ -5342,7 +5425,12 @@ private:
             for (size_t t = 0; t < ntri; ++t) tri(t);
             return meshBuf_.data();
         }
-        forStripRuns(runs->strips, Y0_, Y1_, triSpan_, [&](uint32_t t) { tri(t); });
+        meshOrder_.clear();
+        forStripRuns(runs->strips, Y0_, Y1_, triSpan_, [&](uint32_t t) { meshOrder_.push_back(t); });
+        left.assign(size_t(H_), W_);
+        leftAll = size_t(W_) * size_t(H_);
+        rev = true;
+        for (size_t i = meshOrder_.size(); i-- > 0 && leftAll;) tri(meshOrder_[i]);
         return meshBuf_.data();
     }
 
@@ -7510,7 +7598,9 @@ private:
     size_t latLevel_ = 0;
     Mat latM_;
     std::shared_ptr<const LatData> lat_;
-    std::vector<std::pair<uint32_t, uint32_t>> triSpan_;  // meshBuffer: the runs of triangles of this band
+    std::vector<std::pair<uint32_t, uint32_t>> triSpan_;
+    std::vector<uint32_t> meshOrder_;  // fast path kFastLatticeMesh: this band's cells or triangles, in order
+    std::vector<int> meshLeft_;        // and the pixels of each of its rows not yet written  // meshBuffer: the runs of triangles of this band
     static constexpr size_t kTriRunsFrom = 4096;  // triangles or cells of a mesh from which they go into strips
     // The runs of a mesh's free triangles per strip of device rows (LatData): once per (shading, transform),
     // shared by the bands of the page. Rows are bounded with a pixel to spare on each side, beyond the rows a

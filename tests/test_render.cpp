@@ -2121,6 +2121,44 @@ TEST_CASE("render: large lattice meshes draw the same with and without their fas
     }
 }
 
+TEST_CASE("render: meshes of many overlapping triangles draw the same with and without their fast path") {
+    // 30,000 free triangles (type 4) piled on each other over part of the page, later ones over earlier ones,
+    // some tiny, some long and thin across many bands, some outside the page: the last triangle over each pixel
+    // centre must win either way.
+    uint32_t seed = 777;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    std::string d;
+    auto vtx = [&](double x, double y, int r, int g, int b) {
+        const unsigned px = unsigned(std::clamp(x / 140 * 65535, 0.0, 65535.0)), py = unsigned(std::clamp(y / 140 * 65535, 0.0, 65535.0));
+        d += char(0);
+        d += char(px >> 8); d += char(px & 255); d += char(py >> 8); d += char(py & 255);
+        d += char(r); d += char(g); d += char(b);
+    };
+    for (int i = 0; i < 30000; ++i) {
+        // six sweeps down the page (triangles near each other in the list are near each other on the page, as
+        // in meshes), each over the ones before
+        const double cx = double(rnd() % 7000) / 100, cy = 90.0 * (i % 5000) / 5000 + double(rnd() % 100) / 100;
+        const double s = i % 211 == 0 ? 40.0 : (i % 3 == 0 ? 0.3 : 2.5);
+        const int r = int(rnd() & 255), g = int(rnd() & 255), b = int(rnd() & 255);
+        vtx(cx, cy, r, g, b);
+        vtx(cx + s * double(rnd() % 100) / 100, cy + (i % 307 == 0 ? 60.0 : s * double(rnd() % 100) / 100), g, b, r);
+        vtx(cx - s * double(rnd() % 100) / 100, cy + s * double(rnd() % 100) / 100, b, r, g);
+    }
+    const std::string sh = streamObj("/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 "
+                                     "/BitsPerFlag 8 /Decode [-20 120 -20 120 0 1 0 1 0 1] /Filter /FlateDecode", zlibCompress(d));
+    const std::string pdf = onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {sh});
+    for (int threads : {1, 4})
+        for (int band : {0, 4, 7}) {
+            RenderSetup on, off;
+            on.width = off.width = 300;
+            on.threads = off.threads = threads;
+            on.bandH = off.bandH = band;
+            off.fastPaths = 0;
+            const Rendered a = render(pdf, on), b = render(pdf, off);
+            CHECK_MSG(a.px.size() == b.px.size() && a.px == b.px, "threads " + std::to_string(threads) + " band " + std::to_string(band));
+        }
+}
+
 TEST_CASE("render: a patch drawn over thousands of thin patches is not lost") {
     // 7,000 strips of 0.4 x 100 units sweep the page seven times; one more patch on top covers the middle. Each
     // strip needs few steps across it: tessellated as finely as its length every way, they would use up the

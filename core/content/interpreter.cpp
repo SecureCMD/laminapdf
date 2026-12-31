@@ -1774,25 +1774,10 @@ private:
         if (st->len >= kMeshPipeMin) reader = InflatePipe::open(doc_, st, true);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
         // Fast path kFastLatticeMesh: a large lattice whose colours may be worked out on several threads (a
-        // parametric value, or DeviceRGB without a function or separations) has all its bytes read from the same
-        // pipe first (the same bytes the general way reads, damaged streams included), then its rows are read in
-        // parallel.
-        bool whole = false;
-        if (reader && S.type == 5 && (opt_.fastPaths & kFastLatticeMesh) && plane_ < 0 &&
-            (fn || (cs.comps == 1 && (cs.kind == CSKind::Sep || cs.kind == CSKind::N)) || cs.kind == CSKind::RGB)) {
-            const int vprW = inum("VerticesPerRow");
-            const size_t rowBytes = vprW >= 2 ? (size_t(vprW) * size_t(2 * bpc + nc * bpcomp) + 7) / 8 : 0;
-            // Enough for every row the general way can keep, and a row more (so that it knows rows were left).
-            const size_t want = rowBytes ? (kMaxLatticeVertices / size_t(vprW) + 2) * rowBytes : 0;
-            for (size_t got = 1; rowBytes && got && data.size() < want;) {
-                const size_t at = data.size();
-                data.resize(std::min(want, at + std::max<size_t>(size_t(16) << 20, at)));
-                got = reader->read(data.data() + at, data.size() - at);
-                data.resize(at + got);
-            }
-            whole = rowBytes != 0;
-            if (whole) reader.reset();
-        }
+        // parametric value, DeviceRGB, or one tint without separations) is read from the same pipe, its rows
+        // decoded on several threads while the pipe inflates the next piece.
+        const bool fastLattice = reader && S.type == 5 && (opt_.fastPaths & kFastLatticeMesh) && plane_ < 0 &&
+                                 (fn || (cs.comps == 1 && (cs.kind == CSKind::Sep || cs.kind == CSKind::N)) || cs.kind == CSKind::RGB);
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
         // A single tint (Separation, or DeviceN of one colorant) is interpolated as a tint and only then taken
         // to colour, like a parametric value through a function (8.7.4.5.5: colours are interpolated in the
@@ -1857,15 +1842,46 @@ private:
             Shading::Lattice& L = S.lattice[0];
             L.w = vpr;
             const size_t rowBits = size_t(vpr) * size_t(vbits);
-            if (whole && rowBits <= (size_t(1) << 30)) {
+            if (fastLattice && rowBits <= (size_t(1) << 30)) {
                 LatticeRows in;
-                in.p = data.data(); in.n = data.size();
                 in.vpr = vpr; in.bpc = bpc; in.bpcomp = bpcomp; in.nc = nc; in.dec = dec;
                 in.byT = byT; in.t0 = t0; in.t1 = t1;
-                in.maxVertices = maxLattice;
-                bool cut = false;
-                L.h = readLatticeRows(in, L.xy, L.c, L.t, S.latBox, cut, [&](const float* comp) { return colorOf(comp); });
-                if (cut) out_.dropped |= kDropMeshSize;
+                const size_t cap = maxLattice / size_t(vpr);  // rows kept at most
+                const size_t piece = std::max<size_t>(size_t(4) << 20, (rowBits + 7) / 8 * 64);
+                size_t rows = 0;
+                bool more = true;
+                {  // room for about as many bytes as the stream holds compressed (they hardly compress)
+                    const size_t guess = std::min(st->len + piece, (cap + 1) * ((rowBits + 7) / 8) + piece);
+                    data.reserve(guess);
+                    const size_t nv = std::min(cap, guess * 8 / rowBits) * size_t(vpr);
+                    L.xy.reserve(nv * 2);
+                    if (byT) L.t.reserve(nv);
+                    else L.c.reserve(nv);
+                }
+                while (more) {
+                    const size_t at = data.size();
+                    data.resize(at + piece);
+                    const size_t got = reader->read(data.data() + at, piece);
+                    data.resize(at + got);
+                    more = got != 0;
+                    // whole rows so far (data.size() * 8 / rowBits without overflow), one more than kept at most
+                    size_t have = data.size() / rowBits * 8 + (data.size() % rowBits) * 8 / rowBits;
+                    if (have > cap) {
+                        out_.dropped |= kDropMeshSize;
+                        have = cap;
+                        more = false;
+                    }
+                    if (have <= rows) continue;
+                    const size_t nv = have * size_t(vpr);
+                    L.xy.resize(nv * 2);
+                    if (byT) L.t.resize(nv);
+                    else L.c.resize(nv);
+                    in.read(data.data(), data.size(), rows, have, L.xy, L.c, L.t, [&](const float* comp) { return colorOf(comp); });
+                    rows = have;
+                }
+                reader.reset();
+                L.h = int(rows);
+                std::copy(in.box, in.box + 4, S.latBox);
                 if (L.h < 2) {
                     S.lattice.clear();
                     return true;

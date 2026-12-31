@@ -4226,9 +4226,9 @@ static std::string chainClip(int k, double cx, double cy, double r, double a, bo
     char buf[96];
     std::string s;
     if (k == 0) {
-        const double h = 4.0 / 3.0 * std::tan(M_PI / 8);
+        const double h = 4.0 / 3.0 * std::tan(std::numbers::pi / 8);
         for (int i = 0; i < 4; ++i) {
-            const double a0 = a + i * M_PI / 2, a1 = a0 + M_PI / 2;
+            const double a0 = a + i * std::numbers::pi / 2, a1 = a0 + std::numbers::pi / 2;
             const double x0 = cx + r * std::cos(a0), y0 = cy + r * std::sin(a0);
             const double x1 = cx + r * std::cos(a1), y1 = cy + r * std::sin(a1);
             if (i == 0) std::snprintf(buf, sizeof buf, "%.3f %.3f m ", x0, y0), s += buf;
@@ -4238,7 +4238,7 @@ static std::string chainClip(int k, double cx, double cy, double r, double a, bo
         }
     } else {
         for (int i = 0; i < 16; ++i) {
-            const double t = a + i * M_PI / 8, q = i % 2 ? r : r * 1.25;
+            const double t = a + i * std::numbers::pi / 8, q = i % 2 ? r : r * 1.25;
             std::snprintf(buf, sizeof buf, "%.3f %.3f %s ", cx + q * std::cos(t), cy + q * std::sin(t), i ? "l" : "m");
             s += buf;
         }

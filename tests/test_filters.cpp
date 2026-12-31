@@ -315,12 +315,12 @@ std::vector<uint8_t> serial(const std::vector<uint8_t>& z) {
     return out;
 }
 
-bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads) {
+bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads, bool bytes = true) {
     std::vector<uint8_t> out;
     if (!flateParallel(z.data(), z.size(), [&](std::vector<uint8_t>&& b) {
             out.insert(out.end(), b.begin(), b.end());
             return true;
-        }, chunk, threads))
+        }, chunk, threads, nullptr, bytes))
         return false;
     return out == serial(z);
 }
@@ -466,6 +466,42 @@ TEST_CASE("filters: a guessed start that ends in a final block far from the end 
     const size_t chunks = (z.size() + 199999) / 200000;
     CHECK_MSG(g_flateRedone.load() - redone <= chunks / 4, std::to_string(g_flateRedone.load() - redone));
     CHECK(g_flateZlibRuns.load() - zlib <= chunks / 4);
+}
+
+TEST_CASE("filters: parallel inflate with chunks going on as bytes gives the serial output") {
+    // Once the 32 KB behind a block boundary hold nothing from before the chunk, the chunk goes on as plain bytes.
+    // On and off, over every kind of block and chunks of several sizes; the bit off decodes no chunk as bytes.
+    const auto src = mixed(4 << 20, 17);
+    const std::vector<std::pair<int, int>> ways = {
+        {1, Z_DEFAULT_STRATEGY}, {6, Z_FIXED}, {0, Z_DEFAULT_STRATEGY}, {6, Z_HUFFMAN_ONLY}, {9, Z_RLE}, {4, Z_FILTERED},
+    };
+    const auto z = deflateSegments(src, ways, 90000);
+    int bad = 0;
+    uint64_t before = g_flateByteChunks.load();
+    for (size_t chunk : {size_t(40000), size_t(150000), size_t(700000)})
+        for (int threads : {1, 4}) bad += !parallelMatches(z, chunk, threads, false);
+    CHECK(g_flateByteChunks.load() == before);
+    for (size_t chunk : {size_t(40000), size_t(150000), size_t(700000)})
+        for (int threads : {1, 4}) bad += !parallelMatches(z, chunk, threads, true);
+    CHECK(g_flateByteChunks.load() > before);
+    CHECK(bad == 0);
+
+    // Near misses: a 32000-byte block of noise repeated, so that every match reaches back into the chunk before
+    // and what lies behind each boundary is never all known (no chunk goes on as bytes); and the same with a
+    // single change every 200 KB, after which a chunk's window is its own.
+    std::vector<uint8_t> block(32000), rep;
+    uint32_t r = 3;
+    for (auto& b : block) b = uint8_t((r = r * 1664525u + 1013904223u) >> 24);
+    while (rep.size() < (3u << 20)) rep.insert(rep.end(), block.begin(), block.end());
+    const auto zr = deflateWith(rep, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    before = g_flateByteChunks.load();
+    CHECK(parallelMatches(zr, 4000, 4));
+    CHECK(g_flateByteChunks.load() == before);
+    for (size_t at = 100000; at < rep.size(); at += 200000)
+        for (size_t k = 0; k < 40000 && at + k < rep.size(); ++k) rep[at + k] = uint8_t(rep[at + k] * 7 + 1);
+    const auto zc = deflateWith(rep, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    CHECK(parallelMatches(zc, 4000, 4));
+    CHECK(parallelMatches(zc, 4000, 4, false));
 }
 
 TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {

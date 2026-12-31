@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "fastpath/fast_paths.h"
 #include "io/byte_source.h"
 #include "syntax/filters.h"
 #include "syntax/object.h"
@@ -91,8 +92,9 @@ public:
     // Streams the rows of an image stream whose only filter is FlateDecode (with or without a PNG predictor)
     // or none, without holding the decoded data. Returns false, delivering nothing, for any other chain:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
+    // 'fast': the FastPath bits the decoding may use (the rows are the same either way).
     bool decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
-                    size_t& rows);
+                    size_t& rows, uint32_t fast = kFastAll);
     // For a stream whose last filter is FlateDecode without a predictor, after none or ASCII ones: its compressed
     // bytes, decrypted when the file is encrypted and the ASCII filters undone (into 'decrypted', which then
     // holds them). They can be inflated (flateChunks) on any thread, without the document. Returns false for any

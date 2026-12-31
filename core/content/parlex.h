@@ -81,8 +81,9 @@ public:
     static bool wanted(uint64_t compressedSize, int mode);
 
     // 'progress', when given, records decoded positions against stored ones as the contents are decoded.
+    // 'bytes' as flateParallel's, for the streams inflated on several threads.
     ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize = 0,
-                  ContentProgress* progress = nullptr, bool fastNumbers = false);
+                  ContentProgress* progress = nullptr, bool fastNumbers = false, bool bytes = true);
     ~ParallelLexer();
     ParallelLexer(const ParallelLexer&) = delete;
     ParallelLexer& operator=(const ParallelLexer&) = delete;
@@ -125,6 +126,7 @@ private:
     size_t chunkSize_;
     ContentProgress* progress_ = nullptr;
     bool fastNumbers_ = false;
+    bool bytes_ = true;
     size_t overlap_;
     std::mutex mu_;
     std::condition_variable cv_;

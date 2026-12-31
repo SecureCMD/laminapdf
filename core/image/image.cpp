@@ -668,7 +668,7 @@ void ImageEntry::addMips(size_t base) {
     std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
 }
 
-const ImageLevel* ImageEntry::level(float need, float needU, float needV) {
+const ImageLevel* ImageEntry::level(float need, float needU, float needV, uint32_t fast) {
     if (unsupported) return nullptr;
     need = std::min(need, 1.f);
     std::lock_guard<std::mutex> lk(mu_);
@@ -702,7 +702,7 @@ const ImageLevel* ImageEntry::level(float need, float needU, float needV) {
     const ImageLevel* l = pick();
     if (!l) {
         auto lv = std::make_unique<ImageLevel>();
-        if (!decodeAt(denom, *lv, denomY)) {
+        if (!decodeAt(denom, *lv, denomY, fast)) {
             unsupported = true;
             return nullptr;
         }
@@ -863,7 +863,7 @@ bool ImageEntry::decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLe
 }
 
 
-bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
+bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
     auto num = [&](const char* k, double def) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(def) : def; };
@@ -1113,7 +1113,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY) {
                 ++y;
                 if (y % fv == 0) emit(y / fv - 1, fv);
                 return y < h;
-            }, got);
+            }, got, fast);
             if (!ok) {  // small, or a filter chain that cannot stream: decode whole, then the same box filter
                 if (raw.empty() && !doc.decode(s_, raw, true)) return false;
                 if (raw.size() < rowBytes) return false;

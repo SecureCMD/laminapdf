@@ -1775,7 +1775,7 @@ private:
         // Smaller ones are decoded whole, about twice as fast: their vertices take more memory than the data.
         std::vector<uint8_t> data;
         std::unique_ptr<InflatePipe> reader;
-        if (st->len >= kMeshPipeMin) reader = InflatePipe::open(doc_, st, true);
+        if (st->len >= kMeshPipeMin) reader = InflatePipe::open(doc_, st, true, (opt_.fastPaths & kFastFlateBytes) != 0);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
         // Fast path kFastLatticeMesh: a large lattice whose colours may be worked out on several threads (a
         // parametric value, DeviceRGB, or one tint without separations) is read from the same pipe, its rows
@@ -4222,7 +4222,7 @@ private:
 
     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
         ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr,
-                         (opt_.fastPaths & kFastNumbers) != 0);
+                         (opt_.fastPaths & kFastNumbers) != 0, (opt_.fastPaths & kFastFlateBytes) != 0);
         ParWindow win(pl);
         Ctx c;
         c.uncolored = false;

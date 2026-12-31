@@ -46,7 +46,8 @@ public:
     // decoded before. Thread-safe; the returned level stays valid.
     // need: the finest the drawing needs (samples per device pixel); needU, needV: that along the columns and the
     // rows, when known (an image drawn far finer one way than the other is reduced more that way).
-    const ImageLevel* level(float need, float needU = -1, float needV = -1);
+    // fast: the FastPath bits a decode may use (the level is the same either way).
+    const ImageLevel* level(float need, float needU = -1, float needV = -1, uint32_t fast = kFastAll);
     size_t bytes() const;
     // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
     // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
@@ -70,7 +71,7 @@ public:
 private:
     friend class ImageStore;
     size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
-    bool decodeAt(int denom, ImageLevel& out, int denomY = 0);  // denom: DCT/JPX scaling, or the box factor of other images
+    bool decodeAt(int denom, ImageLevel& out, int denomY = 0, uint32_t fast = kFastAll);  // denom: DCT/JPX scaling, or the box factor of other images
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);

@@ -2306,7 +2306,7 @@ private:
         bool tiled = ie.tiledAt(denom);
         float needU, needV;
         axisNeeds(IM, ie, needU, needV);
-        const ImageLevel* L = tiled ? nullptr : ie.level(need, needU, needV);
+        const ImageLevel* L = tiled ? nullptr : ie.level(need, needU, needV, opt_.fastPaths);
         if (!tiled && (!L || L->w <= 0 || L->h <= 0)) {
             if (!L) st.problems |= kProblemImage;
             return;
@@ -8450,7 +8450,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         auto dec = [&] {
             for (size_t k; (k = nj.fetch_add(1)) < total;) {
                 if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
-                if (k < jobs.size()) jobs[k].first->level(jobs[k].second, jobs[k].u, jobs[k].v);
+                if (k < jobs.size()) jobs[k].first->level(jobs[k].second, jobs[k].u, jobs[k].v, opt.fastPaths);
                 else { auto& t = tjobs[k - jobs.size()]; t.ie->decodeTiles(t.denom, t.tx0, t.ty0, t.tx1, t.ty1); }
             }
         };

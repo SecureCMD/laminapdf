@@ -92,13 +92,17 @@ extern std::atomic<uint64_t> g_flateZlibRuns;
 // How many chunks flateParallel has decoded again from where the one before ends, their own start being wrong or
 // none found (for tests).
 extern std::atomic<uint64_t> g_flateRedone;
+// Chunks of flateParallel that went on as plain bytes (kFastFlateBytes) before their end.
+extern std::atomic<uint64_t> g_flateByteChunks;
 // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
 // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
 // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
 // takes at a time) and 'threads' are chosen when 0.
 // 'consumed', when given, learns as the decoding goes how many bytes of 'in' it will not read again.
+// 'bytes': a chunk decodes to plain bytes from where it can (kFastFlateBytes; the output is the same either way).
 bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
-                   size_t chunk = 0, int threads = 0, const std::function<void(size_t)>& consumed = nullptr);
+                   size_t chunk = 0, int threads = 0, const std::function<void(size_t)>& consumed = nullptr,
+                   bool bytes = true);
 // Undoes the PNG predictor of one row in place: 'row' starts with the row's filter type byte, followed by
 // 'rowBytes' bytes; 'prev' holds the previous decoded row (zeros before the first) and receives this one.
 void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp);

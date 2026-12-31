@@ -25,12 +25,12 @@ public:
     static constexpr size_t kPiece = size_t(1) << 20;
     // 'data' must stay valid until the pipe is destroyed; 'own' (decrypted data) is kept here for that.
     // 'parallel': a large stream may be inflated on several threads (for readers that keep up with that);
-    // 'source', when 'data' lies in it, then gets back the memory of what has been read.
+    // 'source', when 'data' lies in it, then gets back the memory of what has been read; 'bytes' as flateParallel's.
     InflatePipe(const uint8_t* data, size_t len, std::vector<uint8_t> own = {}, bool parallel = false,
-                const ByteSource* source = nullptr)
+                const ByteSource* source = nullptr, bool bytes = true)
         : own_(std::move(own)) {
         if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
-        th_ = std::thread([this, data, len, parallel, source] {
+        th_ = std::thread([this, data, len, parallel, source, bytes] {
             size_t released = 0;
             std::atomic<size_t> in{0};  // input read for the output so far (decoding threads may set it)
             auto raise = [&in](size_t k) {
@@ -51,7 +51,7 @@ public:
                 cv_.notify_all();
                 return true;
             };
-            if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
+            if (!parallel || !flateParallel(data, len, push, 0, 0, consumed, bytes))
                 flateChunks(
                     data, len, kPiece, [&push](const uint8_t* b, size_t n) { return push(std::vector<uint8_t>(b, b + n)); },
                     raise);
@@ -94,12 +94,13 @@ public:
     // Input bytes read to produce the output read so far (by the reading thread).
     size_t inputAt() const { return inAt_; }
     // Opens a pipe over 's' when it is a plain Flate stream (else null).
-    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s, bool parallel = false) {
+    static std::unique_ptr<InflatePipe> open(Document& doc, const Stream* s, bool parallel = false, bool bytes = true) {
         std::vector<uint8_t> dec;
         const uint8_t* data = nullptr;
         size_t len = 0;
         if (!doc.flateSource(s, dec, data, len)) return nullptr;
-        return std::make_unique<InflatePipe>(data, len, std::move(dec), parallel, parallel ? &doc.source() : nullptr);
+        return std::make_unique<InflatePipe>(data, len, std::move(dec), parallel, parallel ? &doc.source() : nullptr,
+                                             bytes);
     }
 
 private:

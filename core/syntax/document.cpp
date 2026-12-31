@@ -1879,7 +1879,7 @@ bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, con
 }
 
 bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
-                          size_t& rows) {
+                          size_t& rows, uint32_t fast) {
     rows = 0;
     if (rowBytes == 0) return false;
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
@@ -1993,7 +1993,7 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
         bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
     }
     const size_t unit = rowBytes + (png ? 1 : 0);
-    InflatePipe pipe(data, len, std::move(dec), true, source_.get());
+    InflatePipe pipe(data, len, std::move(dec), true, source_.get(), (fast & kFastFlateBytes) != 0);
     if (!png) {
         std::vector<uint8_t> cur(unit);
         while (pipe.read(cur.data(), unit) == unit) {

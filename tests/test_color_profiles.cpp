@@ -67,4 +67,30 @@ TEST_CASE("color: CMYK profile grids made on several threads are the bytes of lc
     const uint8_t junk[200] = {1, 2, 3};
     std::vector<uint8_t> n(CmykGrid::kBytes);
     CHECK(!color_detail::cmykProfileNodes(junk, sizeof junk, n.data(), true));
+    CHECK(!color_detail::cmykProfileKeyNodes(junk, sizeof junk, n.data()));
+}
+
+TEST_CASE("color: a profile grid's K axis made alone is the same bytes, and gray takes it until the grid is made") {
+    for (double paper : {100.0, 96.0, 8.0, 1.0}) {
+        const auto icc = std::make_shared<std::vector<uint8_t>>(cmykProfile(paper, 70));
+        std::vector<uint8_t> all(CmykGrid::kBytes);
+        uint8_t key[CmykGrid::kN * 3];
+        CHECK(color_detail::cmykProfileNodes(icc->data(), icc->size(), all.data(), true));
+        CHECK(color_detail::cmykProfileKeyNodes(icc->data(), icc->size(), key));
+        CHECK(std::equal(key, key + sizeof key, all.begin()));  // K fastest: the first 17 nodes
+        int wholeBuilds = 0;
+        auto g = CmykGrid::deferred(
+            [&](uint8_t* nodes) { ++wholeBuilds; return color_detail::cmykProfileNodes(icc->data(), icc->size(), nodes, true); },
+            [&](uint8_t* k) { return color_detail::cmykProfileKeyNodes(icc->data(), icc->size(), k); });
+        const CmykGrid whole(all.data());
+        std::vector<uint32_t> before;
+        for (uint32_t k = 0; k < 256; ++k) before.push_back(g->toRGBA(0, 0, 0, k));
+        CHECK(wholeBuilds == 0);  // gray alone: no grid
+        CHECK(g->toRGBA(10, 0, 0, 7) == whole.toRGBA(10, 0, 0, 7));
+        CHECK(wholeBuilds == 1);
+        for (uint32_t k = 0; k < 256; ++k) {
+            CHECK(before[k] == whole.toRGBA(0, 0, 0, k));
+            CHECK(g->toRGBA(0, 0, 0, k) == before[k]);
+        }
+    }
 }

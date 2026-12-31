@@ -51,6 +51,12 @@ std::shared_ptr<CmykGrid> CmykGrid::deferred(std::function<bool(uint8_t*)> build
     return g;
 }
 
+std::shared_ptr<CmykGrid> CmykGrid::deferred(std::function<bool(uint8_t*)> build, std::function<bool(uint8_t*)> buildKey) {
+    std::shared_ptr<CmykGrid> g = deferred(std::move(build));
+    g->buildKey_ = std::move(buildKey);
+    return g;
+}
+
 void CmykGrid::nodeInputs(uint16_t* in) {
     size_t o = 0;
     auto b = [](int i) { return uint16_t((i * 65535 + 8) / 16); };

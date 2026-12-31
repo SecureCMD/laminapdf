@@ -136,10 +136,14 @@ public:
         cmsCloseProfile(p);
         if (!cmyk) return nullptr;
         auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
-        auto g = CmykGrid::deferred([bytes](uint8_t* nodes) {
-            return color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, true) ||
-                   color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, false);
-        });
+        auto g = CmykGrid::deferred(
+            [bytes](uint8_t* nodes) {
+                return color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, true) ||
+                       color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, false);
+            },
+            [bytes](uint8_t* key) {  // gray drawn as ink needs only these
+                return color_detail::cmykProfileKeyNodes(bytes->data(), bytes->size(), key);
+            });
         g->setInverse(inverseFrom(bytes));
         return g;
     }
@@ -167,7 +171,9 @@ public:
     // Here the samples come from the same pipeline without that step (cmsFLAGS_NOOPTIMIZE keeps the rest of
     // the optimisation), in parallel; the white node is fixed as lcms fixes it; and each grid node is
     // interpolated in that CLUT and rounded to 8 bits as the optimised transform does. False if any step fails.
-    static bool cmykNodes(cmsHPROFILE p, uint8_t* nodes) {
+    // 'key': only the 17 nodes of the K axis (C = M = Y = 0) into nodes[0..50], the same bytes: at those inputs
+    // the CLUT's other nodes weigh exactly 0, so the CLUT holds only the K axis's samples.
+    static bool cmykNodes(cmsHPROFILE p, uint8_t* nodes, bool key = false) {
         static_assert(CmykGrid::kN == 17, "the grid's nodes are those of lcms's CMYK CLUT (17 per channel)");
         const int intent = iccIntent() == 1 ? INTENT_RELATIVE_COLORIMETRIC : INTENT_PERCEPTUAL;
         const cmsUInt32Number flags = cmsFLAGS_NOCACHE | cmsFLAGS_NOOPTIMIZE |
@@ -176,10 +182,10 @@ public:
         cmsHTRANSFORM t = srgb ? cmsCreateTransform(p, TYPE_CMYK_16, srgb, TYPE_RGB_16, cmsUInt32Number(intent), flags) : nullptr;
         if (srgb) cmsCloseProfile(srgb);
         if (!t) return false;
-        const size_t n = CmykGrid::kBytes / 3;
-        std::vector<uint16_t> in(n * 4), table(n * 3);
-        CmykGrid::nodeInputs(in.data());
-        const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        const size_t all = CmykGrid::kBytes / 3, n = key ? size_t(CmykGrid::kN) : all;
+        std::vector<uint16_t> in(all * 4), table(all * 3);
+        CmykGrid::nodeInputs(in.data());  // K fastest: the first 17 nodes are the K axis
+        const unsigned threads = key ? 1u : std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
         auto inParallel = [&](auto&& fn) {
             const size_t step = (n + threads - 1) / threads;
             forkJoin(int(threads), [&](int i) {
@@ -290,6 +296,14 @@ bool color_detail::cmykProfileNodes(const uint8_t* icc, size_t len, uint8_t* nod
             cmsDeleteTransform(t);
         }
     }
+    cmsCloseProfile(q);
+    return ok;
+}
+
+bool color_detail::cmykProfileKeyNodes(const uint8_t* icc, size_t len, uint8_t* key) {
+    cmsHPROFILE q = cmsOpenProfileFromMem(icc, cmsUInt32Number(len));
+    if (!q) return false;
+    const bool ok = cmsGetColorSpace(q) == cmsSigCmykData && IccLink::cmykNodes(q, key, true);
     cmsCloseProfile(q);
     return ok;
 }

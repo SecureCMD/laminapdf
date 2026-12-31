@@ -22,6 +22,7 @@
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "displaylist/display_list.h"
+#include "fastpath/fast_paths.h"
 #include "font/font.h"
 #include "image/image.h"
 #include "pdf_builder.h"
@@ -2939,6 +2940,56 @@ TEST_CASE("render: a Mandelbrot set computed by the page's own function") {
     CHECK(near(px(-1.0, 0.0), 0, 0, 0));        // period-2 bulb
     CHECK(near(px(0.5, 0.0), 255, 255, 255));   // escapes
     CHECK(near(px(-1.9, 1.2), 255, 255, 255));
+}
+
+TEST_CASE("render: an iterated function shading draws the same with and without its fast path") {
+    // An escape-time step written several equivalent ways (2x as x + x, x + 1 as x - -1, b - a as -(a - b), a
+    // comparison as the negation of its opposite), then a step with a trap after the first 300; and integer
+    // rounds of a Feistel network, linear and quadratic, modulo a prime and in 12 bits.
+    const char* forms[] = {
+        "2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub abs 4 index "
+        "add exch 3 index add 3 -1 roll 1 add 3 1 roll } if\n",
+        "2 copy dup mul exch dup mul add 4 ge not { 2 copy mul dup add 3 -2 roll dup mul exch dup mul sub neg abs 4 "
+        "index add exch 3 index add 3 2 roll -1 sub 3 1 roll } if\n",
+        "2 copy 0 index mul exch dup mul exch add 4 exch gt { 2 copy exch mul 2 exch mul 3 1 roll dup mul exch 1 copy "
+        "mul exch sub abs 4 index exch add 2 1 roll 3 index add 3 -1 roll 1 exch add 3 -2 roll } if\n",
+    };
+    std::string ps = "{ 0 0 0\n";
+    for (int i = 0; i < 1500; ++i) {
+        ps += forms[(i * 7 + i / 5) % 3];
+        if (i >= 300) ps += "2 copy 9000 mul sin exch 9000 mul sin mul 0.85 gt { exch pop 100 exch } if\n";
+    }
+    ps += "pop pop 3 -2 roll pop pop dup 1500 ge { pop 0 } { 0.37 mul sin 1 add 2 div } ifelse }";
+    std::string rounds = "{ cvi exch cvi exch\n";
+    for (int i = 0; i < 3000; ++i) {
+        const int k = (i * 7919) % 3001, c = 2 + (i * 104729) % 2999;
+        if (i < 1500) rounds += i % 3 == 1 ? "dup dup mul " + std::to_string(k) + " add 3 -1 roll add 3001 mod\n"
+                                           : "dup " + std::to_string(c) + " mul " + std::to_string(k) + " exch add 3 2 roll exch add 3001 mod\n";
+        else rounds += std::string(i % 2 ? "dup 1 copy mul " : "dup " + std::to_string(c % 4096) + " mul ") + std::to_string(k) +
+                       " add 3 -1 roll " + (i % 4 < 2 ? "xor" : "add") + (i % 3 ? " 4095 and\n" : " 4096 mod\n");
+    }
+    rounds += "exch 4095 div exch 4095 div 1 2 index sub }";
+    const std::string shadings[] = {
+        "<< /ShadingType 1 /ColorSpace /DeviceGray /Domain [-1.7195 1.0031 -1.3177 1.4049] "
+        "/Matrix [0 -36.72959670903 36.72959670903 0 48.39858958349 36.84345845883] /Function 5 0 R >>",
+        "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1000 0 1000] /Matrix [0.1 0 0 0.1 0 0] /Function 5 0 R >>",
+    };
+    const std::string functions[] = {
+        streamObj("/FunctionType 4 /Domain [-1.7195 1.0031 -1.3177 1.4049] /Range [0 1]", ps),
+        streamObj("/FunctionType 4 /Domain [0 1000 0 1000] /Range [0 1 0 1 0 1]", rounds),
+    };
+    for (int t = 0; t < 2; ++t) {
+        const std::string pdf = onePage("/Sh sh", "/Shading << /Sh 6 0 R >>", "", {functions[t], shadings[t]});
+        RenderSetup on, off;
+        off.fastPaths = 0;
+        on.fastPaths = kFastCalculator;
+        for (const int threads : {1, 4}) {
+            on.threads = off.threads = threads;
+            const Rendered a = render(pdf, on), b = render(pdf, off);
+            CHECK(a.ok && b.ok && a.w == 100 && a.h == 100);
+            CHECK(a.px == b.px);
+        }
+    }
 }
 
 TEST_CASE("render: an iterated function shading gets each pixel centre's exact domain point") {

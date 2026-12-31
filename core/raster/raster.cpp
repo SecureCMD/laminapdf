@@ -50,6 +50,7 @@
 #include <exception>
 #include <condition_variable>
 #include <tuple>
+#include <future>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -471,6 +472,26 @@ struct LatShare {
     };
     std::mutex mu;
     std::vector<Entry> entries;
+};
+
+// Whether a thin stroke of many verbs is dense (Band::measureWhole), decided once for the page by the first band
+// that draws it, at the matrix and width it is drawn with.
+struct DenseShare {
+    struct Key {
+        const void* cmd;
+        double m[6];
+        float hw;
+        bool operator==(const Key&) const = default;
+    };
+    struct Hash {
+        size_t operator()(const Key& k) const {
+            size_t h = std::hash<const void*>()(k.cmd);
+            for (double v : k.m) h = h * 1000003u ^ std::hash<double>()(v);
+            return h * 1000003u ^ std::hash<float>()(k.hw);
+        }
+    };
+    std::mutex mu;
+    std::unordered_map<Key, std::shared_future<bool>, Hash> dense;  // the first band to ask decides, the others wait
 };
 
 // Textures of point-sampled groups (Band::pointGroup), shared by the bands of a page. Each is immutable once
@@ -1639,6 +1660,7 @@ private:
     bool wholeBlock() const { return Y0_ == blockY0() && Y1_ == blockY1(); }
     // Emits through 'emit' over the band's whole block, totalling crossings and stroke length without
     // accumulating; returns whether the outline is dense there (meaningful for kDenseMinVerbs verbs or more).
+
     // A guess (it only orders the passes): more verbs than twice the device pixels of the path's box.
     bool likelyDense(const DL& d, const Cmd& c, const Mat& M) const {
         if (!validBox(d.box(c))) return false;
@@ -1718,6 +1740,33 @@ private:
             rmax_ = std::max(rmax_, r);
         });
         return true;
+    }
+
+    // As measure, over every page row the path's box reaches instead of the band's block: one decision for the
+    // whole path, the same in every band (decided block by block, a stroke near the threshold was drawn one way
+    // in one block and the other way in the next, with a seam between them).
+    template <class F>
+    bool measureWhole(const DL& d, const Cmd& c, const Mat& M, float pad, F&& emit) {
+        if (!validBox(d.box(c))) return false;
+        const DevBox b = xfBox(M, d.box(c));
+        const int y0 = Y0_, y1 = Y1_, h = H_, r0 = rmin_, r1 = rmax_;
+        Y0_ = std::max(0, int(std::floor(b.y0 - pad)));
+        Y1_ = std::max(Y0_ + 1, int(std::min(double(pageH_), std::ceil(double(b.y1) + pad))));
+        H_ = Y1_ - Y0_;
+        rmin_ = H_; rmax_ = -1;
+        capture_ = kMeasure;
+        dEdges_.clear();
+        capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
+        emit();
+        bool dense = false;
+        if (capDy_ > 0 && rmax_ >= rmin_) {
+            const int a = std::max(rmin_, 0), z = std::min(rmax_, H_ - 1);
+            const double width = std::clamp(capHi_, 0.0, double(W_)) - std::clamp(capLo_, 0.0, double(W_));
+            dense = z >= a && capDy_ >= kDenseCrossings * std::max(1.0, width) * double(z - a + 1);
+        }
+        Y0_ = y0; Y1_ = y1; H_ = h; rmin_ = r0; rmax_ = r1;
+        capture_ = kNoCapture;
+        return dense;
     }
 
     void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
@@ -1808,11 +1857,39 @@ private:
                 forceDense_ = true;
                 if (perSub_) { perSub_ = false; wideOp_ = false; }
             }
-            // A line likely dense is measured first (a pass that accumulates nothing), so that a dense one is not
-            // also drawn widened only to be thrown away; the decision is the same either way.
-            const bool tryDense = wholeBlock() && wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
-                                  W_ < (1 << (30 - kDenseShift)) && likelyDense(d, c, M) &&
-                                  measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
+            // Whether a thin stroke of many verbs is dense is decided once, over the whole stroke (a pass that
+            // accumulates nothing), the same in every band and block.
+            // By coverage only: both ways give the stroke's own ink there, so the choice changes no look. Under the
+            // 1 px policy the two ways look different, and which a stroke takes is the policy's (block by block).
+            const bool thinMany = !thinFull_ && wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
+                                  W_ < (1 << (30 - kDenseShift)) && !forceDense_;
+            bool strokeDense = false;
+            if (thinMany) {
+                auto decide = [&] { return measureWhole(d, c, M, hw + 2.f, [&] { emitStroke(d, c, M, hw, ss, dash, phase); }); };
+                if (denseShare_ && tileDepth_ == 0) {  // once for the page
+                    const DenseShare::Key key{&c, {M.a, M.b, M.c, M.d, M.e, M.f}, hw};
+                    std::promise<bool> mine;
+                    std::shared_future<bool> f;
+                    bool first = false;
+                    {
+                        std::lock_guard<std::mutex> lk(denseShare_->mu);
+                        auto [it, added] = denseShare_->dense.try_emplace(key);
+                        if (added) it->second = mine.get_future().share(), first = true;
+                        f = it->second;
+                    }
+                    if (first) mine.set_value(decide());
+                    strokeDense = f.get();
+                } else {
+                    strokeDense = decide();
+                }
+            }
+            // Otherwise a line likely dense is measured first over the block (a pass that accumulates nothing), so
+            // that a dense one is not also drawn widened only to be thrown away; the decision is the same either way.
+            const bool tryDense = wholeBlock() &&
+                                  (thinMany ? strokeDense
+                                            : wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
+                                                  W_ < (1 << (30 - kDenseShift)) && !forceDense_ && likelyDense(d, c, M) &&
+                                                  measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); }));
             if (forceDense_) {  // known before drawing: drawn once, at its true width, and unioned
                 hw = wdev * 0.5f * vpx_;
                 sampling_ = (combining_ && !loneNow_) || maskOut_;
@@ -1820,9 +1897,10 @@ private:
                 startCapture(c.b, kStore);
                 denseKnown_ = 1;
                 emitStroke(d, c, M, hw, ss, dash, phase);
-            } else if (tryDense) {
+            } else if (tryDense) {  // measured dense: the decision stands for the edges at the true width too
                 discard();
                 startCapture(c.b, kStore);
+                denseKnown_ = 1;
                 hw = wdev * 0.5f * vpx_;
                 sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                 if (!thinFull_) alpha /= wdev;
@@ -1830,16 +1908,18 @@ private:
             } else if (wholeBlock()) {
                 startCapture(c.b);
                 emitStroke(d, c, M, hw, ss, dash, phase);
-                if (wdev > 0.f && wdev < 1.f && captureDense()) {
+                if (wdev > 0.f && wdev < 1.f && !thinMany && captureDense()) {
                     // Lines this packed are drawn at their true width and unioned: widened to a pixel, they would
-                    // merge into a solid area.
+                    // merge into a solid area. Unioned whatever the edges at that width measure: thinner, they
+                    // cross fewer rows, and left to area accumulation, lines over each other would add up.
                     discard();
                     startCapture(c.b, kStore);
+                    denseKnown_ = 1;
                     hw = wdev * 0.5f * vpx_;
                     sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
                     emitStroke(d, c, M, hw, ss, dash, phase);
-                } else if (captureDense()) {
+                } else if (!thinMany && captureDense()) {  // a thin one: decided above, for the whole stroke
                     startCapture(c.b, kStoreOnly);
                     emitStroke(d, c, M, hw, ss, dash, phase);
                 } else if (thin) {
@@ -1854,11 +1934,12 @@ private:
                     dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); }) && many;
                     len = strokeLen_;
                 }
+                if (thinMany) dense = strokeDense;
                 if (dense && wdev > 0.f && wdev < 1.f) {
                     hw = wdev * 0.5f * vpx_;
                     sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;
-                    dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
+                    if (!thinMany) dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
                     startCapture(c.b, kStore);
                 } else {
                     startCapture(c.b, dense ? kStore : kNoCapture);
@@ -8003,6 +8084,7 @@ private:
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
     NeedleShare* needleShare_ = nullptr;  // set by rasterize: needles of crossing-path fills (needleFill)
+    DenseShare* denseShare_ = nullptr;  // set by rasterize: thin strokes' density, decided once for its bands
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
     double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
@@ -8483,6 +8565,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
     NeedleShare needleShare;
+    DenseShare denseShare;
     ThinDenShare thinDen;
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     PtShare ptShare;
@@ -8507,6 +8590,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.rings_ = ringsOn ? &rings : nullptr;
         band.latShare_ = &latShare;
         band.needleShare_ = &needleShare;
+        band.denseShare_ = &denseShare;
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
         band.stackTop_ = stackHere();

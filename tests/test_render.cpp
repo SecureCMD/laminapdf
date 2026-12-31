@@ -5382,6 +5382,22 @@ TEST_CASE("render: a non-embedded ZapfDingbats draws its dingbats at its standar
     CHECK(darkPixels(neg) > 2 * darkPixels(one));
 }
 
+TEST_CASE("render: a non-embedded ZapfDingbats draws the check mark in the box of its standard glyph") {
+    // a20 (code 4) at 80 points from (5, 20): its standard box, 35 -14 811 705 thousandths, from x 7.8 to 69.9 and
+    // y 18.9 to 76.4 (page 100 high: rows 23.6 to 81.1 from the top).
+    const std::string zd = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >> >>";
+    Rendered r = render(onePage("BT /F1 80 Tf 5 20 Td (4) Tj ET", zd));
+    CHECK(r.ok);
+    int x0 = r.w, y0 = r.h, x1 = -1, y1 = -1;
+    for (int y = 0; y < r.h; ++y)
+        for (int x = 0; x < r.w; ++x)
+            if (G(r.at(x, y)) < 128) x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
+    CHECK_MSG(std::abs(x0 - 8) <= 2, "left " + std::to_string(x0));
+    CHECK_MSG(std::abs(x1 - 69) <= 2, "right " + std::to_string(x1));
+    CHECK_MSG(std::abs(y0 - 24) <= 2, "top " + std::to_string(y0));
+    CHECK_MSG(std::abs(y1 - 80) <= 2, "bottom " + std::to_string(y1));
+}
+
 TEST_CASE("render: a code a standard font has no glyph for advances by .notdef, as wide as its space") {
     // Code 1 has no glyph in Helvetica, Times-Roman or Courier: it moves the next glyph by 278, 250 or 600.
     const struct {

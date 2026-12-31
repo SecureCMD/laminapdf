@@ -17,7 +17,8 @@ are fetched at build time from pinned upstream releases (verified by SHA-256).
 | [Liberation fonts](https://github.com/liberationfonts/liberation-fonts) | 2.1.5 | SIL OFL 1.1 | Substitutes for non-embedded fonts (data, not linked) |
 | [TeX Gyre](https://www.gust.org.pl/projects/e-foundry/tex-gyre) Termes, Heros | 2.004 (package 2.501) | GUST Font License (LPPL 1.3c), in [tex-gyre](tex-gyre) | Substitutes for non-embedded fonts (data, not linked) |
 | [TeX Gyre Termes Math](https://www.gust.org.pl/projects/e-foundry/tg-math) | 1.543 | GUST Font License (LPPL 1.3c), in [tex-gyre](tex-gyre) | Symbols of a non-embedded Symbol font (data, not linked) |
-| [Noto Sans Symbols 2, Noto Sans Symbols](https://github.com/notofonts/symbols) | google/fonts 8b0a1d0 | SIL OFL 1.1 | Dingbats of a non-embedded ZapfDingbats (data, not linked) |
+| [URW base-35 D050000L](https://github.com/ArtifexSoftware/urw-base35-fonts) | 20200910 (c151055) | AGPL 3 with a font exception (URW-base35-LICENSE.txt, URW-base35-COPYING.txt in the font folder) | Dingbats of a non-embedded ZapfDingbats (data, not linked) |
+| [Noto Sans Symbols 2, Noto Sans Symbols](https://github.com/notofonts/symbols) | google/fonts 8b0a1d0 | SIL OFL 1.1 | Dingbats the font above lacks (data, not linked) |
 
 ## Included data
 

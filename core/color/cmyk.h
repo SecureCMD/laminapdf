@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,6 +30,10 @@ public:
     // A grid whose nodes are made on first use: build(nodes) fills the kBytes of nodes, at most once, maybe on
     // another thread. Returns false to take the built-in table's nodes instead.
     static std::shared_ptr<CmykGrid> deferred(std::function<bool(uint8_t*)> build);
+    // The same, with buildKey(nodes) filling only the 17 nodes of the K axis (C = M = Y = 0, 51 bytes), the same
+    // bytes build gives them: colours without C, M and Y (gray drawn as ink) take those until the whole grid is
+    // made for another colour. Returns false to make the whole grid instead.
+    static std::shared_ptr<CmykGrid> deferred(std::function<bool(uint8_t*)> build, std::function<bool(uint8_t*)> buildKey);
     // The batch of nodes fromBatch converts (16-bit C, M, Y, K per node, K fastest): fn converts it into 'nodes'.
     static void fillBatch(const std::function<void(const uint16_t*, uint8_t*, size_t)>& fn, uint8_t* nodes);
     // That batch: 4 x 16-bit per node (kBytes / 3 nodes) into 'in'.
@@ -61,13 +66,25 @@ private:
                 g_ = build_(own_.data()) ? own_.data() : nullptr;
                 if (!g_) own_.clear();
                 if (!g_) g_ = reference().g_;
+                whole_.store(true, std::memory_order_release);
             });
         return g_;
+    }
+    // The K axis's 17 nodes while the whole grid is not made, from buildKey_; null to use the whole grid.
+    const uint8_t* keyNodes() const {
+        if (!buildKey_ || whole_.load(std::memory_order_acquire)) return nullptr;
+        std::call_once(keyBuilt_, [this] { keyOk_ = buildKey_(key_); });
+        return keyOk_ ? key_ : nullptr;
     }
     mutable std::vector<uint8_t> own_;
     mutable const uint8_t* g_;
     std::function<bool(uint8_t*)> build_;  // deferred: set before the grid is shared, never changed
     mutable std::once_flag built_;
+    mutable std::atomic<bool> whole_{false};  // the whole grid is made (g_ set)
+    std::function<bool(uint8_t*)> buildKey_;  // like build_
+    mutable std::once_flag keyBuilt_;
+    mutable bool keyOk_ = false;
+    mutable uint8_t key_[kN * 3] = {};
     struct Inverse {
         std::once_flag once;
         int n = 17;              // nodes per axis
@@ -101,6 +118,20 @@ inline constexpr int kStride[4] = {17 * 17 * 17 * 3, 17 * 17 * 3, 17 * 3, 3};  /
 
 // Inline: it runs once per pixel of CMYK images.
 inline uint32_t CmykGrid::toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k) const {
+    auto px = [](int a) { return uint32_t(std::clamp((a + 128) >> 8, 0, 255)); };
+    if ((c | m | y) == 0 && buildKey_) {
+        if (const uint8_t* kn = keyNodes()) {  // the same walk as below, which takes only K-axis nodes here
+            k = std::min(k, 255u);
+            const uint8_t* p = kn + cmyk_detail::kAxis.cell[k] * 3;
+            int acc0 = p[0] << 8, acc1 = p[1] << 8, acc2 = p[2] << 8;
+            if (const int f = cmyk_detail::kAxis.frac[k]) {
+                acc0 += (int(p[3]) - int(p[0])) * f;
+                acc1 += (int(p[4]) - int(p[1])) * f;
+                acc2 += (int(p[5]) - int(p[2])) * f;
+            }
+            return 0xff000000u | px(acc2) << 16 | px(acc1) << 8 | px(acc0);
+        }
+    }
     const uint8_t* g = nodes();
     auto node = [g](int off) { return g + off; };
     c = std::min(c, 255u); m = std::min(m, 255u); y = std::min(y, 255u); k = std::min(k, 255u);
@@ -123,7 +154,6 @@ inline uint32_t CmykGrid::toRGBA(uint32_t c, uint32_t m, uint32_t y, uint32_t k)
         acc1 += (int(q1[1]) - int(q0[1])) * f;
         acc2 += (int(q1[2]) - int(q0[2])) * f;
     }
-    auto px = [](int a) { return uint32_t(std::clamp((a + 128) >> 8, 0, 255)); };
     return 0xff000000u | px(acc2) << 16 | px(acc1) << 8 | px(acc0);
 }
 

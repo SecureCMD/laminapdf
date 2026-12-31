@@ -1136,34 +1136,65 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
             std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
             std::vector<uint64_t> lut64;     // (8-bit table path: the table split two channels a word)
             int y = 0;
+            // Two colours: the set bits of each block, counted row by row; a block's sums are its counts of
+            // each colour times that colour, as adding the colours sample by sample would give them.
+            const bool twoColours = lutPath && bpc == 1 && !keyed;
+            std::vector<uint32_t> ones(twoColours ? size_t(out.w) : 0, 0);
+            uint32_t c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+            if (twoColours)
+                for (int ch = 0; ch < 4; ++ch) {
+                    c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
+                    c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
+                }
             auto emit = [&](int oy, int ny) {
+                if (twoColours)
+                    for (int ox = 0; ox < out.w; ++ox) {
+                        const uint32_t k = ones[size_t(ox)], n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
+                        for (int ch = 0; ch < 4; ++ch) sum[size_t(ox) * 4 + ch] = k * c1[ch] + (n - k) * c0[ch];
+                        ones[size_t(ox)] = 0;
+                    }
                 uint32_t* o = &px[size_t(oy) * out.w];
+                uint32_t lastN = 0, lastV = 0;  // a block summing as the one before it averages as it did
+                const uint32_t* lastS = nullptr;
                 for (int ox = 0; ox < out.w; ++ox) {
                     const uint32_t n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
+                    const uint32_t* sv = &sum[size_t(ox) * 4];
+                    if (lastS && n == lastN && sv[0] == lastS[0] && sv[1] == lastS[1] && sv[2] == lastS[2] &&
+                        sv[3] == lastS[3]) {
+                        o[ox] = lastV;
+                        continue;
+                    }
                     uint32_t v = 0;
-                    for (int ch = 0; ch < 4; ++ch) v |= ((sum[size_t(ox) * 4 + ch] + n / 2) / n) << (8 * ch);
+                    for (int ch = 0; ch < 4; ++ch) v |= ((sv[ch] + n / 2) / n) << (8 * ch);
                     o[ox] = v;
+                    lastN = n, lastV = v, lastS = sv;
                 }
                 std::fill(sum.begin(), sum.end(), 0u);
             };
             // One source row into the sums of its blocks. 8-bit RGB is summed from the samples directly.
             auto accumulate = [&](const uint8_t* r) {
-                if (lutPath && bpc == 1 && !keyed) {  // two colours: count the set bits of each block
-                    uint32_t c0[4], c1[4];
-                    for (int ch = 0; ch < 4; ++ch) {
-                        c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
-                        c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
+                if (twoColours) {  // two colours: count the set bits of each block
+                    int x0 = 0;
+                    // Only the set bits of each block are counted here; emit() makes the sums from them.
+                    uint32_t* o1 = ones.data();
+                    if (8 % f == 0) {  // blocks inside bytes: each byte's f-bit groups in turn
+                        const int per = 8 / f, whole = w / 8;
+                        const unsigned groupMask = (1u << f) - 1;
+                        for (int b8 = 0; b8 < whole; ++b8) {
+                            const unsigned byte = r[b8];
+                            for (int g = 0; g < per; ++g)
+                                *o1++ += uint32_t(std::popcount((byte >> (8 - f * (g + 1))) & groupMask));
+                        }
+                        x0 = whole * 8;
                     }
-                    uint32_t* a = sum.data();
-                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                    for (; x0 < w; x0 += f, ++o1) {
                         const int x1 = std::min(w, x0 + f);
-                        uint32_t ones = 0;
+                        uint32_t one = 0;
                         int x = x0;
-                        for (; x < x1 && (x & 7); ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
-                        for (; x + 8 <= x1; x += 8) ones += uint32_t(std::popcount(unsigned(r[x >> 3])));
-                        for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
-                        const uint32_t zeros = uint32_t(x1 - x0) - ones;
-                        for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                        for (; x < x1 && (x & 7); ++x) one += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        for (; x + 8 <= x1; x += 8) one += uint32_t(std::popcount(unsigned(r[x >> 3])));
+                        for (; x < x1; ++x) one += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        *o1 += one;
                     }
                     return;
                 }

@@ -2571,6 +2571,51 @@ TEST_CASE("render: an image reduced while decoding keeps its edges in place when
     }
 }
 
+TEST_CASE("render: two-colour images reduced while decoding give what their samples one a byte give") {
+    // The same samples, one bit each and one byte each, through an indexed palette of two colours that differ
+    // in every channel: reduced in blocks (some short at the right and bottom edges), they average alike. Rows
+    // and columns of one colour, runs of one block repeated and runs that change every block are all there.
+    for (int wd : {203, 64, 37, 517})
+        for (int ht : {157, 96, 41}) {
+            std::string bits, bytes;
+            uint32_t seed = uint32_t(wd * 131 + ht);
+            const int rowBytes = (wd + 7) / 8;
+            for (int y = 0; y < ht; ++y) {
+                std::string row(size_t(rowBytes), '\0');
+                for (int x = 0; x < wd; ++x) {
+                    seed = seed * 1103515245u + 12345u;
+                    bool on = (seed >> 16) % 3 == 0;
+                    if (y % 17 < 5) on = false;           // runs of one colour
+                    else if (y % 17 < 8) on = x % 2;      // a change every sample
+                    else if (x > wd * 2 / 3) on = true;   // the other colour up to the edge
+                    if (on) row[size_t(x / 8)] = char(uint8_t(row[size_t(x / 8)]) | (0x80u >> (x % 8)));
+                    bytes += on ? '\1' : '\0';
+                }
+                bits += row;
+            }
+            const std::string cs = "/ColorSpace [/Indexed /DeviceRGB 1 <2050A0E0C010>] ";
+            const std::string dims = "/Width " + std::to_string(wd) + " /Height " + std::to_string(ht) + " ";
+            const std::string one = streamObj("/Type /XObject /Subtype /Image " + dims + cs + "/BitsPerComponent 1 "
+                                              "/Filter /FlateDecode", zlibCompress(bits));
+            const std::string eight = streamObj("/Type /XObject /Subtype /Image " + dims + cs + "/BitsPerComponent 8 "
+                                                "/Filter /FlateDecode", zlibCompress(bytes));
+            const std::string draw = "q 100 0 0 100 0 0 cm /I0 Do Q";
+            for (int width : {9, 23, 50, 61, 100}) {
+                RenderSetup rs;
+                rs.width = width;
+                const Rendered a = render(onePage(draw, "/XObject << /I0 5 0 R >>", "", {one}), rs);
+                const Rendered b = render(onePage(draw, "/XObject << /I0 5 0 R >>", "", {eight}), rs);
+                CHECK(a.ok);
+                CHECK(b.ok);
+                if (!a.ok || !b.ok) return;
+                size_t diff = 0;
+                for (size_t i = 0; i < a.px.size(); ++i) diff += a.px[i] != b.px[i];
+                CHECK_MSG(diff == 0, std::to_string(wd) + " x " + std::to_string(ht) + " at " + std::to_string(width) +
+                                         " px: " + std::to_string(diff));
+            }
+        }
+}
+
 TEST_CASE("render: dots thinner than a pixel drawn by coverage carry their own area") {
     // 400 zero-length round-capped strokes 0.8 units wide, 2 units apart, each its own stroke (points as a CAD
     // plan writes them). By coverage a dot is widened to a pixel at an opacity of its width, as lines are; a dot's

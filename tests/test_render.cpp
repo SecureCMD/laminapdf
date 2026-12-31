@@ -1228,6 +1228,43 @@ TEST_CASE("render: images the exact reduction does not take draw as before") {
     }
 }
 
+TEST_CASE("render: copies of a group smaller than a few pixels keep the colours of what they hold") {
+    // A group of fine stripes blended with Difference over a red half, 900 copies of it 3 px across: each pixel
+    // shows the mean of what a copy holds, as the same page drawn 8 times larger and reduced shows it.
+    std::string stripes = "1 0 0 rg 0 0 5 10 re f /D gs 0 0 1 rg";
+    for (int i = 0; i < 40; ++i) stripes += " " + std::to_string(i * 0.25) + " 0 0.125 10 re f";
+    std::string page;
+    for (int y = 0; y < 30; ++y)
+        for (int x = 0; x < 30; ++x)
+            page += "q 0.3 0 0 0.3 " + std::to_string(5 + x * 3) + " " + std::to_string(5 + y * 3) + " cm /F Do Q ";
+    const std::string pdf =
+        onePage(page, "/XObject << /F 5 0 R >>", "",
+                {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency /I true >> "
+                           "/Resources << /ExtGState << /D << /BM /Difference >> >> >>",
+                           stripes)});
+    RenderSetup one, big;
+    one.pointGroups = big.pointGroups = false;
+    one.thinFull = big.thinFull = false;  // thin shapes keep their true coverage
+    big.width = 800;
+    const Rendered a = render(pdf, one), b = render(pdf, big);
+    CHECK((a.ok && b.ok));
+    if (!a.ok || !b.ok) return;
+    double signedSum = 0, absSum = 0;
+    int n = 0;
+    for (int y = 6; y < 94; ++y)
+        for (int x = 6; x < 94; ++x)
+            for (int k = 0; k < 24; k += 8) {
+                double m = 0;
+                for (int j = 0; j < 8; ++j)
+                    for (int i = 0; i < 8; ++i) m += (b.at(8 * x + i, 8 * y + j) >> k) & 0xff;
+                const double d = double((a.at(x, y) >> k) & 0xff) - m / 64;
+                signedSum += d, absSum += std::fabs(d), ++n;
+            }
+    const std::string got = "signed " + std::to_string(signedSum / n) + " mean " + std::to_string(absSum / n);
+    CHECK_MSG(std::fabs(signedSum / n) < 0.5, got);
+    CHECK_MSG(absSum / n < 3.0, got);
+}
+
 TEST_CASE("render: text with a substituted standard font") {
     const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));

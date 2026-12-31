@@ -16,6 +16,7 @@ enum FastPath : uint32_t {
     kFastCrossingPath = 1u << 4,   // single paths with very many self-crossing edges
     // 1u << 5: repeated identical instances (reserved)
     kFastPointTexel = 1u << 6,     // point-sampled groups: work shared by the points of one texel
+    kFastCalcLanes16 = 1u << 15,   // calculator round chains modulo a power of two on 16-bit lanes
     kFastAll = 0xffffffffu,
 };
 

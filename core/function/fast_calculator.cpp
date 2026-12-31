@@ -28,8 +28,14 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "cpu/per_thread.h"
+#include "fastpath/fast_paths.h"
 #include "function/intloop.h"
 #include "syntax/lexer.h"
 
@@ -358,6 +364,9 @@ struct Round {
 };
 struct Chain {
     std::vector<Round> rounds;
+    // Stretches of two or more rounds whose modulus is a power of two up to 2^16 (from, to): z depends only on
+    // the operands' low 16 bits, so they run on 16-bit lanes in wrapping arithmetic.
+    std::vector<std::pair<uint32_t, uint32_t>> low;
 };
 
 struct Item {
@@ -378,6 +387,7 @@ public:
     std::vector<Item> items;
     std::vector<double> consts;  // registers 0 .. consts.size() - 1
     int maxDepth = 1, regs = 1;
+    uint32_t paths = 0;  // the FastPath bits in force
 
     bool init(Document& doc, const Obj& o, std::unique_ptr<PdfFunction>& gen);
     bool buildChain(const std::vector<RoundSpec>& rounds, const std::vector<Val>& st, const Item& prev,
@@ -1011,6 +1021,13 @@ bool FastCalc::init(Document& doc, const Obj& o, std::unique_ptr<PdfFunction>& g
                 if (!rd.fn) return false;
                 it.ch.rounds.push_back(rd);
             }
+            for (size_t i = 0; (paths & kFastCalcLanes16) && i < it.ch.rounds.size();) {
+                size_t j = i;
+                auto pow2 = [&](size_t q) { const int32_t mq = it.ch.rounds[q].m; return mq <= 65536 && (mq & (mq - 1)) == 0; };
+                while (j < it.ch.rounds.size() && pow2(j)) ++j;
+                if (j - i >= 2) it.ch.low.push_back({uint32_t(i), uint32_t(j)});
+                i = j + 1;
+            }
             for (int v : start) it.outRegs.push_back(v);
             items.push_back(std::move(it));
             pins.push_back(start);
@@ -1327,6 +1344,62 @@ void FastCalc::runLoop(const Loop& L, double* R, std::vector<double>& P, int wid
     }
 }
 
+namespace {
+
+// One round on kChunk 16-bit lanes in wrapping arithmetic: a = ((b * (sq ? b : c) + k) op a) & mask, op + or xor.
+template <bool Sq, bool Xr>
+inline void lowRoundT(uint16_t* a, const uint16_t* b, uint16_t mask, uint16_t k, uint16_t c) {
+    constexpr int kChunk = 256;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint16x8_t vm = vdupq_n_u16(mask), vk = vdupq_n_u16(k), vc = vdupq_n_u16(c);
+    for (int l = 0; l < kChunk; l += 8) {
+        const uint16x8_t vb = vld1q_u16(b + l), va = vld1q_u16(a + l);
+        const uint16x8_t t = vaddq_u16(vmulq_u16(vb, Sq ? vb : vc), vk);
+        vst1q_u16(a + l, vandq_u16(Xr ? veorq_u16(t, va) : vaddq_u16(t, va), vm));
+    }
+#elif defined(__SSE2__) || defined(_M_X64)
+    const __m128i vm = _mm_set1_epi16(short(mask)), vk = _mm_set1_epi16(short(k)), vc = _mm_set1_epi16(short(c));
+    for (int l = 0; l < kChunk; l += 8) {
+        const __m128i vb = _mm_load_si128(reinterpret_cast<const __m128i*>(b + l));
+        const __m128i va = _mm_load_si128(reinterpret_cast<const __m128i*>(a + l));
+        const __m128i t = _mm_add_epi16(_mm_mullo_epi16(vb, Sq ? vb : vc), vk);
+        _mm_store_si128(reinterpret_cast<__m128i*>(a + l), _mm_and_si128(Xr ? _mm_xor_si128(t, va) : _mm_add_epi16(t, va), vm));
+    }
+#else
+    for (int l = 0; l < kChunk; ++l) {
+        const uint32_t t = uint32_t(b[l]) * (Sq ? b[l] : c) + k;
+        a[l] = uint16_t((Xr ? (t ^ a[l]) : (t + a[l])) & mask);
+    }
+#endif
+}
+
+inline void lowRound(uint16_t* a, const uint16_t* b, uint16_t mask, uint16_t k, uint16_t c, bool sq, bool xr) {
+    if (sq) xr ? lowRoundT<true, true>(a, b, mask, k, c) : lowRoundT<true, false>(a, b, mask, k, c);
+    else xr ? lowRoundT<false, true>(a, b, mask, k, c) : lowRoundT<false, false>(a, b, mask, k, c);
+}
+
+// Rounds from .. to - 1 of ch (a stretch of Chain::low) on m lanes of x and y, which take the values after it;
+// returns to.
+uint32_t runLow(const Chain& ch, uint32_t from, uint32_t to, int32_t*& x, int32_t*& y, int m) {
+    constexpr int kChunk = 256;
+    alignas(64) uint16_t v[2][kChunk] = {};
+    for (int l = 0; l < m; ++l) v[0][l] = uint16_t(x[l]), v[1][l] = uint16_t(y[l]);
+    int xr = 0;  // the row holding x: round i writes z over it
+    for (uint32_t i = from; i < to; ++i) {
+        const Round& r = ch.rounds[i];
+        uint16_t* a = v[xr];
+        const uint16_t* b = v[xr ^ 1];
+        const uint16_t mask = uint16_t(r.m - 1), k = uint16_t(r.k), c = uint16_t(r.op.imm);
+        const bool sq = r.op.kind == intloop::kSqr;
+        lowRound(a, b, mask, k, c, sq, r.xr);
+        xr ^= 1;
+    }
+    for (int l = 0; l < m; ++l) x[l] = v[xr][l], y[l] = v[xr ^ 1][l];
+    return to;
+}
+
+}  // namespace
+
 void FastCalc::runChain(const Chain& ch, std::vector<double>& P, int width, int n) const {
     constexpr int kChunk = 256;
     alignas(64) int32_t buf[3][kChunk];
@@ -1339,7 +1412,14 @@ void FastCalc::runChain(const Chain& ch, std::vector<double>& P, int width, int 
             x[l] = int32_t(P[size_t(i0 + l) * size_t(width)]);
             y[l] = int32_t(P[size_t(i0 + l) * size_t(width) + 1]);
         }
-        for (const Round& r : ch.rounds) {
+        size_t lowAt = 0;
+        for (size_t ri = 0; ri < ch.rounds.size(); ++ri) {
+            if (lowAt < ch.low.size() && ch.low[lowAt].first == ri) {
+                const uint32_t to = ch.low[lowAt++].second;
+                ri = runLow(ch, uint32_t(ri), to, x, y, m) - 1;
+                continue;
+            }
+            const Round& r = ch.rounds[ri];
             if (!r.xr) {
                 r.fn(r.op, x, y, y, x, r.k, m);  // z into x's buffer
             } else {
@@ -1404,13 +1484,15 @@ void FastCalc::evalBatchD(const double* in, float* out, int n) const {
 
 }  // namespace
 
-std::unique_ptr<PdfFunction> fastCalculator(Document& doc, const Obj& o0, std::unique_ptr<PdfFunction> general) {
+std::unique_ptr<PdfFunction> fastCalculator(Document& doc, const Obj& o0, std::unique_ptr<PdfFunction> general,
+                                            uint32_t paths) {
     if (!general) return general;
     const Obj o = doc.resolve(o0);
     if (o.t != ObjType::Strm) return general;
     const Obj* ft = o.s->dict->get("FunctionType");
     if (!ft || doc.resolve(*ft).num(-1) != 4) return general;
     auto f = std::make_unique<FastCalc>();
+    f->paths = paths;
     if (!f->init(doc, o, general)) return general;
     f->general = std::move(general);
     return f;

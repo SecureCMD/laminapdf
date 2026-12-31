@@ -408,11 +408,13 @@ struct Chunk {
     Syms sym;                    // the decoded symbols up to split; then (hasBytes) the bytes from 32 KB before it
     size_t len = 0, split = 0;
     bool hasBytes = false;
+    // Once resolved, the chunk's len bytes lie at this byte offset in sym: after the symbols (hasBytes: where
+    // the bytes already are, split - kWin of them before).
+    size_t outAt() const { return hasBytes ? split + kWin : len; }
     const uint8_t* byteAt(size_t p) const {  // (hasBytes) the byte at place p >= split - kWin
         return reinterpret_cast<const uint8_t*>(sym.get() + split) + (p - (split - kWin));
     }
     std::vector<uint8_t> prev;   // the 32 KB before the chunk, once known
-    std::vector<uint8_t> bytes;  // the data, once resolved
 };
 
 // The last 32 KB of output, for markers and for zlib to continue from.
@@ -432,6 +434,31 @@ struct Window {
 
 // Bytes of symbols, markers taken from the window before them (full: every place has data). One table holds
 // both: a symbol indexes it as it is.
+// As resolve, in place: the bytes of the len symbols at 'buf' go to (uint8_t*)buf + at (at >= len, so that each
+// byte is written where the symbols still to read are not), last first.
+void resolveInPlace(uint16_t* buf, size_t len, size_t at, const uint8_t* prev) {
+    std::unique_ptr<uint8_t[]> t(new uint8_t[256 + kWin]);
+    for (int i = 0; i < 256; ++i) t[size_t(i)] = uint8_t(i);
+    memcpy(t.get() + 256, prev, kWin);
+    const uint8_t* T = t.get();
+    uint8_t* out = reinterpret_cast<uint8_t*>(buf) + at;
+    size_t k = len;
+    for (; k % 16; --k) out[k - 1] = T[buf[k - 1]];
+    for (; k; k -= 16) {
+        uint16_t s[16];
+        memcpy(s, buf + k - 16, sizeof s);  // all read before any is written: the bytes may land on them
+        uint16_t any = 0;
+        for (size_t j = 0; j < 16; ++j) any |= s[j];
+        uint8_t b[16];
+        if (any < 256) {
+            for (size_t j = 0; j < 16; ++j) b[j] = uint8_t(s[j]);
+        } else {
+            for (size_t j = 0; j < 16; ++j) b[j] = T[s[j]];
+        }
+        memcpy(out + k - 16, b, 16);
+    }
+}
+
 void resolve(const uint16_t* sym, size_t len, const uint8_t* prev, uint8_t* out) {
     std::unique_ptr<uint8_t[]> t(new uint8_t[256 + kWin]);
     for (int i = 0; i < 256; ++i) t[size_t(i)] = uint8_t(i);
@@ -456,7 +483,7 @@ std::atomic<uint64_t> g_flateZlibRuns{0};
 std::atomic<uint64_t> g_flateRedone{0};
 std::atomic<uint64_t> g_flateByteChunks{0};
 
-bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
+bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(FlateBuf&&)>& onBuffer,
                    size_t chunk, int threads, const std::function<void(size_t)>& consumed, bool bytes) {
     if (n < 2 || !((in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 && !(in[1] & 0x20)))
         return false;
@@ -478,7 +505,13 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     std::condition_variable cv;
     std::deque<ChunkP> ready;      // decoded chunks base .. base + ready.size() - 1 (null: not yet)
     std::deque<ChunkP> toResolve;  // joined chunks whose bytes are still to make
-    std::vector<Syms> spare;       // symbol buffers to reuse
+    // Buffers to reuse. A chunk's buffer goes to the reader with its bytes in it, and comes back here when the
+    // reader drops it (also after this function returns: the store lives as long as a buffer out).
+    struct Store {
+        std::mutex mu;
+        std::vector<Syms> spare;
+    };
+    auto store = std::make_shared<Store>();
     size_t base = 0, nextJob = 0;
     std::atomic<bool> stop{false};
     // What each chunk's decoding found, and the chunks decoded again from where the one before them ends.
@@ -493,8 +526,10 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     std::deque<std::pair<size_t, uint64_t>> fixups;  // chunk, start
     auto stopOf = [&](size_t i) { return std::min<uint64_t>(uint64_t(i + 1) * chunk, n) * 8; };
 
-    auto release = [&](Syms s) {  // under the lock
-        if (s) spare.push_back(std::move(s));
+    auto release = [&](Syms s) {
+        if (!s) return;
+        std::lock_guard<std::mutex> lk(store->mu);
+        store->spare.push_back(std::move(s));
     };
     auto drop = [&](Chunk& c) {  // under the lock: its buffer back
         release(std::move(c.sym));
@@ -551,19 +586,20 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 ChunkP c = std::move(toResolve.front());
                 toResolve.pop_front();
                 lk.unlock();
-                c->bytes.resize(c->len);
-                resolve(c->sym.get(), c->hasBytes ? c->split : c->len, c->prev.data(), c->bytes.data());
-                if (c->hasBytes) memcpy(c->bytes.data() + c->split, c->byteAt(c->split), c->len - c->split);
+                // The bytes after the symbols: those from split - kWin on are there already (no marker in them).
+                resolveInPlace(c->sym.get(), c->hasBytes ? c->split - kWin : c->len, c->outAt(), c->prev.data());
                 c->prev = {};
                 lk.lock();
-                drop(*c);
                 c->resolved = true;
                 cv.notify_all();
                 continue;
             }
             if (!buf) {
-                if (!spare.empty()) buf = std::move(spare.back()), spare.pop_back();
-                else buf.reset(new uint16_t[cap + kSlack]);
+                {
+                    std::lock_guard<std::mutex> sl(store->mu);
+                    if (!store->spare.empty()) buf = std::move(store->spare.back()), store->spare.pop_back();
+                }
+                if (!buf) buf.reset(new uint16_t[cap + kSlack]);
             }
             if (!fixups.empty()) {  // a chunk to decode again from a known start: no search
                 const auto [i, at] = fixups.front();
@@ -661,7 +697,19 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             }
             ChunkP c = std::move(pending.front());
             pending.pop_front();
-            if (!c->bytes.empty()) more = onBuffer(std::move(c->bytes));
+            if (!c->len) {
+                std::lock_guard<std::mutex> lk(mu);
+                drop(*c);
+                continue;
+            }
+            FlateBuf out;
+            out.n = c->len;
+            uint16_t* raw = c->sym.release();
+            out.p = std::shared_ptr<uint8_t>(reinterpret_cast<uint8_t*>(raw) + c->outAt(), [store, raw](uint8_t*) {
+                std::lock_guard<std::mutex> sl(store->mu);
+                store->spare.emplace_back(raw);
+            });
+            more = onBuffer(std::move(out));
         }
     };
 
@@ -686,7 +734,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             if (!have) return true;
             win.add(zbuf.data(), have);
             zbuf.resize(have);
-            const bool r = onBuffer(std::move(zbuf));
+            const bool r = onBuffer(FlateBuf::of(std::move(zbuf)));
             zbuf.assign(size_t(1) << 20, 0);
             have = 0;
             return r;

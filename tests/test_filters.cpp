@@ -317,8 +317,8 @@ std::vector<uint8_t> serial(const std::vector<uint8_t>& z) {
 
 bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads, bool bytes = true) {
     std::vector<uint8_t> out;
-    if (!flateParallel(z.data(), z.size(), [&](std::vector<uint8_t>&& b) {
-            out.insert(out.end(), b.begin(), b.end());
+    if (!flateParallel(z.data(), z.size(), [&](FlateBuf&& b) {
+            out.insert(out.end(), b.data(), b.data() + b.size());
             return true;
         }, chunk, threads, nullptr, bytes))
         return false;
@@ -519,6 +519,34 @@ TEST_CASE("filters: parallel inflate with chunks going on as bytes gives the ser
     }
 }
 
+TEST_CASE("filters: pieces of parallel inflate stay valid while kept, after it returns too") {
+    // A chunk's bytes go to the reader in the decoder's own buffer, which comes back for later chunks only when
+    // the reader drops it: pieces kept (all of them, or some while others are dropped at once) hold the output,
+    // also once flateParallel has returned; a reader that stops early leaves nothing behind.
+    const auto src = mixed(5 << 20, 23);
+    const auto z = deflateWith(src, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    for (int keepEvery : {1, 3}) {
+        std::vector<std::pair<size_t, FlateBuf>> kept;  // where each kept piece starts in the output
+        size_t at = 0, k = 0;
+        const bool ran = flateParallel(z.data(), z.size(), [&](FlateBuf&& b) {
+            const size_t n = b.size();
+            if (k++ % size_t(keepEvery) == 0) kept.emplace_back(at, std::move(b));
+            at += n;
+            return true;
+        }, 20000, 4);
+        CHECK(ran);
+        CHECK(at == src.size());
+        CHECK(kept.size() > 8);
+        int bad = 0;
+        for (const auto& [off, b] : kept)
+            bad += off + b.size() > src.size() || memcmp(b.data(), src.data() + off, b.size()) != 0;
+        CHECK(bad == 0);
+    }
+    size_t pieces = 0;
+    CHECK(flateParallel(z.data(), z.size(), [&](FlateBuf&&) { return ++pieces < 3; }, 20000, 4));
+    CHECK(pieces == 3);
+}
+
 TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {
     uint32_t r = 3;
     auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
@@ -646,9 +674,9 @@ TEST_CASE("filters: parallel inflate of truncated and damaged streams stops wher
         CHECK(parallelMatches(t, 4096, 3));
     }
     // Not worth it on its own for small streams, nor for data that is not zlib-wrapped.
-    CHECK(!flateParallel(z.data(), z.size(), [](std::vector<uint8_t>&&) { return true; }));
+    CHECK(!flateParallel(z.data(), z.size(), [](FlateBuf&&) { return true; }));
     const std::vector<uint8_t> raw(z.begin() + 2, z.end());
-    CHECK(!flateParallel(raw.data(), raw.size(), [](std::vector<uint8_t>&&) { return true; }, 4096, 4));
+    CHECK(!flateParallel(raw.data(), raw.size(), [](FlateBuf&&) { return true; }, 4096, 4));
 }
 
 TEST_CASE("filters: decoded output stops at the limit") {

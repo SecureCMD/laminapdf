@@ -43,7 +43,7 @@ public:
                 source->release(data + released, k - released);
                 released = k;
             };
-            auto push = [this, &in](std::vector<uint8_t>&& v) {
+            auto push = [this, &in](FlateBuf&& v) {
                 std::unique_lock<std::mutex> lk(mu_);
                 cv_.wait(lk, [this] { return stop_ || ready_.size() < 2; });
                 if (stop_) return false;
@@ -53,7 +53,7 @@ public:
             };
             if (!parallel || !flateParallel(data, len, push, 0, 0, consumed, bytes))
                 flateChunks(
-                    data, len, kPiece, [&push](const uint8_t* b, size_t n) { return push(std::vector<uint8_t>(b, b + n)); },
+                    data, len, kPiece, [&push](const uint8_t* b, size_t n) { return push(FlateBuf::of(std::vector<uint8_t>(b, b + n))); },
                     raise);
             std::lock_guard<std::mutex> lk(mu_);
             done_ = true;
@@ -108,11 +108,11 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     struct Piece {
-        std::vector<uint8_t> data;
+        FlateBuf data;
         size_t in = 0;  // input read to produce it
     };
     std::deque<Piece> ready_;
-    std::vector<uint8_t> cur_;
+    FlateBuf cur_;
     size_t off_ = 0, inAt_ = 0;
     bool done_ = false, stop_ = false;
     std::thread th_;

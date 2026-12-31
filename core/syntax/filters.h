@@ -94,13 +94,29 @@ extern std::atomic<uint64_t> g_flateZlibRuns;
 extern std::atomic<uint64_t> g_flateRedone;
 // Chunks of flateParallel that went on as plain bytes (kFastFlateBytes) before their end.
 extern std::atomic<uint64_t> g_flateByteChunks;
+// A piece of decoded output, the reader's to read and write. Its bytes stay valid while the piece (or a copy) is
+// kept; dropping the last copy may hand the memory back to the decoder that made it, for the pieces still to come.
+struct FlateBuf {
+    std::shared_ptr<uint8_t> p;  // the first byte
+    size_t n = 0;
+    uint8_t* data() const { return p.get(); }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    static FlateBuf of(std::vector<uint8_t>&& v) {  // a piece that owns v
+        auto own = std::make_shared<std::vector<uint8_t>>(std::move(v));
+        FlateBuf b;
+        b.n = own->size();
+        b.p = std::shared_ptr<uint8_t>(own, own->data());
+        return b;
+    }
+};
 // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
 // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
 // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
 // takes at a time) and 'threads' are chosen when 0.
 // 'consumed', when given, learns as the decoding goes how many bytes of 'in' it will not read again.
 // 'bytes': a chunk decodes to plain bytes from where it can (kFastFlateBytes; the output is the same either way).
-bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
+bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(FlateBuf&&)>& onBuffer,
                    size_t chunk = 0, int threads = 0, const std::function<void(size_t)>& consumed = nullptr,
                    bool bytes = true);
 // Undoes the PNG predictor of one row in place: 'row' starts with the row's filter type byte, followed by

@@ -823,6 +823,38 @@ void ClipRings::source(int y0, int y1, uint32_t* out, std::vector<float>& acc) c
               });
 }
 
+void ClipRings::samples(int y, const int* xs, size_t n, uint32_t* out, std::vector<std::array<float, 5>>& cross) const {
+    std::fill(out, out + 64 * n, 0u);
+    if (y < 0 || y >= h_ || n == 0 || strips_.empty()) return;
+    const std::vector<uint32_t>& list = strips_[size_t(y / kStrip)];
+    for (int k = 0; k < 8; ++k) {
+        // Where the pieces cross this row of samples, with the change of colour across each, left to right.
+        const double sy = y + (k + 0.5) / 8;
+        cross.clear();
+        for (const uint32_t i : list) {
+            const Piece& p = pieces_[i];
+            if (!(sy >= std::min(p.y0, p.y1) && sy < std::max(p.y0, p.y1))) continue;
+            const double xc = std::clamp(p.x0 + (sy - p.y0) * (double(p.x1) - p.x0) / (double(p.y1) - p.y0), 0.0, double(w_));
+            const float sgn = p.y1 > p.y0 ? 1.f : -1.f;
+            const float* cin = &palette_[size_t(p.cin) * 4];
+            const float* cout = &palette_[size_t(p.cout) * 4];
+            cross.push_back({float(xc), sgn * (cout[0] - cin[0]), sgn * (cout[1] - cin[1]), sgn * (cout[2] - cin[2]),
+                             sgn * (cout[3] - cin[3])});
+        }
+        std::stable_sort(cross.begin(), cross.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
+        double c4[4] = {0, 0, 0, 0};
+        size_t j = 0;
+        for (size_t q = 0; q < n; ++q)
+            for (int c = 0; c < 8; ++c) {
+                const float sx = float(xs[q] + (c + 0.5) / 8);  // a sample at or right of a crossing is beyond it
+                for (; j < cross.size() && cross[j][0] <= sx; ++j)
+                    for (int ch = 0; ch < 4; ++ch) c4[ch] += cross[j][size_t(ch) + 1];
+                out[q * 64 + size_t(8 * k + c)] =
+                    c4[3] > 0.5 ? 0xff000000u | q8(float(c4[2])) << 16 | q8(float(c4[1])) << 8 | q8(float(c4[0])) : 0;
+            }
+    }
+}
+
 void ClipRings::draw(int y0, int y1, uint32_t* const* rows, std::vector<float>& acc) const {
     sweepRows(y0, y1, w_, h_, kStrip, strips_, acc,
               [&](const uint32_t* ks, size_t nk, int r0, int r1, float* a, size_t stride) {

@@ -7344,6 +7344,9 @@ private:
     std::vector<uint32_t*> ringRows_;
     std::vector<uint32_t> ringSrc_;
     std::vector<float> ringAcc_;
+    std::vector<int> ringXs_;                         // the pixels of a row whose samples are wanted
+    std::vector<uint32_t> ringSamples_;               // their 64 samples each
+    std::vector<std::array<float, 5>> ringCross_;     // scratch
     // The settled run into the band's rows, through the clips in force: inside them as it is, on their edges as
     // the general path draws a fill there (combined by samples where it would be).
     void drawRings() {
@@ -7369,7 +7372,36 @@ private:
             if (mr) x0 = std::max(x0, mr->z0), x1 = std::min(x1, mr->z1);
             uint32_t* p = rowAt(Y0_ + r);
             const uint32_t* src = &ringSrc_[size_t(r) * size_t(W_)];
+            // Where the clip in force covers part of a pixel by known samples, the run's paint at those samples:
+            // a ring's edge there goes by the same samples, as the run's fills would in the general path.
+            ringXs_.clear();
+            if (share)
+                for (int x = x0; x < x1; ++x) {
+                    const size_t k = size_t(r) * size_t(W_) + size_t(x);
+                    if ((x < mr->f0 || x >= mr->f1) && mb->px[k] && mb->px[k] < 255 && mb->smp[k] && src[x] >> 24)
+                        ringXs_.push_back(x);
+                }
+            ringSamples_.resize(ringXs_.size() * 64);
+            rings_->samples(Y0_ + r, ringXs_.data(), ringXs_.size(), ringSamples_.data(), ringCross_);
+            size_t nextS = 0;
             for (int x = x0; x < x1; ++x) {
+                if (nextS < ringXs_.size() && ringXs_[nextS] == x) {
+                    const uint32_t* cs = &ringSamples_[nextS++ * 64];
+                    const bool edge = std::any_of(cs + 1, cs + 64, [&](uint32_t v) { return v != cs[0]; });
+                    if (edge) {
+                        const size_t k = size_t(r) * size_t(W_) + size_t(x);
+                        const float mv = mb->px[k] / 255.f, all = float(std::popcount(mb->smp[k]));
+                        for (uint64_t left = mb->smp[k]; left;) {  // the samples of each colour together
+                            const uint32_t col = cs[std::countr_zero(left)];
+                            uint64_t g = 0;
+                            for (uint64_t t = left; t; t &= t - 1)
+                                if (cs[std::countr_zero(t)] == col) g |= 1ull << std::countr_zero(t);
+                            left &= ~g;
+                            if (col >> 24) sharedPut(r, x, mv * float(std::popcount(g)) / all, &g, col, 1.f);
+                        }
+                        continue;
+                    }
+                }
                 const size_t k = size_t(r) * size_t(W_) + size_t(x);
                 const uint8_t mv = !mr || (x >= mr->f0 && x < mr->f1) ? 255 : mb->px[k];
                 const uint32_t sv = src[x], sa = sv >> 24;

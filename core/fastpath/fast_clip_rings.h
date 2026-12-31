@@ -20,6 +20,7 @@
 // before a pixel is written, and the general path draws the page.
 #pragma once
 #include <cstddef>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -46,6 +47,10 @@ public:
     void draw(int y0, int y1, uint32_t* const* rows, std::vector<float>& acc) const;
     // The run's paint in rows y0..y1-1, premultiplied, its alpha the area it covers (w pixels per row).
     void source(int y0, int y1, uint32_t* out, std::vector<float>& acc) const;
+    // The run's paint at the 8 x 8 samples of pixels xs[0..n-1] (ascending) of device row y, as the general path
+    // places them in clip masks: bit 8k + c at (x + (c + 0.5) / 8, y + (k + 0.5) / 8). 64 ABGR values per pixel,
+    // alpha 255 where the run paints the sample, 0 (all 0) where not. cross: scratch.
+    void samples(int y, const int* xs, size_t n, uint32_t* out, std::vector<std::array<float, 5>>& cross) const;
 
     // What the detector or the settling found (diagnostic).
     size_t clips = 0, pieces = 0;

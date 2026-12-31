@@ -403,7 +403,8 @@ TEST_CASE("numbers: tokens close to an ordinary number are left to the general r
 namespace {
 
 // The page drawn on one thread, then several times in segments of each size: every picture must be the same.
-void sameHoweverCut(const std::string& pdf, const char* name) {
+// With 'whole', the page on one thread is that of its contents read whole, not through a window.
+void sameHoweverCut(const std::string& pdf, const char* name, bool whole = false) {
     const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/" + name + ".pdf";
     std::ofstream(path, std::ios::binary).write(pdf.data(), std::streamsize(pdf.size()));
     const auto draw = [&](int mode, uint32_t ops) {
@@ -412,7 +413,7 @@ void sameHoweverCut(const std::string& pdf, const char* name) {
         co.font_dir = LEYENDA_TEST_FONT_DIR;
         lp_context* ctx = nullptr;
         CHECK(lp_context_create(&co, &ctx) == LP_OK);
-        leyenda::g_parLexMode = 1;
+        leyenda::g_parLexMode = whole && mode == 2 ? 2 : 1;
         leyenda::g_parInterpMode = mode;
         leyenda::g_parInterpOps = ops;
         uint32_t problems = 0;
@@ -521,4 +522,45 @@ TEST_CASE("parallel interpretation: text that clips, in a mode set long before i
         s += "Q 0.1 0.8 0.3 rg " + y + " " + x + " 7 7 re f\n";
     }
     sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >>"), "text-clips");
+}
+
+TEST_CASE("inline images longer than the window contents are read through end where they do read whole") {
+    // Samples full of " EI Q q ": only the size, /L or the zlib stream's end tell where the data ends. The last
+    // image is small, and lies across a window's end or not depending on the filler before it.
+    const auto samples = [](size_t n) {
+        std::string d;
+        while (d.size() < n) d += " EI Q q 1 0 0 rg 0 0 200 280 re f ";
+        d.resize(n);
+        return d;
+    };
+    const auto stored = [](const std::string& data) {  // a zlib stream of stored blocks
+        std::string z = "\x78\x01";
+        for (size_t k = 0; k < data.size();) {
+            const size_t n = std::min<size_t>(65535, data.size() - k);
+            z += char(k + n == data.size() ? 1 : 0);
+            for (const size_t v : {n, ~n}) z += char(v & 0xff), z += char((v >> 8) & 0xff);
+            z.append(data, k, n);
+            k += n;
+        }
+        uint32_t a = 1, b = 0;
+        for (const unsigned char ch : data) a = (a + ch) % 65521, b = (b + a) % 65521;
+        for (int sh = 24; sh >= 0; sh -= 8) z += char(((b << 16 | a) >> sh) & 0xff);
+        return z;
+    };
+    const std::string big = samples(2100 * 2000), packed = stored(big);
+    const std::string dims = "BI /W 2100 /H 2000 /BPC 8 /CS /G ";
+    const std::string end = "\nEI Q 0 0.5 0 rg 150 10 40 40 re f ";
+    const std::pair<const char*, std::string> cases[] = {
+        {"raw", dims + "ID " + big + end},
+        {"flate", dims + "/F /Fl ID " + packed + end},
+        {"length", dims + "/F [/Fl] /L " + std::to_string(packed.size()) + " ID " + packed + end},
+    };
+    for (const auto& [name, image] : cases)
+        sameHoweverCut(pageOf("q 100 0 0 100 10 100 cm " + image, ""), (std::string("inline-") + name).c_str(), true);
+    for (const size_t before : {0u, 40u, 90u, 130u}) {
+        const size_t window = size_t(1) << 20;
+        const std::string head = "0 0 1 rg 5 5 20 20 re f %";
+        sameHoweverCut(pageOf(head + std::string(window - before - head.size(), 'x') + "\nq 50 0 0 50 10 100 cm BI /W 8 /H 8 "
+                              "/BPC 8 /CS /G ID " + samples(64) + end, ""), "inline-edge", true);
+    }
 }

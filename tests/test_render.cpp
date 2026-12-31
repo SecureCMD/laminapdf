@@ -98,6 +98,7 @@ struct RenderSetup {
     GlyphPhase glyphPhase = GlyphPhase::kExact;
     GlyphCache* glyphCache = nullptr;
     size_t page = 0;               // the page drawn
+    uint32_t fastPaths = kFastAll; // FastPath bits for interpreter and raster
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -121,6 +122,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.compactBatchPts = rs.compactBatch;
     io.color = &color;
     io.instanceForms = rs.instanceForms;
+    io.fastPaths = rs.fastPaths;
     const Page pg = doc->page(rs.page);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
@@ -138,6 +140,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.pointGroups = rs.pointGroups;
     ro.simd = rs.simd;
     ro.exactOverlaps = rs.exactOverlaps;
+    ro.fastPaths = rs.fastPaths;
     ro.glyphPhase = rs.glyphPhase;
     ro.glyphCache = rs.glyphCache;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
@@ -2061,6 +2064,57 @@ TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
         if (G > 2) {
             CHECK(near(r.at(10, 50), 255, 0, 0, 4));
             CHECK(near(r.at(90, 50), 0, 0, 255, 4));
+        }
+    }
+}
+
+TEST_CASE("render: large lattice meshes draw the same with and without their fast path") {
+    // Lattices big enough for the fast path (a stream of more than 8 MB: noisy colours keep it from
+    // compressing), folded over themselves (rows going back and forth) and plain, by colour and by t; and
+    // near misses it must leave to the general path: a damaged stream, a colour space it does not take.
+    int G = 0;  // vertices per row and rows: 1400 for records of 7 bytes, 1800 for records of 5
+    uint32_t seed = 12345;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 24; };
+    auto data = [&](bool folded, int bytesColour) {
+        std::string d;
+        d.reserve(size_t(G) * G * (4 + bytesColour));
+        for (int j = 0; j < G; ++j)
+            for (int i = 0; i < G; ++i) {
+                double fx = double(i) / (G - 1), fy = double(j) / (G - 1);
+                if (folded) fx = 0.5 + 0.45 * std::sin(fx * 40.0 + fy * 3.0), fy = 0.5 + 0.45 * std::cos(fy * 31.0 + fx);
+                const unsigned x = unsigned(65000.0 * fx) + rnd(), y = unsigned(65000.0 * fy) + rnd();
+                d += char(x >> 8); d += char(x & 255); d += char(y >> 8); d += char(y & 255);
+                for (int k = 0; k < bytesColour; ++k) d += char(rnd());
+            }
+        return d;
+    };
+    struct Case { const char* name; std::string dict; bool folded; int bytes; bool damage; };
+    auto head = [](int n) { return "/ShadingType 5 /BitsPerCoordinate 16 /BitsPerComponent 8 /VerticesPerRow " + std::to_string(n); };
+    const std::vector<Case> cases = {
+        {"rgb", head(1400) + " /ColorSpace /DeviceRGB /Decode [0 100 0 100 0 1 0 1 0 1]", false, 3, false},
+        {"rgb folded", head(1400) + " /ColorSpace /DeviceRGB /Decode [0 100 0 100 0 1 0 1 0 1]", true, 3, false},
+        {"t", head(1800) + " /ColorSpace /DeviceRGB /Decode [0 100 0 100 0 1] /Function << /FunctionType 2 /Domain [0 1] "
+              "/C0 [1 0 0] /C1 [0 0 1] /N 1 >>", true, 1, false},
+        {"gray", head(1800) + " /ColorSpace /DeviceGray /Decode [0 100 0 100 0 1]", false, 1, false},
+        {"rgb damaged", head(1400) + " /ColorSpace /DeviceRGB /Decode [0 100 0 100 0 1 0 1 0 1]", true, 3, true},
+    };
+    for (const Case& c : cases) {
+        G = c.bytes == 3 ? 1400 : 1800;
+        std::string z = zlibCompress(data(c.folded, c.bytes));
+        if (z.size() < (size_t(8) << 20)) {
+            CHECK_MSG(false, std::string(c.name) + ": stream too small for the fast path");
+            continue;
+        }
+        if (c.damage) z.resize(z.size() * 2 / 3);
+        const std::string pdf = onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {streamObj(c.dict + " /Filter /FlateDecode", z)});
+        for (int threads : {1, 4}) {
+            RenderSetup on, off;
+            on.width = off.width = 160;
+            on.threads = off.threads = threads;
+            off.fastPaths = 0;
+            const Rendered a = render(pdf, on), b = render(pdf, off);
+            CHECK_MSG(a.px.size() == b.px.size() && a.px == b.px, std::string(c.name) + ", threads " + std::to_string(threads));
+            CHECK(a.pd.dropped == b.pd.dropped);
         }
     }
 }

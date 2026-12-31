@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "fastpath/fast_lattice.h"
 #include "cpu/per_thread.h"
 #include "content/parlex.h"
 #include "text/text.h"
@@ -43,6 +44,7 @@ namespace leyenda {
 
 // Compressed size from which a mesh shading stream is inflated as it is read rather than whole.
 constexpr size_t kMeshPipeMin = size_t(8) << 20;
+constexpr size_t kMaxLatticeVertices = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
 
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
@@ -1693,6 +1695,26 @@ private:
         std::unique_ptr<InflatePipe> reader;
         if (st->len >= kMeshPipeMin) reader = InflatePipe::open(doc_, st, true);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
+        // Fast path kFastLatticeMesh: a large lattice whose colours may be worked out on several threads (a
+        // parametric value, or DeviceRGB without a function or separations) has all its bytes read from the same
+        // pipe first (the same bytes the general way reads, damaged streams included), then its rows are read in
+        // parallel.
+        bool whole = false;
+        if (reader && S.type == 5 && (opt_.fastPaths & kFastLatticeMesh) && plane_ < 0 &&
+            (fn || (cs.comps == 1 && (cs.kind == CSKind::Sep || cs.kind == CSKind::N)) || cs.kind == CSKind::RGB)) {
+            const int vprW = inum("VerticesPerRow");
+            const size_t rowBytes = vprW >= 2 ? (size_t(vprW) * size_t(2 * bpc + nc * bpcomp) + 7) / 8 : 0;
+            // Enough for every row the general way can keep, and a row more (so that it knows rows were left).
+            const size_t want = rowBytes ? (kMaxLatticeVertices / size_t(vprW) + 2) * rowBytes : 0;
+            for (size_t got = 1; rowBytes && got && data.size() < want;) {
+                const size_t at = data.size();
+                data.resize(std::min(want, at + std::max<size_t>(size_t(16) << 20, at)));
+                got = reader->read(data.data() + at, data.size() - at);
+                data.resize(at + got);
+            }
+            whole = rowBytes != 0;
+            if (whole) reader.reset();
+        }
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
         // A single tint (Separation, or DeviceN of one colorant) is interpolated as a tint and only then taken
         // to colour, like a parametric value through a function (8.7.4.5.5: colours are interpolated in the
@@ -1708,7 +1730,7 @@ private:
             for (int i = 0; i < nc; ++i) o.c[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
         };
         const size_t maxV = 3u << 21;          // triangle vertices (types 4, 6, 7): 75 MB
-        const size_t maxLattice = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
+        const size_t maxLattice = kMaxLatticeVertices;  // lattice vertices (type 5): 400 MB with its levels
         // A vertex as stored: its colour (or parametric value) worked out once, however many triangles share it.
         auto prep = [&](const V& a) {
             MeshE e{a.x, a.y, 0, 0.f};
@@ -1757,6 +1779,22 @@ private:
             Shading::Lattice& L = S.lattice[0];
             L.w = vpr;
             const size_t rowBits = size_t(vpr) * size_t(vbits);
+            if (whole && rowBits <= (size_t(1) << 30)) {
+                LatticeRows in;
+                in.p = data.data(); in.n = data.size();
+                in.vpr = vpr; in.bpc = bpc; in.bpcomp = bpcomp; in.nc = nc; in.dec = dec;
+                in.byT = byT; in.t0 = t0; in.t1 = t1;
+                in.maxVertices = maxLattice;
+                bool cut = false;
+                L.h = readLatticeRows(in, L.xy, L.c, L.t, S.latBox, cut, [&](const float* comp) { return colorOf(comp); });
+                if (cut) out_.dropped |= kDropMeshSize;
+                if (L.h < 2) {
+                    S.lattice.clear();
+                    return true;
+                }
+                buildLatticeLevels(S);
+                return true;
+            }
             float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
             if (!reader) {  // the row count is known from the data size: no regrowth
                 const size_t rows = std::min(data.size() * 8 / rowBits, maxLattice / size_t(vpr));

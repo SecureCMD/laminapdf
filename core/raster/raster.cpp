@@ -17,6 +17,7 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
@@ -439,6 +440,7 @@ struct ThinDenShare {
 
 struct LatData {
     std::vector<float> dev, rowY;
+    StripRuns strips;  // fast path kFastLatticeMesh: cells (or free triangles) by strip of device rows
 };
 struct LatShare {
     static constexpr size_t kMax = 4;  // entries kept (bands holding one keep it alive regardless)
@@ -5298,23 +5300,30 @@ private:
                 if (useT) { c[0] = L.t[k]; c[1] = c[2] = 0; }
                 else setC(c, L.c[k]);
             };
+            auto cell = [&](size_t a) {
+                size_t b = a + 1, c = a + size_t(L.w), e = c + 1;
+                float X[3], Y[3], C[3][3];
+                vert(a, X[0], Y[0], C[0]); vert(b, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
+                drawTri(X, Y, C, useT);
+                vert(b, X[0], Y[0], C[0]); vert(e, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
+                drawTri(X, Y, C, useT);
+            };
+            if ((opt_.fastPaths & kFastLatticeMesh) && !lat_->strips.empty()) {  // the cells that may reach this band
+                const size_t cw = size_t(L.w - 1);
+                forStripRuns(lat_->strips, Y0_, Y1_, triSpan_, [&](uint32_t k) { cell(size_t(k / cw) * size_t(L.w) + k % cw); });
+                return meshBuf_.data();
+            }
             for (int r = 0; r + 1 < L.h; ++r) {
                 if (latRowY[size_t(r) * 2 + 1] <= Y0_ || latRowY[size_t(r) * 2] >= Y1_) continue;
-                for (int i = 0; i + 1 < L.w; ++i) {
-                    size_t a = size_t(r) * size_t(L.w) + size_t(i), b = a + 1, c = a + size_t(L.w), e = c + 1;
-                    float X[3], Y[3], C[3][3];
-                    vert(a, X[0], Y[0], C[0]); vert(b, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
-                    drawTri(X, Y, C, useT);
-                    vert(b, X[0], Y[0], C[0]); vert(e, X[1], Y[1], C[1]); vert(c, X[2], Y[2], C[2]);
-                    drawTri(X, Y, C, useT);
-                }
+                for (int i = 0; i + 1 < L.w; ++i) cell(size_t(r) * size_t(L.w) + size_t(i));
             }
             return meshBuf_.data();
         }
         size_t nv = S.tri.size() / 2;
         bool useT = lut && S.triT.size() >= nv;
         if (!useT && S.triC.size() < nv) return nullptr;
-        for (size_t v = 0; v + 2 < nv; v += 3) {
+        auto tri = [&](size_t t) {
+            const size_t v = t * 3;
             float X[3], Y[3], C[3][3];
             for (int k = 0; k < 3; ++k) {
                 Pt q = xf(dev, S.tri[(v + k) * 2], S.tri[(v + k) * 2 + 1]);
@@ -5323,7 +5332,17 @@ private:
                 else setC(C[k], S.triC[v + k]);
             }
             drawTri(X, Y, C, useT);
+        };
+        const size_t ntri = nv / 3;
+        // A band visits only the triangles that may reach its rows, in their order (later ones paint over
+        // earlier ones), so the band holds exactly what drawing every triangle would leave in it.
+        std::shared_ptr<const LatData> runs =
+            (opt_.fastPaths & kFastLatticeMesh) && ntri >= kTriRunsFrom ? triangleRuns(S, dev, ntri) : nullptr;
+        if (!runs || runs->strips.empty()) {
+            for (size_t t = 0; t < ntri; ++t) tri(t);
+            return meshBuf_.data();
         }
+        forStripRuns(runs->strips, Y0_, Y1_, triSpan_, [&](uint32_t t) { tri(t); });
         return meshBuf_.data();
     }
 
@@ -7491,6 +7510,38 @@ private:
     size_t latLevel_ = 0;
     Mat latM_;
     std::shared_ptr<const LatData> lat_;
+    std::vector<std::pair<uint32_t, uint32_t>> triSpan_;  // meshBuffer: the runs of triangles of this band
+    static constexpr size_t kTriRunsFrom = 4096;  // triangles or cells of a mesh from which they go into strips
+    // The runs of a mesh's free triangles per strip of device rows (LatData): once per (shading, transform),
+    // shared by the bands of the page. Rows are bounded with a pixel to spare on each side, beyond the rows a
+    // triangle can touch. Abandoned (no strips) when runs come to more than a quarter of the triangles.
+    std::shared_ptr<const LatData> triangleRuns(const Shading& S, const Mat& dev, size_t ntri) {
+        constexpr size_t kTriLevel = SIZE_MAX;  // the LatShare key of the triangle runs
+        auto build = [&] {
+            auto o = std::make_shared<LatData>();
+            buildStripRuns(o->strips, ntri, pageH_, [&](size_t t, float& lo, float& hi) {
+                lo = 1e30f, hi = -1e30f;
+                bool finite = true;
+                for (int k = 0; k < 3; ++k) {
+                    const size_t v = t * 3 + size_t(k);
+                    const float y = xf(dev, S.tri[v * 2], S.tri[v * 2 + 1]).y;
+                    if (!std::isfinite(y)) finite = false;
+                    lo = std::min(lo, y); hi = std::max(hi, y);
+                }
+                return finite;
+            });
+            return std::shared_ptr<const LatData>(std::move(o));
+        };
+        // A band on its own, or rows of unknown extent: every triangle is read.
+        if (!latShare_ || pageH_ <= 0 || pageH_ == INT_MAX) return nullptr;
+        std::lock_guard<std::mutex> lk(latShare_->mu);
+        for (const LatShare::Entry& e : latShare_->entries)
+            if (e.s == &S && e.lv == kTriLevel && memcmp(&e.m, &dev, sizeof(Mat)) == 0) return e.d;
+        auto d = build();
+        latShare_->entries.push_back({&S, kTriLevel, dev, d});
+        if (latShare_->entries.size() > LatShare::kMax) latShare_->entries.erase(latShare_->entries.begin());
+        return d;
+    }
 
     // Device-space vertices of a lattice level and the y range of each strip of cells: computed once per
     // (shading, level, transform) and shared by the bands of the page (each band used to hold its own copy).
@@ -7512,6 +7563,21 @@ private:
                     }
                 o->rowY[size_t(r) * 2] = lo; o->rowY[size_t(r) * 2 + 1] = hi;
             }
+            // Cells by strip of rows: a lattice folded over itself has rows of cells reaching most of the page.
+            const size_t cw = L.w > 1 ? size_t(L.w - 1) : 0, ch = L.h > 1 ? size_t(L.h - 1) : 0;
+            if ((opt_.fastPaths & kFastLatticeMesh) && cw * ch >= kTriRunsFrom)
+                buildStripRuns(o->strips, cw * ch, pageH_, [&](size_t k, float& lo, float& hi) {
+                    const size_t r = k / cw, i = k % cw, a = r * size_t(L.w) + i;
+                    const size_t v[4] = {a, a + 1, a + size_t(L.w), a + size_t(L.w) + 1};
+                    lo = 1e30f, hi = -1e30f;
+                    bool finite = true;
+                    for (size_t q : v) {
+                        const float y = o->dev[q * 2 + 1];
+                        if (!std::isfinite(y)) finite = false;
+                        lo = std::min(lo, y); hi = std::max(hi, y);
+                    }
+                    return finite;
+                });
             return std::shared_ptr<const LatData>(std::move(o));
         };
         if (!latShare_) return build();

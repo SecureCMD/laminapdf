@@ -344,10 +344,26 @@ foreach(_n "notosanssymbols2/NotoSansSymbols2-Regular.ttf;NotoSansSymbols2-Regul
     message(FATAL_ERROR "Could not download ${_src} with the expected hash")
   endif()
 endforeach()
+# URW base-35 D050000L (AGPL 3 with a font exception), the dingbats of a non-embedded ZapfDingbats, and its licence.
+# Data only.
+set(_urw_raw https://raw.githubusercontent.com/ArtifexSoftware/urw-base35-fonts/c15105598aa7eb256b1ebfcecd3d078801521e73)
+set(_urw_dir ${CMAKE_BINARY_DIR}/_deps/urw-base35)
+foreach(_n "fonts/D050000L.otf;D050000L.otf;a7bd946b69ae526328f26b5339fb31057dd40950d7b60598f36b2bd06542f105"
+           "LICENSE;URW-base35-LICENSE.txt;772b1b47eead8722156abaed483154e1dd1137e7035290550cea6444192a2e3f"
+           "COPYING;URW-base35-COPYING.txt;57c8ff33c9c0cfc3ef00e650a1cc910d7ee479a8bc509f6c9209a7c2a11399d6")
+  list(GET _n 0 _src)
+  list(GET _n 1 _dst)
+  list(GET _n 2 _h)
+  leyenda_fetch_file(_got ${_urw_dir}/${_dst} ${_h} ${_urw_raw}/${_src} ${_urw_raw}/${_src} ${_urw_raw}/${_src})
+  if(NOT _got)
+    message(FATAL_ERROR "Could not download ${_src} with the expected hash")
+  endif()
+endforeach()
 # The substitute fonts in one folder, for lp_context_options.font_dir; visible to a parent project.
 set(_subst_dir ${CMAKE_BINARY_DIR}/substitute-fonts)
 file(GLOB _subst_files ${liberation_fonts_SOURCE_DIR}/*.ttf ${liberation_fonts_SOURCE_DIR}/LICENSE
-  ${_noto_dir}/NotoSansSymbols2-Regular.ttf ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt)
+  ${_noto_dir}/NotoSansSymbols2-Regular.ttf ${_noto_dir}/NotoSansSymbols-Regular.ttf ${_noto_dir}/NotoSansSymbols-OFL.txt
+  ${_urw_dir}/D050000L.otf ${_urw_dir}/URW-base35-LICENSE.txt ${_urw_dir}/URW-base35-COPYING.txt)
 list(APPEND _subst_files ${_tg_paths})
 file(COPY ${_subst_files} DESTINATION ${_subst_dir})
 configure_file(${CMAKE_CURRENT_LIST_DIR}/../third_party/tex-gyre/GUST-FONT-LICENSE.txt ${_subst_dir}/GUST-FONT-LICENSE.txt COPYONLY)

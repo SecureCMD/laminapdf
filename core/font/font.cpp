@@ -529,8 +529,8 @@ int std14For(const std::string& sub) {
     return -1;
 }
 
-const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "NotoSansSymbols2-Regular",
-                                "NotoSansSymbols-Regular"};
+const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "D050000L",
+                                "NotoSansSymbols2-Regular"};
 const BuiltinEncoding kSymbol{kSymbolNames, kSymbolWidths, 250, symbolUnicode, "LiberationSerif-Regular",
                               "texgyretermes-math", kSymbolPieces, int(std::size(kSymbolPieces))};
 
@@ -655,6 +655,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         uint32_t u = 0;
         if (builtin_) {
             if (nm.empty() || nm == "apple") return 0;  // unused codes; a glyph no free font has
+            // a substitute with the standard glyph names (a1, a2...): the glyph of that name
+            if (FT_HAS_GLYPH_NAMES(f))
+                if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
             u = nm.empty() ? builtin_->unicode(code) : builtin_->nameUnicode(nm);
         }
         if (!u) u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
@@ -1003,6 +1006,7 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
             if (!buf->empty()) break;
         }
         if (buf->empty() && name.rfind("texgyre", 0) == 0) buf = substituteData(liberationFallback(name));
+        if (buf->empty() && name == "D050000L") buf = substituteData("NotoSansSymbols2-Regular");
         if (buf->empty() && name.rfind("NotoSansSymbols2", 0) == 0) buf = substituteData("texgyreheros-regular");
     }
     return buf;

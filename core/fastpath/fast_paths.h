@@ -26,6 +26,7 @@ enum FastPath : uint32_t {
     kFastCalcLanes16 = 1u << 15,   // calculator round chains modulo a power of two on 16-bit lanes
     kFastFlateBytes = 1u << 16,    // large Flate streams on several threads: a chunk's rest as plain bytes once
                                    // the 32 KB behind it are known
+    kFastImageBox = 1u << 17,      // upright images drawn 8 times smaller or more: an exact box to the pixels (judged)
     kFastAll = 0xffffffffu,
 };
 

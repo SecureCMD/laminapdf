@@ -23,6 +23,7 @@
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
+#include "fastpath/fast_shape_run.h"
 #include "function/fast_calculator.h"
 #include "function/function.h"
 #include "color/cmyk.h"
@@ -467,6 +468,7 @@ struct Operand {
 
 
 class Interp {
+    friend class fastpath::ShapeRun;
 public:
     Interp(Document& doc, PageDL& out, const InterpOptions& opt) : doc_(doc), out_(out), opt_(opt), tmp_(1 << 16) {
         if (opt.color) color_ = opt.color;
@@ -3872,7 +3874,7 @@ private:
         Stats& a = out_.st;
         const Stats& b = placed_.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
-        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
+        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
@@ -3980,8 +3982,15 @@ private:
         };
         c.gs.font = mine(c.gs.font);
         for (GState& g : c.stack) g.font = mine(g.font);
+        const bool runs = opt_.fastPaths & kFastDotCloud;
         for (const Segment::Piece& pc : s.pieces)
-            for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_; ++i) w.replay(c, *pc.ch, pc.ch->groups[i]);
+            for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_;) {
+                if (const uint32_t n = runs ? fastpath::ShapeRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
+                    i += n;
+                    continue;
+                }
+                w.replay(c, *pc.ch, pc.ch->groups[i++]);
+            }
         s.aborted = w.abort_ || w.cancelled_;
         if (!s.aborted) {
             s.contOut = !c.verbs.empty() || c.contPath;
@@ -3989,7 +3998,8 @@ private:
             s.tailVerbs = std::move(c.verbs);
             s.tailPts = std::move(c.pts);
         }
-        if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece);
+        if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece,
+                                                               (opt_.fastPaths & kFastShortPaths) != 0);
     }
 
     // Puts a segment's display list after the page's so far: its paths, glyphs and clips, with its paints,
@@ -4123,7 +4133,7 @@ private:
         Stats& a = placed_.st;
         const Stats& b = f.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
-        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
+        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
@@ -4211,7 +4221,8 @@ private:
     }
 
     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
-        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr);
+        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr,
+                         (opt_.fastPaths & kFastNumbers) != 0);
         ParWindow win(pl);
         Ctx c;
         c.uncolored = false;

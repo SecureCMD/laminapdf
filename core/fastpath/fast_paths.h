@@ -10,12 +10,14 @@ namespace leyenda {
 
 enum FastPath : uint32_t {
     kFastClipChain = 1u << 0,      // long chains of nested clips with fills of the whole open area between them
-    kFastDotCloud = 1u << 1,       // runs of zero-length strokes with round caps (dots)
+    kFastDotCloud = 1u << 1,       // long runs of tiny shapes: dots, short lines, quadrilaterals
     kFastCalculator = 1u << 2,     // calculator functions compiled for many points at once
     kFastLatticeMesh = 1u << 3,    // large lattice-form meshes
     kFastCrossingPath = 1u << 4,   // single paths with very many self-crossing edges
     // 1u << 5: repeated identical instances (reserved)
     kFastPointTexel = 1u << 6,     // point-sampled groups: work shared by the points of one texel
+    kFastNumbers = 1u << 8,        // ordinary numbers in contents split into tokens on several threads
+    kFastShortPaths = 1u << 9,     // short paths encoded by the threads that interpret large contents
     kFastAll = 0xffffffffu,
 };
 

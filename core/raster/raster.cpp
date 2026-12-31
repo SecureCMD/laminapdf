@@ -2190,6 +2190,12 @@ private:
                 if (!isStroke) {
                     const bool chords = g.chordKnown && 0.75f * g.curveBend * frob < 0.99f * tol_;
                     const DevBox gb = xfBox(G, g.bbox);
+                    // Its box (its points' box: curves keep inside it) misses the band's rows, with a pixel to
+                    // spare for rounding: its edges, cells and samples would all land outside the band.
+                    if (capture_ == kNoCapture && (gb.y1 + 1.f <= float(Y0_) || gb.y0 - 1.f >= float(Y1_))) {
+                        st.glyphsDrawn++;
+                        continue;
+                    }
                     const bool inside = insideWidth(gb);
                     if (!glyphCell(g, gb, G, chords) &&
                         !(quarter && inside && !sampling_ && capture_ == kNoCapture &&

@@ -77,6 +77,7 @@ add_library(leyenda_core STATIC
   content/parlex.cpp
   displaylist/compact.cpp
   raster/raster.cpp
+  fastpath/fast_clip_chain.cpp
   raster/separations.cpp
   raster/looks.cpp
   raster/rkernels.cpp

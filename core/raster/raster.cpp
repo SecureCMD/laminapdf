@@ -17,6 +17,8 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "fastpath/fast_clip_chain.h"
+#include "fastpath/fast_paths.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "gpu/gpu.h"
@@ -569,6 +571,7 @@ public:
         if (shared_ || maskSink_) startShared(y1 - y0);
         Y0_ = y0; Y1_ = y1; H_ = y1 - y0;
         clips_.clear();
+        pending_.reset(H_);
         clips_.push_back(Clip{0, y0, W_, y1});
         clips_.back().pb[0] = 0, clips_.back().pb[1] = 0, clips_.back().pb[2] = float(W_), clips_.back().pb[3] = float(pageH_);
         pendingFrom_ = 1;
@@ -639,8 +642,15 @@ public:
         float sc = float(M.scale());
         markLone(d, bin, M, sc);
         markThinDensity();
+        // Fast path for chains of nested clips: the detector looks at a clip push, at most once per command.
+        const bool chains = (opt_.fastPaths & kFastClipChain) && tileDepth_ == 0 && !maskSink_ && planes_ == nullptr;
+        size_t chainEnd = 0, chainStop = 0;
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
+            if (chains && k >= chainEnd && k >= chainStop && c.op == Op::ClipPush)
+                chainEnd = fastpath::clipChainEnd(pd_, bin, k, &chainStop);
+            inChain_ = k < chainEnd;
+            if (!inChain_) flushPending();
             loneNow_ = lone_[k] != 0;
             loneSubBase_ = k < loneSubOf_.size() && loneSubOf_[k] >= 0 && size_t(loneSubOf_[k]) >= bin.size()
                                ? int32_t(size_t(loneSubOf_[k]) - bin.size())
@@ -664,6 +674,8 @@ public:
             }
             cmd(d, c, M, sc, 0, false);
         }
+        flushPending();
+        inChain_ = false;
         loneNow_ = false;
         loneSubBase_ = -1;
     }
@@ -675,6 +687,8 @@ private:
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
+        chainFillNow_ = inChain_ && depth == 0 && fastpath::chainFill(pd_, c);
+        if (pending_.any() && !chainFillNow_ && !(inChain_ && depth == 0 && c.op == Op::ClipPush)) flushPending();
         if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
             mode_ = c.paint < (*paints_).size() && !normalOnly_ ? (*paints_)[c.paint].blend : 0;
             updateSimple();
@@ -3881,6 +3895,12 @@ private:
         const bool plain = mode_ == kBlendNormal && !grp_;
         alpha = elementAlpha(alpha);
         const bool sink = sinking();
+        // A fill of a clip chain (fast path): where it covers pixels whole and the clip is whole, it writes its
+        // colour whatever was there (as Normal at alpha 1 does, on the page or in the page's own layer), so they
+        // become the pending span. Anything else writes the pending spans first.
+        const bool chainFill = chainFillNow_ && !shade_ && plain && !transparent_ && !sink && !knocking() && alpha == 1.f &&
+                               !maskOut_ && !wideOp_;
+        if (!chainFill) flushPending();
         if (shade_) {  // per-pixel colour from a shading
             const ShadeSampler& sh = *shade_;
             // a pattern in a knockout group: the element's opacity per pixel, from the cell's shape (knockShape)
@@ -4088,28 +4108,60 @@ private:
                 x = e;
             }
         };
+        auto drawSpan = [&](int r, int x0, int x1, float cv) {
+            if (hide_.on && Y0_ + r >= hide_.y0 && Y0_ + r < hide_.y1) {  // painted over next: skipped
+                int h0 = hide_.x0, h1 = hide_.x1;
+                if (hide_.mb) {
+                    const MaskRow& hr = hide_.mb->rows[size_t(r)];
+                    h0 = std::max(h0, hr.f0); h1 = std::min(h1, hr.f1);
+                }
+                h0 = std::max(h0, x0); h1 = std::min(h1, x1);
+                if (h0 < h1) {
+                    if (x0 < h0) spanAt(r, x0, h0, cv);
+                    if (h1 < x1) spanAt(r, h1, x1, cv);
+                    return;
+                }
+            }
+                spanAt(r, x0, x1, cv);
+        };
+        // Pixels of a run covered whole where the clip is whole (and no shared-edge regions to combine with): the
+        // fill's pending span. The rest of the run is drawn the general way.
+        auto takeSpan = [&](int r, int x0, int x1) {
+            int k0 = x0, k1 = x1;
+            if (mk) {
+                const MaskRow& mr = pool_[size_t(cl.mask)].rows[size_t(r)];
+                k0 = std::max(k0, mr.f0), k1 = std::min(k1, mr.f1);
+            }
+            if (k0 >= k1) return false;
+            if (shared_ && rowRegions_[size_t(r)] != 0) {
+                const int32_t* br = &blockRegions_[size_t(r) * size_t(cellBlocks_)];
+                auto any = [&](int a, int b) {
+                    for (int x = a; x < b; x = (x | 15) + 1)
+                        if (br[x >> 4] != 0) return true;
+                    return false;
+                };
+                // pending pixels were drawn by nothing since: only the others can hold regions
+                const int q0 = pending_.x0(r), q1 = pending_.x1(r);
+                if (q0 < q1 ? any(k0, std::min(k1, q0)) || any(std::max(k0, q1), k1) : any(k0, k1)) return false;
+            }
+            pending_.take(r, k0, k1, color | 0xff000000u, [this](int r2, int a, int b, uint32_t c) { putPending(r2, a, b, c); });
+            st.rowsDeferred++;
+            if (x0 < k0) drawSpan(r, x0, k0, 1.f);
+            if (k1 < x1) drawSpan(r, k1, x1, 1.f);
+            return true;
+        };
         sweepAll(
             eo,
             [&](int r, int x0, int x1, float cv) {
                 if (r < cy0 || r >= cy1) return;
                 x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
-                if (hide_.on && Y0_ + r >= hide_.y0 && Y0_ + r < hide_.y1) {  // painted over next: skipped
-                    int h0 = hide_.x0, h1 = hide_.x1;
-                    if (hide_.mb) {
-                        const MaskRow& hr = hide_.mb->rows[size_t(r)];
-                        h0 = std::max(h0, hr.f0); h1 = std::min(h1, hr.f1);
-                    }
-                    h0 = std::max(h0, x0); h1 = std::min(h1, x1);
-                    if (h0 < h1) {
-                        if (x0 < h0) spanAt(r, x0, h0, cv);
-                        if (h1 < x1) spanAt(r, h1, x1, cv);
-                        return;
-                    }
-                }
-                spanAt(r, x0, x1, cv);
+                if (chainFill && cv >= 1.f && x0 < x1 && takeSpan(r, x0, x1)) return;
+                touchPending(r, x0, x1);
+                drawSpan(r, x0, x1, cv);
             },
             [&](int r, int x, float cv) {
                 if (r < cy0 || r >= cy1 || x < cx0 || x >= cx1) return;
+                touchPending(r, x, x + 1);
                 if (sh) {
                     if (mk) clipPut(r, x, cv, ownSamples(pixMask_, cv));
                     else sharedPut(r, x, cv, pixMask_, color, alpha);
@@ -4123,6 +4175,7 @@ private:
             [&](int r, int x0, const float* sums) {
                 if (!fast || sink || r < cy0 || r >= cy1 || x0 < cx0 || x0 + 16 > cx1) return false;
                 if (sh && mk) return false;
+                touchPending(r, x0, x0 + 16);
                 if (sh) {  // the kernel for the block, then its partial pixels again from what was there
                     const size_t p0 = size_t(r) * size_t(W_) + size_t(x0);
                     for (int i = 0; i < 16; ++i)
@@ -7266,6 +7319,18 @@ private:
     std::vector<int32_t> blockRegions_;  // pixels with regions per 16-px block of a band row
     std::vector<Regions> regions_;
     std::vector<int32_t> regionFree_;
+
+    // Fast path for chains of nested clips (fastpath/fast_clip_chain.h): set while the band draws a run the
+    // detector accepted, and for each fill of it.
+    fastpath::PendingSpans pending_;
+    bool inChain_ = false, chainFillNow_ = false;
+    void putPending(int r, int x0, int x1, uint32_t c) { std::fill(rowAt(Y0_ + r) + x0, rowAt(Y0_ + r) + x1, c); }
+    void flushPending() {
+        pending_.flush([this](int r, int x0, int x1, uint32_t c) { putPending(r, x0, x1, c); });
+    }
+    void touchPending(int r, int x0, int x1) {
+        pending_.touch(r, x0, x1, [this](int r2, int a, int b, uint32_t c) { putPending(r2, a, b, c); });
+    }
     const uint64_t* blockMasks_ = nullptr;  // the 16 masks of the block being swept
     const uint64_t* pixMask_ = nullptr;     // the mask of the pixel being composited
     const uint64_t* spanMask_ = nullptr;    // the mask of every pixel of the span being composited
@@ -8214,7 +8279,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;
             st->problems |= s.problems;
-            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->rowsDeferred += s.rowsDeferred; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

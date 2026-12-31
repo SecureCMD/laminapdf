@@ -4100,6 +4100,109 @@ TEST_CASE("render: a soft mask set after a clip replaces the one before it, whic
     }
 }
 
+// A clip of a circle (k = 0) or of a sixteen-point star (k = 1) around (cx, cy), radius r, turned by a.
+static std::string chainClip(int k, double cx, double cy, double r, double a, bool eo) {
+    char buf[96];
+    std::string s;
+    if (k == 0) {
+        const double h = 4.0 / 3.0 * std::tan(M_PI / 8);
+        for (int i = 0; i < 4; ++i) {
+            const double a0 = a + i * M_PI / 2, a1 = a0 + M_PI / 2;
+            const double x0 = cx + r * std::cos(a0), y0 = cy + r * std::sin(a0);
+            const double x1 = cx + r * std::cos(a1), y1 = cy + r * std::sin(a1);
+            if (i == 0) std::snprintf(buf, sizeof buf, "%.3f %.3f m ", x0, y0), s += buf;
+            std::snprintf(buf, sizeof buf, "%.3f %.3f %.3f %.3f %.3f %.3f c ", x0 - h * r * std::sin(a0),
+                          y0 + h * r * std::cos(a0), x1 + h * r * std::sin(a1), y1 - h * r * std::cos(a1), x1, y1);
+            s += buf;
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const double t = a + i * M_PI / 8, q = i % 2 ? r : r * 1.25;
+            std::snprintf(buf, sizeof buf, "%.3f %.3f %s ", cx + q * std::cos(t), cy + q * std::sin(t), i ? "l" : "m");
+            s += buf;
+        }
+    }
+    return s + (eo ? "h W* n " : "h W n ");
+}
+
+TEST_CASE("render: the clip chain fast path gives the general path's pixels") {
+    // Clips that only ever narrow, each followed by the whole page painted in another colour, written five ways.
+    const char* paint[] = {"0 0 100 100 re f", "-5 -5 110 110 re f", "0 100 100 -100 re f",
+                           "0 0 m 100 0 l 100 100 l 0 100 l h f", "-50 -50 200 200 re f*"};
+    auto chain = [&](int n, int shape, int from, const std::string& breakAt, double top = 1) {
+        std::string c;
+        char col[48];
+        for (int i = 0; i < n; ++i) {
+            const double t = double(i) / n;
+            c += chainClip(shape == 2 ? i % 2 : shape, 50 + 6 * std::sin(i * 0.3), 50 * top + 6 * std::cos(i * 0.21),
+                           (46 - 40 * t) * top, i * 0.07, i % 3 == 0);
+            std::snprintf(col, sizeof col, "%.3f %.3f %.3f rg ", 0.5 + 0.5 * std::cos(i * 0.1), 0.5 + 0.5 * std::sin(i * 0.13),
+                          double(i % 7) / 6);
+            c += col + std::string(paint[(i + from) % 5]) + " ";
+            if (i == n / 2) c += breakAt;
+        }
+        return c;
+    };
+    struct Case {
+        const char* what;
+        std::string content, res;
+        bool taken = true;  // the detector accepts a run of it
+    };
+    const std::string blend = "/ExtGState << /M << /BM /Multiply /ca 0.8 >> /S << /SMask << /S /Luminosity /G 5 0 R >> >> >>";
+    const std::vector<std::string> maskForm = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+                  "0.6 g 0 0 100 100 re f")};
+    const std::vector<Case> cases = {
+        {"circles", chain(120, 0, 0, ""), ""},
+        {"stars, some even-odd", chain(120, 1, 2, ""), ""},
+        {"circles and stars", chain(120, 2, 1, ""), ""},
+        {"broken by a stroke", chain(120, 0, 3, "0 0 1 RG 3 w 0 0 m 100 100 l S "), ""},
+        {"broken by an image", chain(120, 2, 4, "q 60 0 0 60 20 20 cm BI /W 2 /H 2 /CS /RGB /BPC 8 ID\n\xff\x00\x00\x00\xff\x00"
+                                                "\x00\x00\xff\xff\xff\x00 EI Q "), ""},
+        {"broken by a fill not opaque", chain(120, 0, 1, "/M gs 1 0 0 rg 0 0 100 100 re f "), blend},
+        {"broken by a soft mask", chain(120, 1, 0, "/S gs 0 1 0 rg 0 0 100 100 re f "), blend},
+        {"broken by a half-covering fill", chain(120, 2, 2, "0 0 0 rg 0 0 100 50.3 re f "), ""},
+        {"broken by a clip pop", "q " + chain(120, 0, 1, "Q q ") + "Q", ""},
+        {"ending mid-band, then text", "q " + chain(60, 1, 3, "", 0.5) + "Q 0 0 1 rg 10 80 30 7 re f", ""},
+        {"starting mid-band", "0 1 0 rg 0 0 100 100 re f q 20 40 60 30 re W n " + chain(60, 0, 0, ""), ""},
+        {"page blending elsewhere", chain(120, 2, 4, "") + "/M gs 0 0 1 rg 30 30 40 40 re f", blend},
+        {"huge coordinates", chain(60, 0, 2, "1e30 1e30 m 2e30 1e30 l 2e30 2e30 l h W n 1 0 0 rg 0 0 100 100 re f "), ""},
+        {"too short a chain", chain(6, 0, 0, ""), "", false},
+        {"fills in a blend mode", "/M gs " + chain(60, 0, 0, ""), blend, false},
+        {"strokes, not fills", [] {
+             std::string c;
+             for (int i = 0; i < 40; ++i) c += chainClip(0, 50, 50, 45 - i, 0, false) + "1 0 0 RG 200 w 0 50 m 100 50 l S ";
+             return c;
+         }(), "", false},
+    };
+    for (const Case& k : cases) {
+        const std::string pdf = onePage(k.content, k.res, "", k.res.empty() ? std::vector<std::string>{} : maskForm);
+        RenderSetup whole;
+        whole.fastPaths = 0;
+        whole.bandH = 100;
+        whole.threads = 1;
+        const Rendered ref = render(pdf, whole);
+        CHECK_MSG(ref.ok, k.what);
+        for (int bandH : {4, 7, 100})
+            for (int threads : {1, 4})
+                for (bool shared : {true, false}) {
+                    RenderSetup a, b;
+                    a.bandH = b.bandH = bandH;
+                    a.threads = b.threads = threads;
+                    a.sharedEdges = b.sharedEdges = shared;
+                    b.fastPaths = 0;
+                    const Rendered ra = render(pdf, a), rb = render(pdf, b);
+                    const std::string what = std::string(k.what) + ", band " + std::to_string(bandH) + ", threads " +
+                                             std::to_string(threads) + (shared ? "" : ", no shared edges");
+                    CHECK_MSG(ra.ok, what);
+                    CHECK_MSG(ra.px == rb.px, what);
+                    if (shared) CHECK_MSG(ra.px == ref.px, what);
+                    CHECK_MSG((ra.st.rowsDeferred > 0) == k.taken, what);  // the fast path took the chain, or declined
+                    CHECK_MSG(rb.st.rowsDeferred == 0, what);
+                }
+    }
+}
+
 TEST_CASE("render: /SMask /None ends a soft mask that clips were pushed under") {
     // Mask A shows the left half. A clip to the top half is set while A is active, then /SMask /None: the red
     // fill covers the whole top half. Without the /None, only its left quarter.

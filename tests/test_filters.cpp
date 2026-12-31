@@ -430,6 +430,25 @@ TEST_CASE("filters: parallel inflate of a stream mixing every kind of block give
     CHECK_MSG(g_flateZlibRuns.load() - before <= chunks / 4, std::to_string(g_flateZlibRuns.load() - before));
 }
 
+TEST_CASE("filters: streams of fixed-code blocks are decoded by our own decoders") {
+    // The fixed distance code has 32 codes of 5 bits, 30 and 31 invalid: built from 30 lengths it is incomplete,
+    // which the table builder refuses, and every match failed. The serial decoder then handed the rest of the
+    // stream to zlib, and the parallel one every chunk of such blocks.
+    const auto src = mixed(2 << 20, 13);
+    const auto z = deflateWith(src, 6, Z_FIXED, 0, 0);
+    std::vector<uint8_t> out;
+    bool finished = false;
+    const size_t got = inflateSerial(z.data(), z.size(), 2, size_t(1) << 16, [&](const uint8_t* b, size_t n) {
+        out.insert(out.end(), b, b + n);
+        return true;
+    }, nullptr, finished);
+    CHECK(finished);
+    CHECK(got == src.size() && out == src);
+    const uint64_t before = g_flateZlibRuns.load();
+    CHECK(parallelMatches(z, 100000, 4));
+    CHECK_MSG(g_flateZlibRuns.load() - before <= 2, std::to_string(g_flateZlibRuns.load() - before));
+}
+
 TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {
     uint32_t r = 3;
     auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };

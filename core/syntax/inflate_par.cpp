@@ -61,13 +61,17 @@ struct Decoder {
     Table lit, dist, codes;
     uint16_t* out = nullptr;  // symbols: bytes, or 256 + a place in the unknown window; cap + kSlack of them
     // Bytes from 'split' on, once the 32 KB before a block boundary hold no marker: no later match can copy one,
-    // so the rest of the chunk is decoded as plain bytes (bout, cap + kSlack of them, the 32 KB before split
-    // included). Null: symbols to the end.
+    // so the rest of the chunk is decoded as plain bytes. They go in the same buffer, right after the symbols
+    // (bout, at out + split), starting with the 32 KB before split; o and cap then count from there (base
+    // places before it).
     uint8_t* bout = nullptr;
     size_t o = 0, cap = 0;
-    size_t split = 0;  // where bytes start (o when there are none)
+    size_t total = 0;  // places out holds (cap + kSlack symbols)
+    size_t base = 0;
+    size_t split = 0;  // where bytes start (the length when there are none)
     size_t dirty = 0;  // symbols from here on hold no marker, as far as this decoder can tell
-    bool bytes = false;
+    bool bytes = false, mayBytes = true;
+    size_t length() const { return bytes ? base + o : o; }
     bool known = false;  // decoding from the start of the stream: nothing before it to copy from
 
     bool dynamicHeader(Bits& b) { return infl::dynamicHeader(b, codes, lit, dist); }
@@ -263,6 +267,8 @@ struct Decoder {
              bool& final) {
         Bits b(in, n, start);
         o = 0;
+        cap = total;
+        base = 0;
         dirty = 0;
         bytes = false;
         for (bool first = true;; first = false) {
@@ -289,9 +295,15 @@ struct Decoder {
                 if (!bytes) split = o;
                 return true;
             }
-            if (!bytes && bout && o >= kWin && o - std::min(o, dirty) >= kWin) {  // the window is clean: bytes
-                for (size_t k = o - kWin; k < o; ++k) bout[k] = uint8_t(out[k]);
+            // The window is clean: bytes. The byte part (cap - base + kSlack bytes from out + split) fits in the
+            // buffer as long as split + kWin <= total.
+            if (!bytes && mayBytes && o >= kWin && o + kWin <= total && o - std::min(o, dirty) >= kWin) {
+                bout = reinterpret_cast<uint8_t*>(out + o);
+                for (size_t k = 0; k < kWin; ++k) bout[k] = uint8_t(out[o - kWin + k]);
                 split = o;
+                base = o - kWin;
+                cap = total - base;
+                o = kWin;
                 bytes = true;
             }
         }
@@ -389,14 +401,16 @@ inline bool storedSame(const uint8_t* in, uint64_t at, uint64_t found) {
 // Symbol buffers: allocated without being written, so only the part a chunk uses takes memory.
 constexpr size_t kSlack = 258 + 16;  // a copy may write past the chunk's cap (see Decoder::huffBlock)
 using Syms = std::unique_ptr<uint16_t[]>;
-using Bytes = std::unique_ptr<uint8_t[]>;
 
 struct Chunk {
     bool ok = false, final = false, resolved = false, stored = false;
     uint64_t start = 0, end = 0;
-    Syms sym;                    // the decoded symbols (up to split)
-    Bytes bb;                    // (or null) the bytes from split on, and the 32 KB before it
+    Syms sym;                    // the decoded symbols up to split; then (hasBytes) the bytes from 32 KB before it
     size_t len = 0, split = 0;
+    bool hasBytes = false;
+    const uint8_t* byteAt(size_t p) const {  // (hasBytes) the byte at place p >= split - kWin
+        return reinterpret_cast<const uint8_t*>(sym.get() + split) + (p - (split - kWin));
+    }
     std::vector<uint8_t> prev;   // the 32 KB before the chunk, once known
     std::vector<uint8_t> bytes;  // the data, once resolved
 };
@@ -465,7 +479,6 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     std::deque<ChunkP> ready;      // decoded chunks base .. base + ready.size() - 1 (null: not yet)
     std::deque<ChunkP> toResolve;  // joined chunks whose bytes are still to make
     std::vector<Syms> spare;       // symbol buffers to reuse
-    std::vector<Bytes> spareBytes; // byte buffers to reuse
     size_t base = 0, nextJob = 0;
     std::atomic<bool> stop{false};
     // What each chunk's decoding found, and the chunks decoded again from where the one before them ends.
@@ -483,9 +496,8 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     auto release = [&](Syms s) {  // under the lock
         if (s) spare.push_back(std::move(s));
     };
-    auto drop = [&](Chunk& c) {  // under the lock: its buffers back
+    auto drop = [&](Chunk& c) {  // under the lock: its buffer back
         release(std::move(c.sym));
-        if (c.bb) spareBytes.push_back(std::move(c.bb));
     };
     auto check = [&](size_t j) {  // under the lock: chunk j + 1 against where chunk j ends
         const size_t k = j + 1;
@@ -518,18 +530,16 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
     auto worker = [&] {
         auto dp = std::make_unique<Decoder>();
         Decoder& dec = *dp;
-        dec.cap = cap;
+        dec.total = cap;
+        dec.mayBytes = bytes;
         Syms buf;
-        Bytes bbuf;
         // The buffers of a chunk decoded well go with it; the next chunk takes others.
         auto keep = [&](Chunk& c) {
             c.sym = std::move(buf);
-            c.len = dec.o;
+            c.len = dec.length();
             c.split = dec.split;
-            if (dec.bytes) {
-                c.bb = std::move(bbuf);
-                g_flateByteChunks.fetch_add(1, std::memory_order_relaxed);
-            }
+            c.hasBytes = dec.bytes;
+            if (dec.bytes) g_flateByteChunks.fetch_add(1, std::memory_order_relaxed);
         };
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
@@ -541,13 +551,9 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 ChunkP c = std::move(toResolve.front());
                 toResolve.pop_front();
                 lk.unlock();
-                if (c->bb) {  // the symbols before split resolved where they belong, then all of it
-                    resolve(c->sym.get(), c->split, c->prev.data(), c->bb.get());
-                    c->bytes.assign(c->bb.get(), c->bb.get() + c->len);
-                } else {
-                    c->bytes.resize(c->len);
-                    resolve(c->sym.get(), c->len, c->prev.data(), c->bytes.data());
-                }
+                c->bytes.resize(c->len);
+                resolve(c->sym.get(), c->hasBytes ? c->split : c->len, c->prev.data(), c->bytes.data());
+                if (c->hasBytes) memcpy(c->bytes.data() + c->split, c->byteAt(c->split), c->len - c->split);
                 c->prev = {};
                 lk.lock();
                 drop(*c);
@@ -559,17 +565,12 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 if (!spare.empty()) buf = std::move(spare.back()), spare.pop_back();
                 else buf.reset(new uint16_t[cap + kSlack]);
             }
-            if (!bbuf && bytes) {
-                if (!spareBytes.empty()) bbuf = std::move(spareBytes.back()), spareBytes.pop_back();
-                else bbuf.reset(new uint8_t[cap + kSlack]);
-            }
             if (!fixups.empty()) {  // a chunk to decode again from a known start: no search
                 const auto [i, at] = fixups.front();
                 fixups.pop_front();
                 lk.unlock();
                 auto c = std::make_shared<Chunk>();
                 dec.out = buf.get();
-                dec.bout = bbuf.get();
                 dec.known = false;
                 c->start = at;
                 c->ok = dec.run(in, n, at, stopOf(i), false, c->end, c->final);
@@ -583,7 +584,6 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
             lk.unlock();
             auto c = std::make_shared<Chunk>();
             dec.out = buf.get();
-            dec.bout = bbuf.get();
             const uint64_t lo = uint64_t(i) * chunk * 8;
             const uint64_t stopBit = std::min<uint64_t>(uint64_t(i + 1) * chunk, n) * 8;
             dec.known = i == 0;
@@ -756,7 +756,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         c->prev.assign(win.w, win.w + kWin);
         const size_t tail = std::min(c->len, kWin);
         uint8_t last[kWin];
-        if (c->bb) memcpy(last, c->bb.get() + (c->len - tail), tail);  // bytes: the 32 KB before split are too
+        if (c->hasBytes) memcpy(last, c->byteAt(c->len - tail), tail);  // bytes: the 32 KB before split are too
         else resolve(c->sym.get() + (c->len - tail), tail, c->prev.data(), last);
         win.add(last, tail);
         pos = c->end;

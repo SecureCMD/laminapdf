@@ -502,6 +502,21 @@ TEST_CASE("filters: parallel inflate with chunks going on as bytes gives the ser
     const auto zc = deflateWith(rep, 6, Z_DEFAULT_STRATEGY, 0, 0);
     CHECK(parallelMatches(zc, 4000, 4));
     CHECK(parallelMatches(zc, 4000, 4, false));
+
+    // Chunks whose output nears what their buffer holds (long runs between noise, small chunks): the bytes go in
+    // the symbol buffer after the symbols, so the switch is taken only where they fit.
+    std::vector<uint8_t> runs;
+    while (runs.size() < (6u << 20)) {
+        for (int i = 0; i < 40000; ++i) runs.push_back(uint8_t((r = r * 1664525u + 1013904223u) >> 24));
+        runs.insert(runs.end(), 300000 + (r >> 8) % 700000, uint8_t(r));
+    }
+    for (int level : {1, 9}) {
+        const auto zz = deflateWith(runs, level, Z_DEFAULT_STRATEGY, 0, 0);
+        for (size_t chunk : {size_t(1000), size_t(3000), size_t(20000)}) {
+            CHECK(parallelMatches(zz, chunk, 4));
+            CHECK(parallelMatches(zz, chunk, 1));
+        }
+    }
 }
 
 TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {

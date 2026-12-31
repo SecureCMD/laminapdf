@@ -38,6 +38,7 @@ public:
     // Resolves a character code to a glyph slot (outline extracted and cached on first use).
     // pdfWidth (text space units * 1000) is used to stretch substituted glyphs to the PDF metrics.
     uint16_t slotFor(uint32_t code, float pdfWidth);
+    static constexpr uint16_t kNoSlot = 65535;  // never a glyph's: its outline is empty
     // Any thread, while other threads add glyphs: a slot's outline never moves or changes once returned.
     const GlyphOutline& outline(uint16_t slot) const {
         static const GlyphOutline empty;

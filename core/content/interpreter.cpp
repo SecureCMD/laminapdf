@@ -2385,7 +2385,10 @@ private:
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
-            dl.glyphs.push_back(prog ? g.font->slot(code, float(w0 * 1000.0)) : uint16_t(code));
+            // Text without a font draws nothing: its codes are not slots of whichever font the page has first.
+            dl.glyphs.push_back(prog         ? g.font->slot(code, float(w0 * 1000.0))
+                                : opt_.fonts ? FontProgram::kNoSlot
+                                             : uint16_t(code));
             if (clipMode && prog) {  // the outline as placed: the run's matrix, then the glyph's origin
                 const GlyphOutline& o = prog->outline(dl.glyphs.back());
                 if (c.clipTextPts.size() + o.pts.size() <= kMaxClipTextPts) {
@@ -2934,13 +2937,6 @@ private:
         run(buf.data(), buf.size(), res, dl, g0, depth, baseDepth, uncolored, nullptr, bb != nullptr);
     }
 
-    // An "EI" keyword after p (inline image end), as a whole word.
-    LEYENDA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
-        for (const uint8_t* q = p; q + 2 <= end; ++q)
-            if (q[0] == 'E' && q[1] == 'I' && isWs(q[-1]) && (q + 2 == end || !isRegular(q[2]))) return true;
-        return false;
-    }
-
     // The last scan of asciiDataEnd over the content being read: from 'from', every byte the filter's up to 'stop'
     // (its marker, a byte it cannot hold, or the end). Forgotten when the content or its window changes.
     struct AsciiScan {
@@ -3012,19 +3008,32 @@ private:
         return done(end, nullptr, true);
     }
 
-    void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
+    // Where an inline image's parts are (from just after BI).
+    struct InlineImage {
+        const uint8_t *dictBeg, *dictEnd, *data, *dataEnd, *after;  // 'after': past its EI
+        bool cut = false;  // what follows 'end' could change them: to be found again with more bytes
+    };
+
+    // With 'more', the content goes on after 'end', and the search stops as soon as it is known to be cut.
+    LEYENDA_NOINLINE InlineImage findInline(const uint8_t* p, const uint8_t* end, bool more) {
+        constexpr ptrdiff_t kAhead = 32;  // bytes looked at from an EI on
+        InlineImage r{p, p, end, end, end};
+        // Whether what follows the data (white space, EI and what comes after it) is not all there.
+        auto cutAfter = [&](const uint8_t* at) {
+            if (!more) return false;
+            while (at < end && isWs(*at)) ++at;
+            return end - at < kAhead;
+        };
         bool ascii;
         const uint8_t* eod = asciiDataEnd(p, end, ascii);
         Parser ps{p, end, &tmp_};
-        const uint8_t* dictBeg = p;
-        const uint8_t* dictEnd = p;
         int64_t w = 0, h = 0, bpc = 8, comps = 1, len = -1;
         bool filtered = false, mask = false, flate = false;
         for (;;) {
             ps.skipWs();
             if (ps.p >= end) break;
             if (ps.p + 2 <= end && ps.p[0] == 'I' && ps.p[1] == 'D' && (ps.p + 2 == end || !isRegular(ps.p[2]))) {
-                dictEnd = ps.p;
+                r.dictEnd = ps.p;
                 ps.p += 2;
                 break;
             }
@@ -3051,6 +3060,10 @@ private:
             }
         }
         const uint8_t* q = ps.p;
+        if (more && (end - q < kAhead || (ascii && !eod))) {
+            r.cut = true;
+            return r;
+        }
         if (q < end && isWs(*q)) ++q;
         if (mask) {
             comps = 1;
@@ -3059,7 +3072,12 @@ private:
         const uint8_t* stop = nullptr;
         if (!filtered && w > 0 && h > 0 && w <= (int64_t(1) << 31) && bpc > 0 && bpc <= 32) {
             const uint64_t row = (uint64_t(w) * uint64_t(comps) * uint64_t(bpc) + 7) / 8;
-            if (q <= end && uint64_t(h) <= uint64_t(end - q) / row) {
+            const bool held = q <= end && uint64_t(h) <= uint64_t(end - q) / row;
+            if (more && (!held || cutAfter(q + size_t(uint64_t(h) * row)))) {
+                r.cut = true;
+                return r;
+            }
+            if (held) {
                 Parser chk{q + size_t(uint64_t(h) * row), end, &tmp_};
                 if (chk.keyword("EI")) stop = chk.p;
             }
@@ -3075,10 +3093,28 @@ private:
                 dataEnd = at;
             }
         };
-        if (len >= 0 && uint64_t(len) <= uint64_t(end - q)) endsAt(q + size_t(len));
-        if (flate && !stop && q < end)
-            if (const size_t n = zlibStreamLength(q, size_t(end - q))) endsAt(q + n);
+        if (len >= 0 && !stop) {
+            const bool held = uint64_t(len) <= uint64_t(end - q);
+            if (more && (!held || cutAfter(q + size_t(len)))) {
+                r.cut = true;
+                return r;
+            }
+            if (held) endsAt(q + size_t(len));
+        }
+        if (flate && !stop && q < end) {
+            bool cut = false;
+            const size_t n = zlibStreamLength(q, size_t(end - q), kMaxDecoded, &cut);
+            if (more && (cut || (n && cutAfter(q + n)))) {
+                r.cut = true;
+                return r;
+            }
+            if (n) endsAt(q + n);
+        }
         if (!stop && eod) {  // ASCII data: EI only after its end-of-data marker
+            if (cutAfter(eod)) {
+                r.cut = true;
+                return r;
+            }
             Parser chk{eod, end, &tmp_};
             if (chk.keyword("EI")) {
                 stop = chk.p;
@@ -3102,11 +3138,19 @@ private:
                     dataEnd = s;
                     break;
                 }
+            if (more && (!stop || end - dataEnd < kAhead)) {
+                r.cut = true;
+                return r;
+            }
         }
-        p = stop ? stop : end;
-        if (!dataEnd) dataEnd = end;
-        if (dataEnd < q) dataEnd = q;
-        const Stream* is = doc_.internInline(dictBeg, dictEnd, q, size_t(dataEnd - q), c.res);
+        r.data = q;
+        r.after = stop ? stop : end;
+        r.dataEnd = std::max(dataEnd ? dataEnd : end, q);
+        return r;
+    }
+
+    void inlineImage(Ctx& c, const InlineImage& im) {
+        const Stream* is = doc_.internInline(im.dictBeg, im.dictEnd, im.data, size_t(im.dataEnd - im.data), c.res);
         emitImage(c, is, uint32_t(reinterpret_cast<uintptr_t>(is)), c.ocg);
         out_.st.inlineImages++;
     }
@@ -3518,15 +3562,17 @@ private:
                 uint32_t k = 0;
                 for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
                 if (k == K("BI")) {
-                    // the whole inline image (up to EI) must be in the window
-                    bool ascii = false;
-                    while (kWindow && win && (!hasEI(p, end) || (!asciiDataEnd(p, end, ascii) && ascii))) {
+                    // the whole inline image (up to EI) must be in the window: its data may hold " EI " too
+                    InlineImage im = findInline(p, end, kWindow && win);
+                    while (kWindow && im.cut) {
                         const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
                         asciiScan_ = {};
                         tok = w.from, p = w.p, end = w.end;
                         win = chain->partial();
+                        im = findInline(p, end, win);
                     }
-                    inlineImage(c, p, end);
+                    p = im.after;
+                    inlineImage(c, im);
                 } else if (!g_lexOnly) {
                     exec(c, k);
                 }
@@ -3598,7 +3644,8 @@ private:
             case K("BMC"): case K("EMC"): case K("BX"): case K("EX"):
                 return true;
             case K("Tr"): return num(0) >= 0 && num(0) < 4;
-            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3);
+            // text that clips is the page thread's: the scan does not follow the clip ET pushes
+            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3) && !(g.tr & 4);
             case K("CS"): case K("cs"): return nops_ > 0 && ops_[0].k == 1 && deviceSpaceName(ops_[0].s);
             case K("SC"): case K("SCN"): return isDeviceCS(g.strokeCS) && !nameOperand();
             case K("sc"): case K("scn"): return isDeviceCS(g.fillCS) && !nameOperand();
@@ -3633,7 +3680,7 @@ private:
             case K("Td"): case K("Tm"): case K("T*"):
                 return true;
             case K("Tj"): case K("TJ"): case K("'"):
-                return !(c.gs.font && c.gs.font->t3);
+                return !(c.gs.font && c.gs.font->t3) && !(c.gs.tr & 4);
             case K("BT"):
                 c.inText = true;
                 return true;
@@ -3647,10 +3694,16 @@ private:
                 c.scanPath = false;
                 return true;
             case K("W"): case K("W*"):
+                // Above a soft mask the page's thread keeps a copy of each clip, to push it again when the mask is
+                // replaced: it draws them itself.
+                if (c.gs.smaskDepth > 0) return false;
                 c.clipPending = true;
                 c.clipEO = g.op == K("W*");
                 return true;
             case K("Q"):  // the clips it pops are popped by the segment
+                // Back to a state whose soft mask was replaced: its mask and clips are pushed again, from and to
+                // copies the page's thread keeps.
+                if (!c.stack.empty() && c.stack.back().rebuild) return false;
                 if (!c.stack.empty()) {
                     c.gs = c.stack.back();
                     c.stack.pop_back();
@@ -4200,13 +4253,15 @@ private:
                     if (clean || canCutPath(c)) {
                         resolvePoints(c);
                         closeSegment();
-                        if (parInterp_) {
+                        if (parInterp_ || !clean) {
                             openSegment(c);
                             if (!clean) {
                                 seg_->contIn = true;
                                 seg_->start.contPath = true;
                             }
                         }
+                        // No more cuts (see rerun): this thread draws from here on, after every segment given out.
+                        if (!parInterp_) settleSegments(c);
                     }
                 }
                 return;

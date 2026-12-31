@@ -132,7 +132,8 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bo
 
 }  // namespace
 
-size_t zlibStreamLength(const uint8_t* in, size_t n, size_t limit) {
+size_t zlibStreamLength(const uint8_t* in, size_t n, size_t limit, bool* cut) {
+    if (cut) *cut = false;
     z_stream zs{};
     if (inflateInit(&zs) != Z_OK) return 0;
     uint8_t sink[1 << 15];
@@ -151,6 +152,7 @@ size_t zlibStreamLength(const uint8_t* in, size_t n, size_t limit) {
         made += sizeof sink - zs.avail_out;
     }
     const size_t len = ret == Z_STREAM_END ? size_t(zs.next_in - in) : 0;
+    if (cut) *cut = ret == Z_OK && made <= limit;
     inflateEnd(&zs);
     return len;
 }

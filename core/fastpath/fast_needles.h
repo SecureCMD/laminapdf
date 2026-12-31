@@ -18,6 +18,7 @@
 // in cells. The general path measures the union on two sample lines a row, which see needles nearly parallel to
 // them poorly; this path is judged against the exact union rather than matched to the general one.
 #pragma once
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -302,7 +303,8 @@ inline bool buildNeedles(const uint8_t* verbs, uint32_t nv, const float* pts, co
 
 // Scratch for needleRows, one per thread.
 struct NeedleRowScratch {
-    std::vector<uint32_t> cand, last;
+    std::vector<uint32_t> cand, candOv, last;
+    std::vector<Needle> local;
     std::vector<float> run;
     std::vector<uint8_t> folded;  // a needle overlapping a neighbour reaches here
     std::vector<int> flag;
@@ -425,6 +427,14 @@ void needleRows(const NeedleSet& s, int y0, int y1, int W, NeedleRowScratch& sc,
     for (size_t k = 0; k < end; ++k)
         if (N[k].y1 > float(y0)) sc.cand.push_back(uint32_t(k));
     std::sort(sc.cand.begin(), sc.cand.end(), [&N](uint32_t a, uint32_t b) { return N[a].seq < N[b].seq; });
+    // The band's needles, copied in the path's order so that each row reads them in turn.
+    std::vector<Needle>& B = sc.local;
+    B.clear();
+    sc.candOv.clear();  // those that overlap a neighbour somewhere
+    for (uint32_t k : sc.cand) {
+        if (N[k].ovLo < N[k].ovHi) sc.candOv.push_back(uint32_t(B.size()));
+        B.push_back(N[k]);
+    }
     sc.open.assign(size_t(W), 1.f);
     sc.folded.assign(size_t(W), 0);
     sc.head.assign(size_t(W), ~0u);
@@ -438,8 +448,17 @@ void needleRows(const NeedleSet& s, int y0, int y1, int W, NeedleRowScratch& sc,
         const float fy = float(y), fy1 = float(y + 1);
         int L = W, H = -1;
         sc.pieces.clear();
-        for (uint32_t k : sc.cand) {
-            const Needle& n = N[k];
+        // The pixels to work out again are those an overlapping stretch reaches: marked first, so that pieces are
+        // kept for them alone.
+        for (uint32_t k : sc.candOv) {
+            const Needle& n = B[k];
+            if (n.y1 <= fy || n.y0 >= fy1) continue;
+            walkRow(n, y, [&](int col, float t0, float t1) {
+                if (col >= 0 && col < W && t1 > n.ovLo && t0 < n.ovHi) sc.folded[size_t(col)] = 1;
+            });
+        }
+        for (uint32_t k = 0; k < uint32_t(B.size()); ++k) {
+            const Needle& n = B[k];
             if (n.y1 <= fy || n.y0 >= fy1) continue;
             const uint32_t sq = n.seq + 1;  // 0: no needle yet
             auto put = [&](int col, float t0, float t1) {
@@ -452,14 +471,14 @@ void needleRows(const NeedleSet& s, int y0, int y1, int W, NeedleRowScratch& sc,
                     run[col] = v;
                 }
                 last[col] = sq;
-                if (t1 > n.ovLo && t0 < n.ovHi) sc.folded[col] = 1;
+                L = std::min(L, col);
+                H = std::max(H, col);
+                if (!sc.folded[size_t(col)]) return;
                 const uint32_t pi = uint32_t(sc.pieces.size());
                 sc.pieces.push_back({k, ~0u, t0, t1});
                 if (sc.head[size_t(col)] == ~0u) sc.head[size_t(col)] = pi;
                 else sc.pieces[sc.tail[size_t(col)]].next = pi;
                 sc.tail[size_t(col)] = pi;
-                L = std::min(L, col);
-                H = std::max(H, col);
             };
             walkRow(n, y, put);
         }
@@ -472,7 +491,7 @@ void needleRows(const NeedleSet& s, int y0, int y1, int W, NeedleRowScratch& sc,
             last[x] = 0;
             sc.folded[x] = 0;
         }
-        if (!sc.flag.empty()) foldedPixels(N, sc, y);
+        if (!sc.flag.empty()) foldedPixels(B, sc, y);
         std::fill(sc.head.begin() + L, sc.head.begin() + H + 1, ~0u);
         row(y, open, L, H);
         std::fill(sc.open.begin() + L, sc.open.begin() + H + 1, 1.f);

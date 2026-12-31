@@ -27,6 +27,7 @@
 #include "image/image.h"
 #include "pdf_builder.h"
 #include "cpu/cpu.h"
+#include "fastpath/fast_clip_rings.h"
 #include "raster/raster.h"
 #include "raster/rkernels.h"
 #include "raster/separations.h"
@@ -4190,6 +4191,7 @@ TEST_CASE("render: the clip chain fast path gives the general path's pixels") {
                     a.bandH = b.bandH = bandH;
                     a.threads = b.threads = threads;
                     a.sharedEdges = b.sharedEdges = shared;
+                    a.fastPaths = kFastAll & ~kFastClipRings;  // chains this long are the rings' (judged)
                     b.fastPaths = 0;
                     const Rendered ra = render(pdf, a), rb = render(pdf, b);
                     const std::string what = std::string(k.what) + ", band " + std::to_string(bandH) + ", threads " +
@@ -4200,6 +4202,134 @@ TEST_CASE("render: the clip chain fast path gives the general path's pixels") {
                     CHECK_MSG((ra.st.rowsDeferred > 0) == k.taken, what);  // the fast path took the chain, or declined
                     CHECK_MSG(rb.st.rowsDeferred == 0, what);
                 }
+    }
+}
+
+TEST_CASE("render: the clip ring fast path settles chains of star-shaped clips with exact areas") {
+    const char* paint[] = {"0 0 100 100 re f", "-5 -5 110 110 re f", "0 100 100 -100 re f",
+                           "0 0 m 100 0 l 100 100 l 0 100 l h f", "-50 -50 200 200 re f*"};
+    // Clips that narrow around a centre that wanders a little (circles, sixteen-point stars, or both), each
+    // followed by the whole page painted in another colour; 'extra' is put after step 'at'. All of them hold the
+    // middle of the clips' common box, so they are seen whole from there.
+    auto chain = [&](int n, int shape, const std::string& extra = "", int at = -1) {
+        std::string c;
+        char col[64];
+        for (int i = 0; i < n; ++i) {
+            const double t = double(i) / n;
+            c += chainClip(shape == 2 ? i % 2 : shape, 50 + 2 * std::sin(i * 0.3), 50 + 2 * std::cos(i * 0.21), 46 - 38 * t,
+                           i * 0.07, i % 3 == 0);
+            std::snprintf(col, sizeof col, "%.3f %.3f %.3f rg ", 0.5 + 0.5 * std::cos(i * 0.1), 0.5 + 0.5 * std::sin(i * 0.13),
+                          double(i % 7) / 6);
+            c += col + std::string(paint[i % 5]) + " ";
+            if (i == at) c += extra;
+        }
+        return c;
+    };
+    const std::string blend = "/ExtGState << /M << /BM /Multiply /ca 0.8 >> /S << /SMask << /S /Luminosity /G 5 0 R >> >> >>";
+    const std::vector<std::string> maskForm = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+                  "0.6 g 0 0 100 100 re f")};
+    // A disc painted, then a clip of the page with a hole of the same outline (the run is drawn around it).
+    const std::string disc = chainClip(0, 30, 70, 12, 0.3, false);
+    const std::string holed = "0.9 0.2 0.5 rg " + disc.substr(0, disc.size() - 4) + "f 0 0 100 100 re " +
+                              disc.substr(0, disc.size() - 4) + "W* n ";
+    struct Case {
+        const char* what;
+        std::string content, res;
+        bool taken;
+    };
+    const std::vector<Case> cases = {
+        {"circles", chain(120, 0), "", true},
+        {"stars, some even-odd", chain(120, 1), "", true},
+        {"circles and stars", chain(120, 2), "", true},
+        {"inside a clip with a hole, over what was drawn", "0 0 1 rg 0 0 100 100 re f q " + holed + chain(120, 2) + "Q", "", true},
+        {"page blending elsewhere", "q " + chain(120, 0) + "Q /M gs 0 0 1 rg 30 30 40 40 re f", blend, true},
+        {"a clip of huge coordinates", chain(120, 0, "-1e30 -1e30 m 1e30 -1e30 l 1e30 1e30 l -1e30 1e30 l h W n ", 60), "", true},
+        {"too short a chain", chain(40, 0), "", false},
+        {"broken by a stroke", chain(120, 0, "0 0 1 RG 3 w 0 0 m 100 100 l S ", 60), "", false},
+        {"broken by a fill not covering the page", chain(120, 2, "0 0 0 rg 0 0 100 50.3 re f ", 60), "", false},
+        {"a mark before the pops", "q " + chain(120, 0) + "0 0 1 RG 1 w 0 0 m 100 100 l S Q", "", false},
+        {"a clip around no common point", chain(120, 0, "70 70 m 95 70 l 95 95 l 70 95 l h W n ", 60), "", false},
+        {"a clip that turns back around the point",
+         chain(120, 0, "5 5 m 95 5 l 95 95 l 5 95 l 5 52 l 60 52 l 60 48 l 5 48 l h W n ", 60), "", false},
+        {"a soft mask in force", "/S gs " + chain(120, 0), blend, false},
+    };
+    for (const Case& k : cases) {
+        const std::string pdf = onePage(k.content, k.res, "", k.res.empty() ? std::vector<std::string>{} : maskForm);
+        // The exact picture: the general path at 16 x 16 points per pixel, averaged.
+        std::vector<double> exact;
+        if (k.taken) {
+            RenderSetup e;
+            e.fastPaths = 0;
+            e.width = 1600;
+            e.threads = 4;
+            const Rendered re = render(pdf, e);
+            CHECK(re.ok);
+            if (!re.ok) continue;
+            exact.assign(100 * 100 * 3, 0.0);
+            for (int y = 0; y < 1600; ++y)
+                for (int x = 0; x < 1600; ++x) {
+                    const uint32_t p = re.px[size_t(y) * 1600 + x];
+                    double* c = &exact[(size_t(y / 16) * 100 + size_t(x / 16)) * 3];
+                    c[0] += R(p) / 256.0, c[1] += G(p) / 256.0, c[2] += B(p) / 256.0;
+                }
+        }
+        std::vector<uint32_t> first[2];
+        for (int bandH : {4, 7, 100})
+            for (int threads : {1, 4})
+                for (bool shared : {true, false}) {
+                    RenderSetup a, b;
+                    a.bandH = b.bandH = bandH;
+                    a.threads = b.threads = threads;
+                    a.sharedEdges = b.sharedEdges = shared;
+                    b.fastPaths = kFastAll & ~kFastClipRings;
+                    const Rendered ra = render(pdf, a), rb = render(pdf, b);
+                    const std::string what = std::string(k.what) + ", band " + std::to_string(bandH) + ", threads " +
+                                             std::to_string(threads) + (shared ? "" : ", no shared edges");
+                    CHECK_MSG(ra.ok && rb.ok, what);
+                    CHECK_MSG((ra.st.ringRows > 0) == k.taken, what);  // settled by the rings, or declined
+                    if (!k.taken) {
+                        CHECK_MSG(ra.px == rb.px, what);
+                        continue;
+                    }
+                    // the same bytes whatever the bands and threads
+                    if (first[shared].empty()) first[shared] = ra.px;
+                    CHECK_MSG(ra.px == first[shared], what);
+                    // inside the rings (where the general path's pixel and its eight neighbours agree), its bytes
+                    size_t inner = 0, same = 0;
+                    for (int y = 1; y < 99; ++y)
+                        for (int x = 1; x < 99; ++x) {
+                            bool flat = true;
+                            for (int dy = -1; dy <= 1 && flat; ++dy)
+                                for (int dx = -1; dx <= 1 && flat; ++dx) flat = rb.at(x + dx, y + dy) == rb.at(x, y);
+                            if (!flat) continue;
+                            ++inner;
+                            same += ra.at(x, y) == rb.at(x, y);
+                        }
+                    CHECK_MSG(inner > 0 && same == inner, what);
+                    if (!shared || bandH != 100 || threads != 4) continue;
+                    // nearer the exact picture than the general path: on average, and at worst
+                    double ea = 0, eb = 0, ma = 0, mb = 0;
+                    for (size_t i = 0; i < 100 * 100; ++i) {
+                        const uint32_t pa = ra.px[i], pb = rb.px[i];
+                        const double* c = &exact[i * 3];
+                        const double da = std::max({std::abs(R(pa) - c[0]), std::abs(G(pa) - c[1]), std::abs(B(pa) - c[2])});
+                        const double db = std::max({std::abs(R(pb) - c[0]), std::abs(G(pb) - c[1]), std::abs(B(pb) - c[2])});
+                        ea += da, eb += db, ma = std::max(ma, da), mb = std::max(mb, db);
+                    }
+                    CHECK_MSG(ea <= eb, what + ": mean error " + std::to_string(ea / 1e4) + " vs " + std::to_string(eb / 1e4));
+                    CHECK_MSG(ma <= mb + 1, what + ": largest error " + std::to_string(ma) + " vs " + std::to_string(mb));
+                }
+    }
+    // Work beyond the budget: the rings give up before drawing anything.
+    {
+        const Rendered r = render(onePage(chain(120, 0), "", "", {}));
+        CHECK(r.ok);
+        const Viewport vp = fitViewport(r.pd, 0, 100, 0);
+        fastpath::ClipRings rings;
+        CHECK(rings.build(r.pd, r.pd.paints, vp.m, vp.w, vp.h, nullptr));
+        CHECK(!rings.build(r.pd, r.pd.paints, vp.m, vp.w, vp.h, nullptr, nullptr, 1e-6));
+        CHECK(rings.declined != nullptr && std::string(rings.declined) == "work budget");
     }
 }
 

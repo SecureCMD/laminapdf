@@ -18,6 +18,7 @@
 #endif
 #include "raster/raster.h"
 #include "fastpath/fast_clip_chain.h"
+#include "fastpath/fast_clip_rings.h"
 #include "fastpath/fast_paths.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
@@ -645,8 +646,22 @@ public:
         // Fast path for chains of nested clips: the detector looks at a clip push, at most once per command.
         const bool chains = (opt_.fastPaths & kFastClipChain) && tileDepth_ == 0 && !maskSink_ && planes_ == nullptr;
         size_t chainEnd = 0, chainStop = 0;
+        bool ringsDrawn = false, ringsGeneral = false;
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
+            if (rings_ && !ringsGeneral && bin[k] >= rings_->first() && bin[k] < rings_->end()) {  // settled before the bands
+                if (!ringsDrawn) {
+                    for (size_t i = 1; i < clips_.size(); ++i) ringsGeneral = ringsGeneral || clips_[i].soft >= 0;
+                    if (ringsGeneral) {  // a soft mask in force: drawn the general way
+                        --k;
+                        continue;
+                    }
+                    flushPending();
+                    drawRings();
+                    ringsDrawn = true;
+                }
+                continue;
+            }
             if (chains && k >= chainEnd && k >= chainStop && c.op == Op::ClipPush)
                 chainEnd = fastpath::clipChainEnd(pd_, bin, k, &chainStop);
             inChain_ = k < chainEnd;
@@ -7323,6 +7338,57 @@ private:
     // Fast path for chains of nested clips (fastpath/fast_clip_chain.h): set while the band draws a run the
     // detector accepted, and for each fill of it.
     fastpath::PendingSpans pending_;
+public:
+    const fastpath::ClipRings* rings_ = nullptr;  // fast path for chains of star-shaped clips (whole page)
+private:
+    std::vector<uint32_t*> ringRows_;
+    std::vector<uint32_t> ringSrc_;
+    std::vector<float> ringAcc_;
+    // The settled run into the band's rows, through the clips in force: inside them as it is, on their edges as
+    // the general path draws a fill there (combined by samples where it would be).
+    void drawRings() {
+        st.ringRows += uint64_t(H_);
+        if (clips_.size() == 1) {
+            ringRows_.resize(size_t(H_));
+            for (int y = Y0_; y < Y1_; ++y) ringRows_[size_t(y - Y0_)] = rowAt(y);
+            rings_->draw(Y0_, Y1_, ringRows_.data(), ringAcc_);
+            return;
+        }
+        ensureMask(int(clips_.size()) - 1);
+        const Clip& cl = clips_.back();
+        ringSrc_.resize(size_t(H_) * size_t(W_));
+        rings_->source(Y0_, Y1_, ringSrc_.data(), ringAcc_);
+        mode_ = kBlendNormal;
+        updateSimple();
+        const MaskBuf* mb = cl.mask >= 0 ? &pool_[size_t(cl.mask)] : nullptr;
+        const bool share = mb && mb->samples && shared_ && !grp_;
+        const uint8_t* const un = unpremultiplyTable();
+        for (int r = std::max(0, cl.y0 - Y0_); r < std::min(H_, cl.y1 - Y0_); ++r) {
+            int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1);
+            const MaskRow* mr = mb ? &mb->rows[size_t(r)] : nullptr;
+            if (mr) x0 = std::max(x0, mr->z0), x1 = std::min(x1, mr->z1);
+            uint32_t* p = rowAt(Y0_ + r);
+            const uint32_t* src = &ringSrc_[size_t(r) * size_t(W_)];
+            for (int x = x0; x < x1; ++x) {
+                const size_t k = size_t(r) * size_t(W_) + size_t(x);
+                const uint8_t mv = !mr || (x >= mr->f0 && x < mr->f1) ? 255 : mb->px[k];
+                const uint32_t sv = src[x], sa = sv >> 24;
+                if (!mv || !sa) continue;
+                if (mv == 255 && sa == 255) {
+                    p[x] = sv;
+                    continue;
+                }
+                const uint8_t* u = un + size_t(sa) * 256;
+                const uint32_t c = uint32_t(u[sv & 0xff]) | uint32_t(u[(sv >> 8) & 0xff]) << 8 | uint32_t(u[(sv >> 16) & 0xff]) << 16;
+                if (share && sa == 255) {
+                    const uint64_t e = mb->smp[k];
+                    sharedPut(r, x, mv / 255.f, e ? &e : nullptr, c | 0xff000000u, 1.f);
+                } else {
+                    put(p[x], c, (sa / 255.f) * (mv / 255.f));
+                }
+            }
+        }
+    }
     bool inChain_ = false, chainFillNow_ = false;
     void putPending(int r, int x0, int x1, uint32_t c) { std::fill(rowAt(Y0_ + r) + x0, rowAt(Y0_ + r) + x1, c); }
     void flushPending() {
@@ -8247,8 +8313,19 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         pre.ptShare_ = &ptShare;
         ptShare.limit = pre.pagePointLimit(vp.m);
     }
+    // Fast path for chains of nested star-shaped clips: settled once for the page, copied by each band.
+    fastpath::ClipRings rings;
+    const fastpath::ClipRings::Runner ringRun = [&](int n, const std::function<void(int)>& task) {
+        std::atomic<int> nextTask{0};
+        WorkerPool::get().run(std::min(T, n), [&](int) {
+            for (int i; (i = nextTask.fetch_add(1)) < n;) task(i);
+        });
+    };
+    const bool ringsOn = (opt.fastPaths & kFastClipRings) && planes.empty() &&
+                         rings.build(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt.ocgHidden, &ringRun);
     auto work = [&](int t) {
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
+        band.rings_ = ringsOn ? &rings : nullptr;
         band.latShare_ = &latShare;
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
@@ -8279,7 +8356,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;
             st->problems |= s.problems;
-            st->rowsDeferred += s.rowsDeferred; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->rowsDeferred += s.rowsDeferred; st->ringRows += s.ringRows; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

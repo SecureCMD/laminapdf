@@ -78,6 +78,7 @@ add_library(leyenda_core STATIC
   displaylist/compact.cpp
   raster/raster.cpp
   fastpath/fast_clip_chain.cpp
+  fastpath/fast_clip_rings.cpp
   raster/separations.cpp
   raster/looks.cpp
   raster/rkernels.cpp

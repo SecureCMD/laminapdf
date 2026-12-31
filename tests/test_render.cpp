@@ -2616,6 +2616,35 @@ TEST_CASE("render: two-colour images reduced while decoding give what their samp
         }
 }
 
+TEST_CASE("render: an image of one colour reduced in blocks with a short last one keeps its colour exactly") {
+    // Each sample of the level is spread over the blocks it overlaps when the last block is short; weights that
+    // add up to one leave a single colour as it is, exactly, in every channel.
+    for (const char* rgb : {"\x20\x40\x80", "\xfe\xfe\xfe", "\x01\x02\x03", "\xff\xff\xff", "\x00\x00\x00"})
+        for (auto [wd, ht] : {std::pair{1001, 777}, std::pair{4100, 333}, std::pair{263, 2049}}) {
+            std::string data;
+            data.reserve(size_t(wd) * size_t(ht) * 3);
+            for (int i = 0; i < wd * ht; ++i) data.append(rgb, 3);
+            const std::string img = streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(wd) +
+                                                  " /Height " + std::to_string(ht) +
+                                                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+                                              zlibCompress(data));
+            for (int width : {37, 100}) {
+                RenderSetup rs;
+                rs.width = width;
+                const Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I0 Do Q", "/XObject << /I0 5 0 R >>", "", {img}), rs);
+                CHECK(r.ok);
+                if (!r.ok) return;
+                const uint32_t want = 0xff000000u | uint32_t(uint8_t(rgb[0])) | uint32_t(uint8_t(rgb[1])) << 8 |
+                                      uint32_t(uint8_t(rgb[2])) << 16;
+                int off = 0;
+                for (int y = 1; y + 1 < r.h; ++y)
+                    for (int x = 1; x + 1 < r.w; ++x) off += r.at(x, y) != want;
+                CHECK_MSG(off == 0, std::to_string(wd) + " x " + std::to_string(ht) + " at " + std::to_string(width) +
+                                        ": " + std::to_string(off));
+            }
+        }
+}
+
 TEST_CASE("render: dots thinner than a pixel drawn by coverage carry their own area") {
     // 400 zero-length round-capped strokes 0.8 units wide, 2 units apart, each its own stroke (points as a CAD
     // plan writes them). By coverage a dot is widened to a pixel at an opacity of its width, as lines are; a dot's

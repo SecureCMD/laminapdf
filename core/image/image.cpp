@@ -604,6 +604,23 @@ void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step,
             if (ov > 0) taps[size_t(i)].push_back({j, float(ov / r)});
         }
     }
+    // A sample whose taps all read one value is that value. The sums below end in int(acc + 0.5) on acc >= 0,
+    // rounding to the nearest, half up, straight into the sample's 8 bits (nothing truncates on the way): a sum
+    // within 0.5 of the value gives the value back. Its weights add up to 1 within a few float steps (about 1e-7),
+    // so a channel's sum is within 255 * (|sum of weights - 1| + 1e-6) of the value. Kept for the samples whose
+    // weights add up to 1 within 1e-4, all of them (the blocks cover the image): under 0.03 from the value.
+    std::vector<uint8_t> whole(static_cast<size_t>(n), 0);
+    for (int i = 0; i < n; ++i) {
+        double sw = 0;
+        for (const Tap& t : taps[size_t(i)]) sw += t.w;
+        whole[size_t(i)] = !taps[size_t(i)].empty() && std::fabs(sw - 1) < 1e-4;
+    }
+    auto uniform = [](const std::vector<Tap>& ti, const uint32_t* base, size_t pitch, uint32_t& q) {
+        q = base[size_t(ti[0].j) * pitch];
+        for (size_t k = 1; k < ti.size(); ++k)
+            if (base[size_t(ti[k].j) * pitch] != q) return false;
+        return true;
+    };
     if (step == 1 && count == stride) {
         // Runs down the columns: a row at a time, in place from the last row up. Row i takes rows j <= i only
         // (a block is at least as long as a sample's span), so the rows it reads are still the original ones.
@@ -611,7 +628,13 @@ void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step,
         for (int i = n - 1; i >= 0; --i) {
             const std::vector<Tap>& ti = taps[size_t(i)];
             uint32_t* p = px.data() + size_t(i) * stride;
+            const bool w1 = whole[size_t(i)] != 0;
             for (size_t x = 0; x < stride; ++x) {
+                uint32_t q1;
+                if (w1 && uniform(ti, px.data() + x, stride, q1)) {
+                    p[x] = q1;
+                    continue;
+                }
                 float acc[4] = {0, 0, 0, 0};
                 for (const Tap& t : ti) {
                     const uint32_t q = px[size_t(t.j) * stride + x];
@@ -629,6 +652,11 @@ void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step,
         uint32_t* p = px.data() + k * step;
         for (int i = 0; i < n; ++i) run[size_t(i)] = p[size_t(i) * stride];
         for (int i = 0; i < n; ++i) {
+            uint32_t q1;
+            if (whole[size_t(i)] && uniform(taps[size_t(i)], run.data(), 1, q1)) {
+                p[size_t(i) * stride] = q1;
+                continue;
+            }
             float acc[4] = {0, 0, 0, 0};
             for (const Tap& t : taps[size_t(i)])
                 for (int ch = 0; ch < 4; ++ch) acc[ch] += float(run[size_t(t.j)] >> (8 * ch) & 0xff) * t.w;

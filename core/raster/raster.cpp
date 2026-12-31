@@ -796,7 +796,7 @@ private:
                     }
                     loneNow_ = own;
                 } else {
-                    for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
+                    drawList(sub, M2, sc2, depth + 1);
                 }
                 clips_.resize(std::max<size_t>(1, std::min(clips_.size(), depthClips)));
                 pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
@@ -829,6 +829,13 @@ private:
             default: break;
         }
     }
+
+    // The commands of a form, one by one; runs of repeats go to their fast path.
+    void drawList(const DL& sub, const Mat& M, float sc, int depth) {
+        if (opt_.fastPaths & kFastRepeatedInstance) return drawRepeats(sub, M, sc, depth);
+        for (const Cmd& s : sub.cmds) cmd(sub, s, M, sc, depth, true);
+    }
+#include "raster/fast_repeated_instance.inc"
 
     // ---- path geometry ------------------------------------------------------------------------
     template <bool kBand = true, class F>
@@ -5862,7 +5869,7 @@ private:
             grp_ = &g;
             updateSimple();
         }
-        for (const Cmd& s : sub.cmds) cmd(sub, s, M2, sc2, depth + 1, true);
+        drawList(sub, M2, sc2, depth + 1);
         endLayer();
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         // Composite through put() with the group's blend mode, so that an enclosing knockout or

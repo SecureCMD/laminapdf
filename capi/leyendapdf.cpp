@@ -2266,6 +2266,10 @@ int lp_fit_height(const lp_page_box* b, int width) {
 }
 
 lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitmap* dst) {
+    return lpPageRender(page, p, dst, 0.f);
+}
+
+lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap* dst, float hairline) {
     // Parameters from before max_pixels are taken, without a limit.
     if (!page || !p || p->size < offsetof(lp_render_params, max_pixels) || !dst || !dst->pixels)
         return fail(LP_ERR_ARGUMENT, "null argument or params size too small");
@@ -2388,6 +2392,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     ro.threads = p->threads > 0 ? std::min(p->threads, 256) : d->ctx->threads;
     ro.thinFull = p->thin_lines != LP_THIN_LINES_COVERAGE;
     ro.thinDensity = p->thin_lines == LP_THIN_LINES_BALANCED;
+    ro.hairline = hairline;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
     ro.glyphCache = &d->ctx->glyphs;
     ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;

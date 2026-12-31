@@ -9,6 +9,8 @@ extern "C" {
 
 // A page's annotations, read without interpreting the page; close them with lp_annots_close.
 lp_status lpDocumentPageAnnots(lp_document* doc, int index, lp_annots** out);
+// lp_page_render with lines of width 0 drawn 'hairline' device pixels wide under coverage (0: one pixel).
+lp_status lpPageRender(const lp_page* page, const lp_render_params* params, lp_bitmap* dst, float hairline);
 // Whether the token has been fired; false for none.
 bool lpCancelFired(const lp_cancel* cancel);
 }

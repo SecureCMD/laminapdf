@@ -500,6 +500,37 @@ TEST_CASE("render: fast glyphs are drawn alike at one quarter-pixel phase and re
     CHECK(render(pdf, thin).px == f.px);
 }
 
+TEST_CASE("render: lines of width 0 drawn as a given hairline under coverage") {
+    RenderSetup cov;
+    cov.thinFull = false;
+    const Rendered r = render(onePage("0 G 0 w 10 50.3 m 90 50.3 l S 1 w 10 20.3 m 90 20.3 l S"));
+    CHECK(r.ok);
+    if (!r.ok) return;
+    auto ink = [&](float hairline, bool full) {  // the darkest pixel of column 50 around each line: its ink, 0-255
+        RasterOptions ro;
+        ro.thinFull = full;
+        ro.hairline = hairline;
+        const Viewport vp = fitViewport(r.pd, 0, 100, 0);
+        std::vector<uint32_t> px(size_t(vp.w) * vp.h, 0xffffffffu);
+        rasterize(r.pd, vp, px.data(), ro, nullptr);
+        int zero = 0, one = 0;
+        for (int y = 0; y < vp.h; ++y) {
+            const int v = 255 - G(px[size_t(y) * vp.w + 50]);
+            (y < vp.h / 2 ? zero : one) = std::max(y < vp.h / 2 ? zero : one, v);
+        }
+        return std::pair{zero, one};
+    };
+    const auto [z0, o0] = ink(0.f, false);   // a whole device pixel
+    const auto [zq, oq] = ink(0.25f, false); // a quarter of one
+    const auto [zf, of] = ink(0.25f, true);  // full mode: drawn a pixel wide as before
+    CHECK(z0 > 200);
+    CHECK(zq > 40);
+    CHECK(zq < 100);
+    CHECK(zf == z0);
+    CHECK(oq == o0);  // lines of a positive width keep their own
+    CHECK(of == o0);
+}
+
 TEST_CASE("render: text drawn twice is combined with itself, text alone draws as it is") {
     RenderSetup plain;
     plain.sharedEdges = false;

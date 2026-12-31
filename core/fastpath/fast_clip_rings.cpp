@@ -84,7 +84,8 @@ public:
         int nin = 0;
         for (const V2& c : corner)
             if (cross(r0_, c - o_) > 0 && cross(c - o_, r1_) > 0) in[nin++] = c;
-        std::sort(in, in + nin, [&](V2 a, V2 b) { return cross(a - o_, b - o_) > 0; });
+        for (int i = 1; i < nin; ++i)  // at most four, by angle around o
+            for (int j = i; j > 0 && cross(in[j] - o_, in[j - 1] - o_) > 0; --j) std::swap(in[j], in[j - 1]);
         for (int k = 0; k < nin; ++k) f_.push_back({in[k], 0});
         f_.push_back({rectHit(r1_), 0});
         support();

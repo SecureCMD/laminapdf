@@ -5,6 +5,7 @@
 #include "image/jpx.h"
 #include "color/cmyk.h"
 #include "color/color.h"
+#include "fastpath/fast_reduce.h"
 
 #include <turbojpeg.h>
 #include <jpeglib.h>
@@ -1158,25 +1159,45 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
             int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
             for (int y = 0; y < rows; ++y) convert(raw.data() + size_t(y) * rowBytes, &px[size_t(y) * w]);
         } else {
-            // Box filter f x fv while the rows arrive: memory is the output plus one row.
-            std::vector<uint32_t> line(static_cast<size_t>(w));
-            std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
-            std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
-            std::vector<uint64_t> lut64;     // (8-bit table path: the table split two channels a word)
+            // Box filter f x fv while the rows arrive: memory is the output plus one row (a few MB when split over
+            // threads).
+            struct Sums {  // the blocks being summed, one set per thread
+                std::vector<uint32_t> line, sum, ones, means;
+                std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
+                std::vector<uint64_t> lut64;    // (8-bit table path: the table split two channels a word)
+            };
+            const bool quick = (fast & kFastReduce) != 0;
             int y = 0;
             // Two colours: the set bits of each block, counted row by row; a block's sums are its counts of
             // each colour times that colour, as adding the colours sample by sample would give them.
             const bool twoColours = lutPath && bpc == 1 && !keyed;
-            std::vector<uint32_t> ones(twoColours ? size_t(out.w) : 0, 0);
             uint32_t c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
             if (twoColours)
                 for (int ch = 0; ch < 4; ++ch) {
                     c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
                     c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
                 }
-            auto emit = [&](int oy, int ny) {
+            auto start = [&](Sums& st) {
+                st.line.resize(size_t(w));
+                st.sum.assign(size_t(out.w) * 4, 0);
+                st.ones.assign(twoColours ? size_t(out.w) : 0, 0);
+            };
+            auto emit = [&](Sums& st, int oy, int ny) {
+                std::vector<uint32_t>&sum = st.sum, &ones = st.ones;
+                int x0 = 0;  // blocks done
+                if (const uint32_t n = uint32_t(f) * uint32_t(ny); quick && n <= FastReduce::kMaxN) {
+                    uint32_t* o = &px[size_t(oy) * out.w];
+                    x0 = w / f;
+                    if (twoColours) {
+                        FastReduce::twoColourMeans(st.means, n, c0, c1);
+                        for (int ox = 0; ox < x0; ++ox) o[ox] = st.means[ones[size_t(ox)]];
+                        std::fill(ones.begin(), ones.begin() + x0, 0u);
+                    } else {
+                        FastReduce::means(o, sum.data(), x0, n);
+                    }
+                }
                 if (twoColours)
-                    for (int ox = 0; ox < out.w; ++ox) {
+                    for (int ox = x0; ox < out.w; ++ox) {
                         const uint32_t k = ones[size_t(ox)], n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
                         for (int ch = 0; ch < 4; ++ch) sum[size_t(ox) * 4 + ch] = k * c1[ch] + (n - k) * c0[ch];
                         ones[size_t(ox)] = 0;
@@ -1184,7 +1205,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
                 uint32_t* o = &px[size_t(oy) * out.w];
                 uint32_t lastN = 0, lastV = 0;  // a block summing as the one before it averages as it did
                 const uint32_t* lastS = nullptr;
-                for (int ox = 0; ox < out.w; ++ox) {
+                for (int ox = x0; ox < out.w; ++ox) {
                     const uint32_t n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
                     const uint32_t* sv = &sum[size_t(ox) * 4];
                     if (lastS && n == lastN && sv[0] == lastS[0] && sv[1] == lastS[1] && sv[2] == lastS[2] &&
@@ -1200,7 +1221,10 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
                 std::fill(sum.begin(), sum.end(), 0u);
             };
             // One source row into the sums of its blocks. 8-bit RGB is summed from the samples directly.
-            auto accumulate = [&](const uint8_t* r) {
+            auto accumulate = [&](Sums& st, const uint8_t* r) {
+                std::vector<uint32_t>&line = st.line, &sum = st.sum, &ones = st.ones;
+                std::vector<uint16_t>& pairSum = st.pairSum;
+                std::vector<uint64_t>& lut64 = st.lut64;
                 if (twoColours) {  // two colours: count the set bits of each block
                     int x0 = 0;
                     // Only the set bits of each block are counted here; emit() makes the sums from them.
@@ -1295,27 +1319,49 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
                     a[0] += p & 0xff; a[1] += (p >> 8) & 0xff; a[2] += (p >> 16) & 0xff; a[3] += p >> 24;
                 }
             };
+            // Rows y .. y + n - 1, one after another; or, for the formats summed without convert() (its buffers and
+            // colour caches are one thread's), rows of blocks on several threads. y is at the start of a block then.
+            const int nt = quick && (twoColours || (lutPath && bpc == 8) || (rgb8 && !keyed)) ? FastReduce::threads(int64_t(w) * h) : 1;
+            std::vector<Sums> sums(static_cast<size_t>(nt));
+            for (Sums& st : sums) start(st);
+            auto rowsIn = [&](const uint8_t* r0, int n) {
+                const int y0 = y;
+                FastReduce::split((n + fv - 1) / fv, nt, [&](int t, int b0, int b1) {
+                    Sums& st = sums[size_t(t)];
+                    for (int b = b0; b < b1; ++b) {
+                        const int from = b * fv, to = std::min(n, from + fv);
+                        for (int k = from; k < to; ++k) accumulate(st, r0 + size_t(k) * rowBytes);
+                        emit(st, y0 / fv + b, to - from);
+                    }
+                });
+                y += n;
+            };
+            const int batch = nt > 1 ? std::max(1, int(FastReduce::kBatchBytes / rowBytes) / fv) * fv : 0;
+            std::vector<uint8_t> held(size_t(batch) * rowBytes);
+            int nHeld = 0;
             size_t got = 0;
             bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
-                accumulate(r);
+                if (batch) {
+                    std::memcpy(held.data() + size_t(nHeld) * rowBytes, r, rowBytes);
+                    if (++nHeld == batch) rowsIn(held.data(), batch), nHeld = 0;
+                    return y + nHeld < h;
+                }
+                accumulate(sums[0], r);
                 ++y;
-                if (y % fv == 0) emit(y / fv - 1, fv);
+                if (y % fv == 0) emit(sums[0], y / fv - 1, fv);
                 return y < h;
             }, got, fast);
+            if (nHeld) rowsIn(held.data(), nHeld);
             if (!ok) {  // small, or a filter chain that cannot stream: decode whole, then the same box filter
                 if (raw.empty() && !doc.decode(s_, raw, true)) return false;
                 if (raw.size() < rowBytes) return false;
                 const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
-                for (int r = 0; r < rows; ++r) {
-                    accumulate(raw.data() + size_t(r) * rowBytes);
-                    ++y;
-                    if (y % fv == 0) emit(y / fv - 1, fv);
-                }
+                rowsIn(raw.data(), rows);
                 std::vector<uint8_t>().swap(raw);
             } else if (got == 0) {
                 return false;
             }
-            if (y % fv != 0 && y / fv < out.h) emit(y / fv, y % fv);  // last partial row of blocks
+            if (!batch && ok && y % fv != 0 && y / fv < out.h) emit(sums[0], y / fv, y % fv);  // last partial row of blocks
             // the short last column and row of blocks: the level spans exactly the image, as the sampler assumes
             respanBlocks(px, out.w, w, f, size_t(out.w), 1, size_t(out.h));
             respanBlocks(px, out.h, h, fv, 1, size_t(out.w), size_t(out.w));

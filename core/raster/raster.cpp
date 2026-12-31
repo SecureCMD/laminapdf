@@ -5139,6 +5139,16 @@ private:
     static constexpr double kInstanceTileBelow = 64;
     static constexpr double kInstanceTextureBelow = 4;  // below this, copies make a texture (drawInstanceTile)
     static constexpr int kInstanceTileMin = 32, kInstanceTileMax = 256;
+    // The side of the tile of copies smaller than kInstanceTextureBelow: what they hold is drawn into it once and
+    // then only averaged, and each level of copies inside copies is drawn from the tiles of the level below, so
+    // too few tile pixels would mix colours that the page keeps apart (as blend modes do) at every level.
+    static constexpr int kInstanceTextureTile = 256;
+    // The side of the tile of a form 'devPx' pixels across on the page.
+    static int instanceTileSide(double devPx) {
+        return devPx < kInstanceTextureBelow
+                   ? kInstanceTextureTile
+                   : std::clamp(int(std::ceil(devPx * kInstanceSuper / 16)) * 16, kInstanceTileMin, kInstanceTileMax);
+    }
     static constexpr double kInstanceSuper = 8;
     struct InstanceTile {
         float box[4] = {0, 0, 0, 0};
@@ -5146,6 +5156,7 @@ private:
         double k = 0, ox = 0, oy = 0;  // form units -> tile px: (u - box) * k + o
         std::vector<uint32_t> px;      // premultiplied
         std::vector<uint16_t> lit;     // (N + 1)^2 summed counts of pixels with alpha: lit[y][x] over [0, y) x [0, x)
+        std::vector<std::vector<uint32_t>> half;  // px reduced 2, 4, 8... times each way: means of 2 x 2
         bool valid = false, busy = false;
     };
     // Per form and scale (eighths of an octave): the policies for thin lines depend on the size in pixels.
@@ -5260,6 +5271,23 @@ private:
             t.valid = true;
             const int n = t.n;
             owner.instTileBytes_ += size_t(n) * n * 6;
+            for (int m = n; m >= 4 && m % 2 == 0;) {  // the reductions, for copies far smaller than the tile
+                const std::vector<uint32_t>& from = t.half.empty() ? t.px : t.half.back();
+                const int h = m / 2;
+                std::vector<uint32_t> to(size_t(h) * h);
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < h; ++x) {
+                        const uint32_t* p = &from[size_t(2 * y) * m + 2 * x];
+                        uint32_t q = 0;
+                        for (int ch = 0; ch < 32; ch += 8)
+                            q |= ((((p[0] >> ch) & 0xff) + ((p[1] >> ch) & 0xff) + ((p[m] >> ch) & 0xff) +
+                                   ((p[m + 1] >> ch) & 0xff) + 2) >> 2) << ch;
+                        to[size_t(y) * h + x] = q;
+                    }
+                owner.instTileBytes_ += to.size() * 4;
+                t.half.push_back(std::move(to));
+                m = h;
+            }
             t.lit.assign(size_t(n + 1) * (n + 1), 0);
             for (int y = 0; y < n; ++y)
                 for (int x = 0; x < n; ++x)
@@ -5277,9 +5305,15 @@ private:
         mode_ = blend;
         updateSimple();
         const float alpha = elementAlpha(gi ? gi->alpha : 1.f);
-        // Each pixel averages S x S points of the tile: about one per tile pixel it covers.
-        const int S = std::clamp(int(std::ceil(t.k / M2.scale())), 1, 8);
-        const int N = t.n;
+        // Each pixel averages S x S points of the tile: about one per tile pixel it covers. A copy more than 8 tile
+        // pixels across a pixel takes them from a reduction of the tile with no more than that: points of the tile
+        // itself would leave most of what covers the pixel out.
+        int lv = 0;
+        while (lv < int(t.half.size()) && t.k / std::exp2(lv) > 8 * M2.scale()) ++lv;
+        const uint32_t* tpx = lv ? t.half[size_t(lv - 1)].data() : t.px.data();
+        const double tk = t.k / std::exp2(lv), tox = t.ox / std::exp2(lv), toy = t.oy / std::exp2(lv);
+        const int S = std::clamp(int(std::ceil(tk / M2.scale())), 1, 8);
+        const int N = t.n >> lv;
         const float inv2 = 1.f / float(S * S);
         double off[8];  // the sample offsets within a pixel
         for (int i = 0; i < S; ++i) off[i] = (i + 0.5) / S;
@@ -5295,9 +5329,9 @@ private:
                     for (int i = 0; i < S; ++i) {
                         const double dx = x + off[i], dy = y + off[j];
                         const double u = inv.a * dx + inv.c * dy + inv.e, v = inv.b * dx + inv.d * dy + inv.f;
-                        const double tx = (u - b[0]) * t.k + t.ox, ty = (v - b[1]) * t.k + t.oy;
+                        const double tx = (u - b[0]) * tk + tox, ty = (v - b[1]) * tk + toy;
                         if (!(tx >= 0 && ty >= 0 && tx < N && ty < N)) continue;
-                        const uint32_t q = t.px[size_t(int(ty)) * N + size_t(int(tx))];
+                        const uint32_t q = tpx[size_t(int(ty)) * N + size_t(int(tx))];
                         for (int ch = 0; ch < 4; ++ch) sum[ch] += (q >> (8 * ch)) & 0xff;
                     }
                 if (!sum[3]) continue;
@@ -5352,7 +5386,7 @@ private:
     void drawInstanceTile(uint32_t dl, InstanceTile& t, double scale) {
         const double bw = t.box[2] - t.box[0], bh = t.box[3] - t.box[1];
         const double devPx = std::max(bw, bh) * scale;  // the form's size on the page
-        t.n = std::clamp(int(std::ceil(devPx * kInstanceSuper / 16)) * 16, kInstanceTileMin, kInstanceTileMax);
+        t.n = instanceTileSide(devPx);
         const int N = t.n;
         t.px.assign(size_t(N) * N, 0);
         t.k = N / std::max(bw, bh);  // the same along both axes
@@ -7002,7 +7036,7 @@ private:
                     if (devPx < kInstanceTileBelow) {  // drawn once per scale into a tile (tinyInstance)
                         const int bin = int(std::lround(std::log2(scale) * 8));
                         if (!tiles.insert(uint64_t(c.b) << 32 | uint32_t(bin)).second) continue;
-                        const int N = std::clamp(int(std::ceil(devPx * kInstanceSuper / 16)) * 16, kInstanceTileMin, kInstanceTileMax);
+                        const int N = instanceTileSide(devPx);
                         const double k = N / std::max(box[2] - box[0], box[3] - box[1]);
                         const Mat T{k, 0, 0, k, -box[0] * k + (N - (box[2] - box[0]) * k) / 2, -box[1] * k + (N - (box[3] - box[1]) * k) / 2};
                         walk(c.b, T, k / scale, Box4{0, 0, float(N), float(N)}, depth + 1);

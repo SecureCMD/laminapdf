@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <numbers>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -6854,6 +6855,204 @@ TEST_CASE("mixed: forms reused at a few pixels beside ordinary content") {
         CHECK_MSG(differing(b2, alone, &fp) == 0, tag + " inlined, outside: " + std::to_string(differing(b2, alone, &fp)));
         CHECK_MSG(solidLost(overAlone, a) == 0, tag + " tiled, over the forms: " + std::to_string(solidLost(overAlone, a)));
         CHECK_MSG(solidLost(overAlone, b2) == 0, tag + " inlined, over: " + std::to_string(solidLost(overAlone, b2)));
+    }
+}
+
+// ---- thin strokes of lattice cell outlines (fast path kFastStrokeLattice) --------------------------------------
+namespace {
+struct LatticeSpec {
+    int n = 30;                // cells per side, before holes
+    double side = 1.4;         // cell side, page units (one pixel each at width 100)
+    double width = 0.1;        // line width
+    double angle = 23;         // degrees
+    int join = 0;
+    bool holes = true;         // cells left out on a pattern, and a notch
+    double cx = 50, cy = 50;   // the lattice's centre on the page
+    std::string cm;            // instead of the rotation about the centre, when set
+    std::string before;        // operators before the path (a dash, a colour)
+    std::string paint = "S";
+    int shift = -1, open = -1, curve = -1;  // the cell (by order) moved by a third of a side, left open, curved
+    int count = -1;            // at most this many cells
+};
+std::vector<std::pair<int, int>> latticeCells(const LatticeSpec& l) {
+    std::vector<std::pair<int, int>> c;
+    for (int i = 0; i < l.n; ++i)
+        for (int j = 0; j < l.n; ++j) {
+            const bool notch = i > l.n / 2 && j > l.n / 2 && i + j < l.n + l.n / 3;
+            if (l.holes && ((i * 7 + j * 13) % 11 == 0 || notch)) continue;
+            if (l.count >= 0 && int(c.size()) == l.count) return c;
+            c.push_back({i, j});
+        }
+    return c;
+}
+std::string latticeContent(const LatticeSpec& l) {
+    char b[320];
+    const double a = l.angle * 3.14159265358979323846 / 180, co = std::cos(a), si = std::sin(a);
+    std::string s = "q ";
+    if (l.cm.empty()) snprintf(b, sizeof b, "%.8f %.8f %.8f %.8f %.4f %.4f cm ", co, si, -si, co, l.cx, l.cy);
+    else snprintf(b, sizeof b, "%s cm ", l.cm.c_str());
+    s += b;
+    snprintf(b, sizeof b, "0 0 0 RG %.5f w %d j 0 J 10 M %s ", l.width, l.join, l.before.c_str());
+    s += b;
+    const double o = -l.n * l.side / 2, d = l.side;
+    int k = 0;
+    for (auto [i, j] : latticeCells(l)) {
+        double x = o + i * d, y = o + j * d;
+        if (k == l.shift) x += d / 3;
+        if (k == l.curve)
+            snprintf(b, sizeof b, "%.6f %.6f m %.6f %.6f %.6f %.6f %.6f %.6f c %.6f %.6f l %.6f %.6f l h ", x, y,
+                     x + d / 3, y - d / 9, x + 2 * d / 3, y - d / 9, x + d, y, x + d, y + d, x, y + d);
+        else
+            snprintf(b, sizeof b, "%.6f %.6f m %.6f %.6f l %.6f %.6f l %.6f %.6f l %s", x, y, x + d, y, x + d, y + d, x,
+                     y + d, k == l.open ? "" : "h ");
+        s += b;
+        ++k;
+    }
+    return s + l.paint + " Q ";
+}
+// The exact area, in page units, of the stroke of a lattice's cell outlines with mitred joins: the sides once
+// each, as strips lengthened by the half width at each end of a run, less the squares where two runs cross.
+double latticeArea(const LatticeSpec& l) {
+    std::set<std::pair<int, int>> sa, sb;  // sides along a: (line j, i); along b: (line i, j)
+    for (auto [i, j] : latticeCells(l)) {
+        sa.insert({j, i}), sa.insert({j + 1, i});
+        sb.insert({i, j}), sb.insert({i + 1, j});
+    }
+    const double h = l.width / 2, d = l.side;
+    double area = 0;
+    for (const auto* s : {&sa, &sb})
+        for (auto [line, at] : *s) {
+            area += d * 2 * h;
+            if (!s->count({line, at - 1})) area += 2 * h * 2 * h;  // a run starts here: both its ends lengthened
+        }
+    std::set<std::pair<int, int>> points;
+    for (auto [j, i] : sa) points.insert({i, j}), points.insert({i + 1, j});
+    for (auto [i, j] : points) {
+        const bool onA = sa.count({j, i - 1}) || sa.count({j, i}), onB = sb.count({i, j - 1}) || sb.count({i, j});
+        if (onA && onB) area -= 4 * h * h;
+    }
+    return area;
+}
+double inkOf(const Rendered& r) {
+    double s = 0;
+    for (uint32_t v : r.px) s += 1 - (R(v) + G(v) + B(v)) / (3 * 255.0);
+    return s;
+}
+}  // namespace
+
+TEST_CASE("render: thin strokes of lattice cell outlines by coverage take the exact area of the stroke") {
+    RenderSetup on, off;
+    on.thinFull = off.thinFull = false;
+    off.fastPaths = 0;
+    // Upright cells of 4 px whose sides run along pixel centres, 0.5 px wide: half a pixel on a side, three
+    // quarters where two cross, nothing between (rows and columns counted from the top-left of the page).
+    for (int join : {0, 1, 2}) {
+        LatticeSpec l;
+        l.n = 20, l.side = 4, l.width = 0.5, l.angle = 0, l.join = join, l.holes = false, l.cx = 50.5, l.cy = 49.5;
+        const Rendered r = render(onePage(latticeContent(l)), on);
+        const std::string tag = "join " + std::to_string(join);
+        CHECK_MSG(near(r.at(12, 30), 128, 128, 128, 1), tag + ": side " + std::to_string(R(r.at(12, 30))));
+        CHECK_MSG(near(r.at(32, 14), 128, 128, 128, 1), tag + ": side " + std::to_string(R(r.at(32, 14))));
+        CHECK_MSG(near(r.at(14, 30), 64, 64, 64, 1), tag + ": crossing " + std::to_string(R(r.at(14, 30))));
+        CHECK_MSG(near(r.at(13, 31), 255, 255, 255, 0), tag + ": between " + std::to_string(R(r.at(13, 31))));
+    }
+    // Rotated, with holes and a notch, at three widths and cell sizes: the ink drawn is the stroke's area, within
+    // half a level per pixel touched (each pixel's coverage is rounded to a byte) and half a percent.
+    for (double side : {0.7, 1.4, 3.0})
+        for (double w : {0.01, 0.1, 0.5}) {
+            LatticeSpec l;
+            l.side = side, l.width = w, l.n = int(60 / side);
+            const std::string pdf = onePage(latticeContent(l));
+            const Rendered a = render(pdf, on), b = render(pdf, off);
+            const double want = latticeArea(l), got = inkOf(a);
+            size_t touched = 0;
+            for (uint32_t v : a.px) touched += (v & 0xffffff) != 0xffffff;
+            const std::string tag = "side " + std::to_string(side) + " width " + std::to_string(w);
+            CHECK_MSG(std::fabs(got - want) < 0.005 * want + 0.5 / 255 * double(touched),
+                      tag + ": ink " + std::to_string(got) + " area " + std::to_string(want));
+            CHECK_MSG(differing(a, b, nullptr) > 0, tag + ": the fast path did not draw it");
+        }
+}
+
+TEST_CASE("render: lattices the stroke fast path refuses come out as with no fast path") {
+    RenderSetup on, off;
+    on.thinFull = off.thinFull = false;
+    off.fastPaths = 0;
+    std::vector<std::pair<std::string, LatticeSpec>> cases;
+    auto add = [&](const std::string& tag, auto&& edit) {
+        LatticeSpec l;
+        edit(l);
+        cases.push_back({tag, l});
+    };
+    add("dashed", [](LatticeSpec& l) { l.before = "[0.3 0.2] 0 d"; });
+    add("a cell moved", [](LatticeSpec& l) { l.shift = 100; });
+    add("a cell left open", [](LatticeSpec& l) { l.open = 100; });
+    add("a curved cell", [](LatticeSpec& l) { l.curve = 100; });
+    add("a pixel wide", [](LatticeSpec& l) { l.width = 1.0; });
+    add("sheared", [](LatticeSpec& l) { l.cm = "1 0 0.4 1 50 50"; });
+    add("63 cells", [](LatticeSpec& l) { l.count = 63; l.holes = false; });
+    add("filled too", [](LatticeSpec& l) { l.paint = "B"; l.before = "0.9 0.6 0.2 rg"; });
+    add("mitre limit near sqrt 2", [](LatticeSpec& l) { l.before = "1.414214 M"; });
+    for (const auto& [tag, l] : cases) {
+        const std::string pdf = onePage(latticeContent(l));
+        const Rendered a = render(pdf, on), b = render(pdf, off);
+        CHECK_MSG(a.ok && differing(a, b, nullptr) == 0, tag + ": " + std::to_string(differing(a, b, nullptr)) + " px");
+    }
+    // Thin lines drawn a pixel wide (opaque, balanced): the general path's policy, untouched.
+    LatticeSpec l;
+    const std::string pdf = onePage(latticeContent(l));
+    for (bool density : {false, true}) {
+        RenderSetup a = on, b = off;
+        a.thinFull = b.thinFull = true;
+        a.thinDensity = b.thinDensity = density;
+        CHECK_MSG(differing(render(pdf, a), render(pdf, b), nullptr) == 0, "density " + std::to_string(density));
+    }
+}
+
+TEST_CASE("render: lattice strokes by the fast path draw the same in any band height and number of threads") {
+    LatticeSpec l;
+    l.n = 80, l.side = 1.1, l.width = 0.2, l.angle = -110.8, l.join = 1;
+    const std::string pdf = onePage(latticeContent(l));
+    RenderSetup base;
+    base.thinFull = false;
+    base.width = 413;
+    base.threads = 1;
+    const Rendered ref = render(pdf, base);
+    for (int bandH : {3, 16, 64, 500})
+        for (int threads : {1, 3}) {
+            RenderSetup rs = base;
+            rs.bandH = bandH, rs.threads = threads;
+            const Rendered got = render(pdf, rs);
+            CHECK_MSG(differing(ref, got, nullptr) == 0, "bandH " + std::to_string(bandH) + " threads " +
+                                                            std::to_string(threads) + ": " +
+                                                            std::to_string(differing(ref, got, nullptr)) + " px");
+        }
+}
+
+TEST_CASE("mixed: a lattice of thin cell outlines beside ordinary content") {
+    // By coverage, with the fast path and without: the ordinary content is the same outside the lattice and its
+    // solid inside drawn over it keeps its colour.
+    for (uint64_t seed = 21; seed <= 23; ++seed) {
+        MixRng r{seed};
+        const std::string under = ordinary(r, 20), between = ordinary(r, 10, false), over = ordinary(r, 12, false);
+        LatticeSpec l;
+        l.join = int(seed % 3), l.width = 0.05 + 0.1 * double(seed % 3);
+        const std::string lat = latticeContent(l);
+        RenderSetup on, off;
+        on.thinFull = off.thinFull = false;
+        on.width = off.width = 250;
+        off.fastPaths = 0;
+        const Rendered a = render(mixPage(under + lat + between + lat + over), on);
+        const Rendered alone = render(mixPage(under + between + over), on);
+        const Rendered overAlone = render(mixPage(over), on);
+        const Rendered latOn = render(mixPage(lat), on), latOff = render(mixPage(lat), off);
+        std::vector<uint8_t> fp = footprint(latOn, 2), fp2 = footprint(latOff, 2);
+        for (size_t i = 0; i < fp.size(); ++i) fp[i] |= fp2[i];
+        const std::string tag = "seed " + std::to_string(seed);
+        CHECK_MSG(differing(a, alone, &fp) == 0,
+                  tag + " outside the lattice: " + std::to_string(differing(a, alone, &fp)));
+        CHECK_MSG(solidLost(overAlone, a) == 0, tag + " over the lattice: " + std::to_string(solidLost(overAlone, a)));
+        CHECK_MSG(differing(latOn, latOff, nullptr) > 0, tag + ": the fast path did not draw it");
     }
 }
 

@@ -4312,7 +4312,7 @@ private:
         int tw = 0, th = 0;
         float ox = 0, oy = 0, spanX = 1, spanY = 1;
         bool smooth = false;          // rotated / sheared: filtered, on premultiplied px
-        int ss = 1;                   // smooth: tile px per device px (the tile is drawn finer, then filtered)
+        int ss = 1;                   // smooth: tile px per device px as drawn (finer, then filtered; see areaFilter)
         bool direct = false;          // cells far larger than the view: the pattern drawn over device px
         int dx0 = 0, dy0 = 0;         // direct: device position of px[0]
         std::vector<uint32_t> px;     // straight colour (nearest), or premultiplied (smooth)
@@ -4651,9 +4651,15 @@ private:
         // Cells this small make a texture: thin lines in them keep their true coverage instead of being
         // drawn a pixel wide in every copy, which would darken the whole fill.
         paintCells(S, t, false, cellPx < kTextureBelow);
-        // Filtered once, at the top: a tile nested in a finer tile is read at that tile's pixels, which the top
-        // tile then filters over the device pixel; filtering it on its own as well would blur it twice.
-        if (t.ss > 1 && tileSS_ == 1) areaFilter(t, dev);
+        // A tile nested in a finer tile is read at that tile's pixels, each of which stands for the mean over
+        // its own area (the top tile then filters those over the device pixel): it is filtered over the footprint
+        // of one of them. Read at single points instead, a nested tile drawn finer than the tile reading it would
+        // only alias. The top tile keeps its means twice as dense as its px each way where that fits.
+        if (t.ss > 1) {
+            const int64_t px = int64_t(t.tw) * t.th;
+            const int up = tileSS_ == 1 && double(px) * 4 <= kTileSSMaxPx && nestedRoom(3 * px) ? 2 : 1;
+            areaFilter(t, dev, up);
+        }
         if (!t.smooth) for (uint32_t& q : t.px) {  // premultiplied -> straight
             uint32_t a = q >> 24;
             if (a == 0 || a == 255) continue;
@@ -4664,54 +4670,116 @@ private:
         return &t;
     }
 
-    // A rotated or sheared pattern covers each device pixel with the same footprint, a turned square: each
-    // pixel of the finer tile becomes the mean over that footprint centred on it (2ss x 2ss samples, the
-    // tile being periodic), so that one filtered read at a pixel's centre gives that pixel's own coverage.
-    void areaFilter(Tile& t, const Mat& dev) {
+    // A rotated or sheared pattern covers each device pixel with the same footprint, a turned square (a
+    // parallelogram in tile px): the filtered tile holds the mean over that footprint at each of its pixel
+    // centres, every tile pixel weighted by the part of its area inside the footprint (the tile being periodic),
+    // so that a filtered read at a pixel's centre gives that pixel's own coverage. By area, not by whole tile px
+    // under point samples: rounded to whole px, a turned square becomes a staircase that takes in or leaves out a
+    // different sliver at each phase of the pattern. 'up' > 1: the means are taken up times as densely as the
+    // tile's px (the tile grows by up each way), so that the bilinear read between them blurs by a smaller part of
+    // a pixel on top of the footprint.
+    void areaFilter(Tile& t, const Mat& dev, int up = 1) {
         Mat inv;
         if (!invert(Mat{dev.a, dev.b, dev.c, dev.d, 0, 0}, inv)) return;
-        const int tw = t.tw, th = t.th, n = 2 * t.ss;
+        const int tw = t.tw, th = t.th;
         const double fx = tw / double(t.spanX), fy = th / double(t.spanY);  // tile px per pattern unit
-        std::vector<int> ox(size_t(n) * n), oy(size_t(n) * n);  // sample offsets in tile px (x 256)
-        for (int j = 0; j < n; ++j)
-            for (int i = 0; i < n; ++i) {
-                const double dx = (i + 0.5) / n - 0.5, dy = (j + 0.5) / n - 0.5;  // device px
-                ox[size_t(j) * n + i] = int(std::lround(256 * fx * (inv.a * dx + inv.c * dy)));
-                oy[size_t(j) * n + i] = int(std::lround(256 * fy * (inv.b * dx + inv.d * dy)));
-            }
-        std::vector<uint32_t> out(t.px.size());
-        const uint32_t m = uint32_t(n * n);
-        // The tile px under sample k of px (x, y) (centre at x + 0.5) is ((x << 8) + 128 + ox[k]) >> 8, that is
-        // x + ((128 + ox[k]) >> 8): each sample is the tile shifted by whole px, so a row of the result sums
-        // shifted rows of the tile (in two runs where the shift wraps), channel by channel. At most 144 samples
-        // of 255: the sums fit 16 bits.
-        std::vector<int> sx(ox.size()), sy(ox.size());
-        for (size_t k = 0; k < ox.size(); ++k) {
-            sx[k] = (((128 + ox[k]) >> 8) % tw + tw) % tw;
-            sy[k] = (((128 + oy[k]) >> 8) % th + th) % th;
+        // The footprint's corners in tile px about a pixel's centre: device offsets (+-0.5, +-0.5).
+        double qx[4], qy[4], ext = 0;
+        for (int i = 0; i < 4; ++i) {
+            const double dx = (i == 1 || i == 2) ? 0.5 : -0.5, dy = i >= 2 ? 0.5 : -0.5;
+            qx[i] = fx * (inv.a * dx + inv.c * dy);
+            qy[i] = fy * (inv.b * dx + inv.d * dy);
+            ext = std::max({ext, std::fabs(qx[i]), std::fabs(qy[i])});
         }
-        static_assert(std::endian::native == std::endian::little, "channel c is byte c of a pixel");
-        std::vector<uint16_t> acc(size_t(tw) * 4);
-        auto add = [](uint16_t* __restrict a, const uint32_t* src, int count) {
-            const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
-            for (size_t i = 0; i < size_t(count) * 4; ++i) a[i] = uint16_t(a[i] + b[i]);
+        const int R = int(std::ceil(ext + 1));
+        // Area of the footprint centred at (cx, cy) inside tile px (i, j) (the square i +- 0.5, j +- 0.5): the
+        // parallelogram clipped against the square's four sides.
+        auto overlap = [&](double cx, double cy, int i, int j) {
+            double px[8], py[8], nx[8], ny[8];
+            int n = 4;
+            for (int k = 0; k < 4; ++k) px[k] = qx[k] + cx, py[k] = qy[k] + cy;
+            for (int side = 0; side < 4 && n; ++side) {
+                const bool alongX = side < 2;
+                const double sgn = (side & 1) ? -1 : 1, lim = (alongX ? i : j) - 0.5 * sgn;  // inside: sgn (c - lim) >= 0
+                int m = 0;
+                for (int k = 0; k < n; ++k) {
+                    const int l = k + 1 < n ? k + 1 : 0;
+                    const double dk = sgn * ((alongX ? px[k] : py[k]) - lim), dl = sgn * ((alongX ? px[l] : py[l]) - lim);
+                    if (dk >= 0) nx[m] = px[k], ny[m] = py[k], ++m;
+                    if ((dk >= 0) != (dl >= 0)) {
+                        const double r = dk / (dk - dl);
+                        nx[m] = px[k] + r * (px[l] - px[k]), ny[m] = py[k] + r * (py[l] - py[k]), ++m;
+                    }
+                }
+                n = m;
+                std::copy(nx, nx + n, px);
+                std::copy(ny, ny + n, py);
+            }
+            double area = 0;
+            for (int k = 0; k < n; ++k) {
+                const int l = k + 1 < n ? k + 1 : 0;
+                area += px[k] * py[l] - px[l] * py[k];
+            }
+            return std::fabs(area) / 2;
         };
-        for (int y = 0; y < th; ++y) {
-            std::fill(acc.begin(), acc.end(), uint16_t(0));
-            for (size_t k = 0; k < ox.size(); ++k) {
-                const uint32_t* row = t.px.data() + size_t((y + sy[k]) % th) * tw;
-                const int s = sx[k];
-                add(acc.data(), row + s, tw - s);
-                add(acc.data() + size_t(tw - s) * 4, row, s);
+        // The taps of each phase (the means up x up per tile px, at offsets (p + 0.5) / up - 0.5 from its centre),
+        // in 1/2^16, rounded so that they sum to exactly 2^16 (largest remainders): a flat tile stays flat, and
+        // 255 times 2^16 fits 32 bits.
+        constexpr uint32_t kOne = 1u << 16;
+        struct Tap { int sx, sy; uint32_t w; };
+        std::vector<std::vector<Tap>> taps(size_t(up) * up);
+        for (int py = 0; py < up; ++py)
+            for (int px = 0; px < up; ++px) {
+                const double cx = (px + 0.5) / up - 0.5, cy = (py + 0.5) / up - 0.5;
+                std::vector<std::pair<std::pair<int, int>, double>> w;
+                double total = 0;
+                for (int j = -R; j <= R; ++j)
+                    for (int i = -R; i <= R; ++i)
+                        if (const double a = overlap(cx, cy, i, j); a > 1e-12) w.push_back({{i, j}, a}), total += a;
+                if (!(total > 0)) return;
+                std::vector<Tap>& tp = taps[size_t(py) * up + px];
+                std::vector<std::pair<double, size_t>> rest;
+                uint32_t given = 0;
+                for (size_t k = 0; k < w.size(); ++k) {
+                    const double e = w[k].second / total * kOne;
+                    const uint32_t q = uint32_t(e);
+                    given += q;
+                    rest.push_back({e - q, k});
+                    tp.push_back({((w[k].first.first % tw) + tw) % tw, ((w[k].first.second % th) + th) % th, q});
+                }
+                std::stable_sort(rest.begin(), rest.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+                for (size_t k = 0; given < kOne; ++k, ++given) ++tp[rest[k % rest.size()].second].w;
+                std::erase_if(tp, [](const Tap& q) { return q.w == 0; });
             }
-            uint32_t* o = out.data() + size_t(y) * tw;
-            for (int x = 0; x < tw; ++x) {
-                uint32_t v = 0;
-                for (int c = 0; c < 4; ++c) v |= ((uint32_t(acc[size_t(x) * 4 + c]) + m / 2) / m) << (8 * c);
-                o[x] = v;
-            }
-        }
+        const int ow = tw * up;
+        std::vector<uint32_t> out(size_t(ow) * th * up);
+        static_assert(std::endian::native == std::endian::little, "channel c is byte c of a pixel");
+        std::vector<uint32_t> acc(size_t(tw) * 4);
+        auto add = [](uint32_t* __restrict a, const uint32_t* src, int count, uint32_t w) {
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+            for (size_t i = 0; i < size_t(count) * 4; ++i) a[i] += w * b[i];
+        };
+        // Tap (sx, sy) of the mean at px (x, y) reads tile px (x + sx, y + sy): a row of means sums shifted rows of
+        // the tile (in two runs where the shift wraps), channel by channel.
+        for (int y = 0; y < th; ++y)
+            for (int py = 0; py < up; ++py)
+                for (int px = 0; px < up; ++px) {
+                    std::fill(acc.begin(), acc.end(), 0u);
+                    for (const Tap& k : taps[size_t(py) * up + px]) {
+                        const uint32_t* row = t.px.data() + size_t((y + k.sy) % th) * tw;
+                        add(acc.data(), row + k.sx, tw - k.sx, k.w);
+                        add(acc.data() + size_t(tw - k.sx) * 4, row, k.sx, k.w);
+                    }
+                    uint32_t* o = out.data() + size_t(y * up + py) * ow + px;
+                    for (int x = 0; x < tw; ++x) {
+                        uint32_t v = 0;
+                        for (int c = 0; c < 4; ++c) v |= ((acc[size_t(x) * 4 + c] + kOne / 2) >> 16) << (8 * c);
+                        o[size_t(x) * up] = v;
+                    }
+                }
         t.px.swap(out);
+        t.tw = ow;
+        t.th = th * up;
     }
 
     // A pattern whose cells are far larger than the view (a deep zoom) cannot be drawn one period at a time:

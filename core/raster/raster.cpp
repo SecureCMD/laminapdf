@@ -7734,7 +7734,9 @@ private:
         const bool full = cv >= 1.f - kMinCov;
         const bool opaque = alpha >= 0.996f && (color >> 24) == 255;
         if (wideOp_) mask = nullptr;
-        if (gi < 0 && mask == nullptr && !(full && cv < 1.f)) {  // nothing kept, nothing to keep
+        // Nothing kept and nothing to keep: no regions here and a shape with no mask, or one that covers the whole
+        // pixel (it would leave a single region, the plain blend, and drop it).
+        if (gi < 0 && (cv >= 1.f || (mask == nullptr && !full))) {
             put(d, color, full && opaque ? alpha : alpha * cv);
             return;
         }

@@ -20,6 +20,7 @@
 #include <lcms2.h>
 
 #include "check.h"
+#include "fastpath/fast_reduce.h"
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "displaylist/display_list.h"
@@ -2658,6 +2659,58 @@ TEST_CASE("render: two-colour images reduced while decoding give what their samp
                                          " px: " + std::to_string(diff));
             }
         }
+}
+
+TEST_CASE("render: images reduced on several threads without divisions give what the general code gives") {
+    // Noise and flat stretches in every kind of samples, at sizes under and over the one from which rows are split,
+    // with short blocks at the edges; whole, cut short, Flate-coded and not; reduced alike both ways and unevenly.
+    struct Kind { const char* cs; int comps, bpc; };
+    const Kind kinds[] = {{"[/Indexed /DeviceRGB 1 <2050A0E0C011>]", 1, 1}, {"/DeviceGray", 1, 8}, {"/DeviceRGB", 3, 8},
+                          {"/DeviceGray", 1, 4}, {"/DeviceCMYK", 4, 8}};
+    for (const Kind& k : kinds)
+        for (auto [wd, ht] : {std::pair{203, 157}, std::pair{1613, 1401}}) {
+            const size_t rowBytes = (size_t(wd) * size_t(k.comps * k.bpc) + 7) / 8;
+            std::string data(rowBytes * size_t(ht), '\0');
+            uint32_t seed = uint32_t(wd + k.comps * 7 + k.bpc);
+            for (size_t i = 0; i < data.size(); ++i) {
+                seed = seed * 1103515245u + 12345u;
+                const size_t y = i / rowBytes;
+                data[i] = char(y % 19 < 4 ? 0xff : y % 19 < 7 ? 0x00 : (seed >> 16) & 0xff);
+            }
+            for (int form = 0; form < 3; ++form) {  // Flate; as it is; Flate, a third of the rows and a bit missing
+                std::string body = form == 2 ? data.substr(0, data.size() * 2 / 3 + 5) : data;
+                if (form != 1) body = zlibCompress(body);
+                const std::string img = streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(wd) + " /Height " +
+                                                      std::to_string(ht) + " /ColorSpace " + k.cs + " /BitsPerComponent " +
+                                                      std::to_string(k.bpc) + (form != 1 ? " /Filter /FlateDecode" : ""),
+                                                  body);
+                for (const char* draw : {"q 100 0 0 100 0 0 cm /I0 Do Q", "q 100 0 0 9 0 40 cm /I0 Do Q"}) {
+                    const std::string pdf = onePage(draw, "/XObject << /I0 5 0 R >>", "", {img});
+                    for (int width : {wd * 2 / 5, wd / 5}) {
+                        RenderSetup on, off;
+                        on.width = off.width = width;
+                        off.fastPaths = kFastAll & ~uint32_t(kFastReduce);
+                        const Rendered a = render(pdf, on), b = render(pdf, off);
+                        CHECK(a.ok && b.ok);
+                        CHECK_MSG(a.px == b.px, std::string(k.cs) + " " + std::to_string(k.bpc) + " bits, " + std::to_string(wd) +
+                                                    " x " + std::to_string(ht) + " form " + std::to_string(form) + " at " +
+                                                    std::to_string(width));
+                    }
+                }
+            }
+        }
+}
+
+TEST_CASE("render: block means without a division are the quotients, for every size and sum") {
+    std::vector<uint32_t> s(4 * 64), o(64);
+    int bad = 0;
+    for (uint32_t n = 1; n <= FastReduce::kMaxN; ++n)
+        for (uint32_t v = 0; v <= 255 * n; v += 64 * 4) {
+            for (uint32_t i = 0; i < s.size(); ++i) s[i] = std::min(v + i, 255 * n);
+            FastReduce::means(o.data(), s.data(), 64, n);
+            for (uint32_t i = 0; i < s.size(); ++i) bad += ((o[i / 4] >> (8 * (i % 4))) & 0xff) != (s[i] + n / 2) / n;
+        }
+    CHECK(bad == 0);
 }
 
 TEST_CASE("render: an image of one colour reduced in blocks with a short last one keeps its colour exactly") {

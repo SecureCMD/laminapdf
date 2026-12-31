@@ -1813,9 +1813,10 @@ private:
                 startCapture(c.b, kStore);
                 denseKnown_ = 1;
                 emitStroke(d, c, M, hw, ss, dash, phase);
-            } else if (tryDense) {
+            } else if (tryDense) {  // measured dense: the decision stands for the edges at the true width too
                 discard();
                 startCapture(c.b, kStore);
+                denseKnown_ = 1;
                 hw = wdev * 0.5f * vpx_;
                 sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                 if (!thinFull_) alpha /= wdev;
@@ -1825,9 +1826,11 @@ private:
                 emitStroke(d, c, M, hw, ss, dash, phase);
                 if (wdev > 0.f && wdev < 1.f && captureDense()) {
                     // Lines this packed are drawn at their true width and unioned: widened to a pixel, they would
-                    // merge into a solid area.
+                    // merge into a solid area. Unioned whatever the edges at that width measure: thinner, they
+                    // cross fewer rows, and left to area accumulation, lines over each other would add up.
                     discard();
                     startCapture(c.b, kStore);
+                    denseKnown_ = 1;
                     hw = wdev * 0.5f * vpx_;
                     sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity

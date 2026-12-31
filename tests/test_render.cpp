@@ -2620,6 +2620,37 @@ TEST_CASE("render: hairlines side by side in one path add up as their areas do")
     CHECK(R(one.at(50, 50)) < 245);
 }
 
+TEST_CASE("render: a packed thin stroke drawn at its true width unites lines drawn over each other") {
+    // 250 lines 0.01 wide every 0.3, at 20.8 degrees, in one path, each line drawn twice (pieces of 8/3 units: well
+    // over the verbs that make a stroke dense). Measured dense, the stroke is drawn at its true width; the edges at
+    // that width cross fewer rows, and judged again from them it was left to area accumulation, where the two
+    // passes added up: twice the ink. The union is one pass: 0.01 / 0.3 of the area.
+    RenderSetup cov;
+    cov.thinFull = false;
+    const double c = std::cos(20.8 * std::numbers::pi / 180), sn = std::sin(20.8 * std::numbers::pi / 180);
+    char head[160];
+    std::snprintf(head, sizeof head, "q %.6f %.6f %.6f %.6f 50 50 cm 0 G 0.01 w ", c, sn, -sn, c);
+    std::string content = head;
+    char seg[96];
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < 250; ++i)
+            for (int k = 0; k < 30; ++k) {
+                const double y = -40 + 0.3 * i, x0 = -40 + k * (80.0 / 30);
+                std::snprintf(seg, sizeof seg, "%.4f %.4f m %.4f %.4f l ", x0, y, x0 + 80.0 / 30, y);
+                content += seg;
+            }
+    content += "S Q";
+    const Rendered r = render(onePage(content), cov);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    double ink = 0;
+    for (int y = 30; y < 70; ++y)
+        for (int x = 30; x < 70; ++x) ink += 255 - G(r.at(x, y));
+    ink /= 40 * 40;
+    const double exact = 255 * 0.01 / 0.3;  // 8.5
+    CHECK_MSG(std::fabs(ink - exact) < 1.5, "mean ink " + std::to_string(ink) + ", exact " + std::to_string(exact));
+}
+
 TEST_CASE("render: dashes of a pixel with gaps of a pixel stay visible when units do not divide pixels exactly") {
     // 14.4 units over 992 px: a dash and a gap of one pixel each, written in units, make a period that the scale
     // turns into 2 px give or take a rounding error. It is drawn dash by dash, not as a solid line at half tone.

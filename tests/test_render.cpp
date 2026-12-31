@@ -7695,7 +7695,7 @@ TEST_CASE("render: fills of very many needles draw their union") {
         rs.width = 100;
         rs.thinFull = false;
         rs.threads = threads;
-        rs.fastPaths = fast ? kFastAll : 0;
+        rs.fastPaths = fast ? uint32_t(kFastAll) : 0u;
         return render(onePage(content), rs);
     };
 

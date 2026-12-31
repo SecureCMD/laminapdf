@@ -1330,39 +1330,79 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
             const int nt = quick && (twoColours || (lutPath && bpc == 8) || (rgb8 && !keyed)) ? FastReduce::threads(int64_t(w) * h) : 1;
             std::vector<Sums> sums(static_cast<size_t>(nt));
             for (Sums& st : sums) start(st);
-            auto rowsIn = [&](const uint8_t* r0, int n) {
+            auto rowsIn = [&](const uint8_t* r0, int n, size_t pitch) {
                 const int y0 = y;
                 FastReduce::split((n + fv - 1) / fv, nt, [&](int t, int b0, int b1) {
                     Sums& st = sums[size_t(t)];
                     for (int b = b0; b < b1; ++b) {
                         const int from = b * fv, to = std::min(n, from + fv);
-                        for (int k = from; k < to; ++k) accumulate(st, r0 + size_t(k) * rowBytes);
+                        for (int k = from; k < to; ++k) accumulate(st, r0 + size_t(k) * pitch);
                         emit(st, y0 / fv + b, to - from);
                     }
                 });
                 y += n;
             };
             const int batch = nt > 1 ? std::max(1, int(FastReduce::kBatchBytes / rowBytes) / fv) * fv : 0;
-            std::vector<uint8_t> held(size_t(batch) * rowBytes);
+            // PNG-filtered rows come as they are coded: each thread undoes the ones it sums, where they need no row of
+            // another thread's; else the batch is undone first.
+            Document::CodedRows coded;
+            std::unique_ptr<PngRows> undo;
+            std::vector<uint8_t> last;
+            if (batch) {
+                coded.count = size_t(std::max(1, int(FastReduce::kCodedBytes / rowBytes) / fv) * fv);
+                coded.onRows = [&](uint8_t* rows, size_t count, const uint8_t* above, size_t bpp) {
+                    const size_t unit = rowBytes + 1;
+                    const int n = int(std::min<size_t>(count, size_t(h - y))), blocks = (n + fv - 1) / fv;
+                    const int parts = std::min(nt, blocks);
+                    bool apart = true;  // each thread's first row is undone without the one above
+                    for (int t = 1; t < parts; ++t)
+                        apart = apart && pngRowStandsAlone(rows[size_t(FastReduce::cut(blocks, parts, t)) * size_t(fv) * unit]);
+                    if (!apart) {
+                        if (!undo) undo = std::make_unique<PngRows>(rowBytes, bpp);
+                        last.assign(above, above + rowBytes);
+                        undo->run(rows, size_t(n), last.data());
+                        rowsIn(rows + 1, n, unit);
+                        return y < h;
+                    }
+                    const int y0 = y;
+                    FastReduce::split(blocks, parts, [&](int t, int b0, int b1) {
+                        Sums& st = sums[size_t(t)];
+                        for (int b = b0; b < b1; ++b) {
+                            const int from = b * fv, to = std::min(n, from + fv);
+                            for (int k = from; k < to; ++k) {
+                                uint8_t* r = rows + size_t(k) * unit;
+                                // (a thread's first row past the batch's own takes nothing from 'above')
+                                unpredictPngRowFrom(r, k == b0 * fv ? above : r - unit + 1, rowBytes, bpp);
+                                accumulate(st, r + 1);
+                            }
+                            emit(st, y0 / fv + b, to - from);
+                        }
+                    });
+                    y += n;
+                    return y < h;
+                };
+            }
+            std::vector<uint8_t> held;
             int nHeld = 0;
             size_t got = 0;
             bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
                 if (batch) {
+                    if (held.empty()) held.resize(size_t(batch) * rowBytes);
                     std::memcpy(held.data() + size_t(nHeld) * rowBytes, r, rowBytes);
-                    if (++nHeld == batch) rowsIn(held.data(), batch), nHeld = 0;
+                    if (++nHeld == batch) rowsIn(held.data(), batch, rowBytes), nHeld = 0;
                     return y + nHeld < h;
                 }
                 accumulate(sums[0], r);
                 ++y;
                 if (y % fv == 0) emit(sums[0], y / fv - 1, fv);
                 return y < h;
-            }, got, fast);
-            if (nHeld) rowsIn(held.data(), nHeld);
+            }, got, fast, batch ? &coded : nullptr);
+            if (nHeld) rowsIn(held.data(), nHeld, rowBytes);
             if (!ok) {  // small, or a filter chain that cannot stream: decode whole, then the same box filter
                 if (raw.empty() && !doc.decode(s_, raw, true)) return false;
                 if (raw.size() < rowBytes) return false;
                 const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
-                rowsIn(raw.data(), rows);
+                rowsIn(raw.data(), rows, rowBytes);
                 std::vector<uint8_t>().swap(raw);
             } else if (got == 0) {
                 return false;

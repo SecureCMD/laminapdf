@@ -1879,7 +1879,7 @@ bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, con
 }
 
 bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
-                          size_t& rows, uint32_t fast) {
+                          size_t& rows, uint32_t fast, const CodedRows* coded) {
     rows = 0;
     if (rowBytes == 0) return false;
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
@@ -1979,6 +1979,40 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
             ++rows;
             if (!onRow(data + off)) break;
         }
+        return true;
+    }
+    // Rows handed over as they are coded, for the reader's threads to undo.
+    if (coded && pp.predictor >= 10 && pp.colors >= 1 && pp.colors <= 32) {
+        const size_t bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
+        const size_t unit = rowBytes + 1;
+        std::vector<uint8_t> buf(coded->count * unit), above(rowBytes, 0);
+        auto hand = [&](size_t n) {
+            rows += n;
+            const bool more = coded->onRows(buf.data(), n, above.data(), bpp);
+            memcpy(above.data(), buf.data() + (n - 1) * unit + 1, rowBytes);
+            return more;
+        };
+        if (len >= kRowPipeMin) {  // large: inflated on helper threads
+            InflatePipe pipe(data, len, std::move(dec), true, source_.get(), (fast & kFastFlateBytes) != 0);
+            for (bool more = true; more;) {
+                const size_t n = pipe.read(buf.data(), buf.size()) / unit;  // a partial last row is dropped
+                more = n == coded->count;
+                if (n && !hand(n)) break;
+            }
+            return true;
+        }
+        size_t have = 0;
+        bool more = true;
+        flateChunks(data, len, size_t(1) << 18, [&](const uint8_t* p, size_t n) {
+            while (n && more) {
+                const size_t k = std::min(n, buf.size() - have);
+                memcpy(buf.data() + have, p, k);
+                have += k, p += k, n -= k;
+                if (have == buf.size()) more = hand(coded->count), have = 0;
+            }
+            return more;
+        });
+        if (more && have >= unit) hand(have / unit);
         return true;
     }
     if (len < kRowPipeMin) {

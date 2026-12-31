@@ -93,8 +93,16 @@ public:
     // or none, without holding the decoded data. Returns false, delivering nothing, for any other chain:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
     // 'fast': the FastPath bits the decoding may use (the rows are the same either way).
+    // 'coded', when given, takes the rows of a PNG-predicted Flate stream instead of onRow, 'count' at a time (fewer
+    // in the last batch) and still filtered: each is its filter type byte and rowBytes bytes, for the reader to undo
+    // in place. 'above' is the row before the batch, undone (zeros before the first); the reader leaves the batch's
+    // last row undone in its place.
+    struct CodedRows {
+        size_t count = 0;
+        std::function<bool(uint8_t* rows, size_t n, const uint8_t* above, size_t bpp)> onRows;
+    };
     bool decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
-                    size_t& rows, uint32_t fast = kFastAll);
+                    size_t& rows, uint32_t fast = kFastAll, const CodedRows* coded = nullptr);
     // For a stream whose last filter is FlateDecode without a predictor, after none or ASCII ones: its compressed
     // bytes, decrypted when the file is encrypted and the ASCII filters undone (into 'decrypted', which then
     // holds them). They can be inflated (flateChunks) on any thread, without the document. Returns false for any

@@ -123,5 +123,9 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(FlateBu
 // Undoes the PNG predictor of one row in place: 'row' starts with the row's filter type byte, followed by
 // 'rowBytes' bytes; 'prev' holds the previous decoded row (zeros before the first) and receives this one.
 void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp);
+// The same with the row above anywhere (rowBytes of it, only read), left as it is.
+void unpredictPngRowFrom(uint8_t* row, const uint8_t* above, size_t rowBytes, size_t bpp);
+// Whether a row of this filter type is undone without the row above.
+inline bool pngRowStandsAlone(uint8_t type) { return type == 0 || type == 1 || type > 4; }
 
 }  // namespace leyenda

@@ -8638,12 +8638,18 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     bool useIx = ix && queryIndex(pd, *ix, vp, visible);
     size_t ncand = useIx ? visible.size() : d.cmds.size();
     int T = std::max(1, opt.threads);
-    auto binRange = [&](size_t from, size_t to, std::vector<std::vector<uint32_t>>& out) {
+    // A few clip pushes and pops go to every band, as they come. Past that, binning only collects where they
+    // are, and each band then gets only the clips around what it draws (below): rebuilding every band's list
+    // costs more than a few clips do on pages of millions of commands.
+    static constexpr size_t kFewClips = 16;
+    auto binRange = [&](size_t from, size_t to, std::vector<std::vector<uint32_t>>& out, std::vector<uint32_t>& clipOps) {
         for (size_t k = from; k < to; ++k) {
             uint32_t i = useIx ? visible[k] : uint32_t(k);
             const Cmd& c = d.cmds[i];
             if (c.op == Op::ClipPush || c.op == Op::ClipPop) {
-                for (auto& b : out) b.push_back(i);
+                clipOps.push_back(i);
+                if (clipOps.size() <= kFewClips)
+                    for (auto& b : out) b.push_back(i);
                 continue;
             }
             if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
@@ -8668,13 +8674,16 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     // pieces' lists in order: the same lists as one pass.
     static constexpr size_t kBinPiece = size_t(1) << 16;
     const size_t pieces = std::min<size_t>(size_t(T), ncand / kBinPiece);
+    std::vector<uint32_t> clipOps;  // the clip pushes and pops among the candidates, in order
     if (pieces < 2) {
-        binRange(0, ncand, bins);
+        binRange(0, ncand, bins, clipOps);
     } else {
         std::vector<std::vector<std::vector<uint32_t>>> part(pieces, std::vector<std::vector<uint32_t>>(size_t(nb)));
+        std::vector<std::vector<uint32_t>> partClips(pieces);
         WorkerPool::get().run(int(pieces), [&](int t) {
-            binRange(ncand * size_t(t) / pieces, ncand * size_t(t + 1) / pieces, part[size_t(t)]);
+            binRange(ncand * size_t(t) / pieces, ncand * size_t(t + 1) / pieces, part[size_t(t)], partClips[size_t(t)]);
         });
+        for (auto& pc : partClips) clipOps.insert(clipOps.end(), pc.begin(), pc.end());
         std::atomic<int> nextBin{0};
         WorkerPool::get().run(int(pieces), [&](int) {
             for (int b; (b = nextBin.fetch_add(1)) < nb;) {
@@ -8687,6 +8696,69 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
                     std::vector<uint32_t>().swap(pc[size_t(b)]);
                 }
             }
+        });
+    }
+    if (clipOps.size() > kFewClips) {
+        // The clips as a tree: node 0 is the page, a push opens a child of the node it is in and its pop goes
+        // back to the parent. A clip around nothing a band draws changes none of its pixels, and pages that clip
+        // every line of text to a column as tall as the page would otherwise push and pop all of them in every
+        // band. A command is drawn in the node open after the last clip push or pop before it.
+        struct ClipNode {
+            int32_t parent, depth;
+            uint32_t push, pop;
+        };
+        std::vector<ClipNode> clipNodes{{-1, 0, 0, 0}};
+        std::vector<int32_t> nodeAfter(clipOps.size());
+        int32_t open = 0;
+        for (size_t k = 0; k < clipOps.size(); ++k) {
+            const uint32_t i = clipOps[k];
+            if (d.cmds[i].op == Op::ClipPush) {
+                clipNodes.push_back({open, clipNodes[size_t(open)].depth + 1, i, UINT32_MAX});
+                open = int32_t(clipNodes.size() - 1);
+            } else if (open) {  // a pop with no clip open changes nothing
+                clipNodes[size_t(open)].pop = i;
+                open = clipNodes[size_t(open)].parent;
+            }
+            nodeAfter[k] = open;
+        }
+        // Each band's commands with the clips they are drawn in: from one command to the next, the pops of the
+        // clips left (innermost first) and the pushes of those entered (outermost first), in the page's order.
+        auto withClips = [&](std::vector<uint32_t>& bin) {
+            std::vector<uint32_t> out, down;
+            out.reserve(bin.size() + 2);
+            int32_t cur = 0;
+            auto at = clipOps.begin();
+            for (uint32_t i : bin) {
+                if (at != clipOps.end() && *at <= i) at = std::upper_bound(at, clipOps.end(), i);  // a clip in between
+                if (at != clipOps.begin() && at[-1] == i) continue;  // one binning put in every band: placed below
+                const int32_t n = at == clipOps.begin() ? 0 : nodeAfter[size_t(at - clipOps.begin() - 1)];
+                if (n != cur) {
+                    int32_t a = cur, b = n;
+                    down.clear();
+                    while (clipNodes[size_t(a)].depth > clipNodes[size_t(b)].depth) {
+                        out.push_back(clipNodes[size_t(a)].pop);
+                        a = clipNodes[size_t(a)].parent;
+                    }
+                    while (clipNodes[size_t(b)].depth > clipNodes[size_t(a)].depth) {
+                        down.push_back(clipNodes[size_t(b)].push);
+                        b = clipNodes[size_t(b)].parent;
+                    }
+                    while (a != b) {
+                        out.push_back(clipNodes[size_t(a)].pop);
+                        a = clipNodes[size_t(a)].parent;
+                        down.push_back(clipNodes[size_t(b)].push);
+                        b = clipNodes[size_t(b)].parent;
+                    }
+                    out.insert(out.end(), down.rbegin(), down.rend());
+                    cur = n;
+                }
+                out.push_back(i);
+            }
+            bin.swap(out);
+        };
+        std::atomic<int> nextBin{0};
+        WorkerPool::get().run(std::min(T, nb), [&](int) {
+            for (int b; (b = nextBin.fetch_add(1)) < nb;) withClips(bins[size_t(b)]);
         });
     }
     {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.

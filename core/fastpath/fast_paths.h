@@ -19,6 +19,7 @@ enum FastPath : uint32_t {
     kFastClipRings = 1u << 7,      // chains of nested star-shaped clips around one point, settled with exact areas
     kFastNumbers = 1u << 8,        // ordinary numbers in contents split into tokens on several threads
     kFastShortPaths = 1u << 9,     // short paths encoded by the threads that interpret large contents
+    kFastMarkUnion = 1u << 13,     // runs of tiny marks of one colour drawn as their union, on samples (judged)
     kFastPointQuadrature = 1u << 14, // point-sampled groups evaluated a row of points at a time
     kFastCalcLanes16 = 1u << 15,   // calculator round chains modulo a power of two on 16-bit lanes
     kFastAll = 0xffffffffu,

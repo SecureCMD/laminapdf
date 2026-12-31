@@ -27,6 +27,7 @@
 #include "image/image.h"
 #include "pdf_builder.h"
 #include "cpu/cpu.h"
+#include "fastpath/fast_clip_rings.h"
 #include "raster/raster.h"
 #include "raster/rkernels.h"
 #include "raster/separations.h"
@@ -4097,6 +4098,238 @@ TEST_CASE("render: a soft mask set after a clip replaces the one before it, whic
         CHECK(R(r.at(25, 40)) == 255);                             // not on the left
         CHECK((B(r.at(25, 85)) > 200 && R(r.at(25, 85)) < 60));   // after Q: blue on the left
         CHECK((G(r.at(75, 85)) < 60 && R(r.at(75, 85)) > 200));   // and the red, not blue, on the right
+    }
+}
+
+// A clip of a circle (k = 0) or of a sixteen-point star (k = 1) around (cx, cy), radius r, turned by a.
+static std::string chainClip(int k, double cx, double cy, double r, double a, bool eo) {
+    char buf[96];
+    std::string s;
+    if (k == 0) {
+        const double h = 4.0 / 3.0 * std::tan(M_PI / 8);
+        for (int i = 0; i < 4; ++i) {
+            const double a0 = a + i * M_PI / 2, a1 = a0 + M_PI / 2;
+            const double x0 = cx + r * std::cos(a0), y0 = cy + r * std::sin(a0);
+            const double x1 = cx + r * std::cos(a1), y1 = cy + r * std::sin(a1);
+            if (i == 0) std::snprintf(buf, sizeof buf, "%.3f %.3f m ", x0, y0), s += buf;
+            std::snprintf(buf, sizeof buf, "%.3f %.3f %.3f %.3f %.3f %.3f c ", x0 - h * r * std::sin(a0),
+                          y0 + h * r * std::cos(a0), x1 + h * r * std::sin(a1), y1 - h * r * std::cos(a1), x1, y1);
+            s += buf;
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const double t = a + i * M_PI / 8, q = i % 2 ? r : r * 1.25;
+            std::snprintf(buf, sizeof buf, "%.3f %.3f %s ", cx + q * std::cos(t), cy + q * std::sin(t), i ? "l" : "m");
+            s += buf;
+        }
+    }
+    return s + (eo ? "h W* n " : "h W n ");
+}
+
+TEST_CASE("render: the clip chain fast path gives the general path's pixels") {
+    // Clips that only ever narrow, each followed by the whole page painted in another colour, written five ways.
+    const char* paint[] = {"0 0 100 100 re f", "-5 -5 110 110 re f", "0 100 100 -100 re f",
+                           "0 0 m 100 0 l 100 100 l 0 100 l h f", "-50 -50 200 200 re f*"};
+    auto chain = [&](int n, int shape, int from, const std::string& breakAt, double top = 1) {
+        std::string c;
+        char col[48];
+        for (int i = 0; i < n; ++i) {
+            const double t = double(i) / n;
+            c += chainClip(shape == 2 ? i % 2 : shape, 50 + 6 * std::sin(i * 0.3), 50 * top + 6 * std::cos(i * 0.21),
+                           (46 - 40 * t) * top, i * 0.07, i % 3 == 0);
+            std::snprintf(col, sizeof col, "%.3f %.3f %.3f rg ", 0.5 + 0.5 * std::cos(i * 0.1), 0.5 + 0.5 * std::sin(i * 0.13),
+                          double(i % 7) / 6);
+            c += col + std::string(paint[(i + from) % 5]) + " ";
+            if (i == n / 2) c += breakAt;
+        }
+        return c;
+    };
+    struct Case {
+        const char* what;
+        std::string content, res;
+        bool taken = true;  // the detector accepts a run of it
+    };
+    const std::string blend = "/ExtGState << /M << /BM /Multiply /ca 0.8 >> /S << /SMask << /S /Luminosity /G 5 0 R >> >> >>";
+    const std::vector<std::string> maskForm = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+                  "0.6 g 0 0 100 100 re f")};
+    const std::vector<Case> cases = {
+        {"circles", chain(120, 0, 0, ""), ""},
+        {"stars, some even-odd", chain(120, 1, 2, ""), ""},
+        {"circles and stars", chain(120, 2, 1, ""), ""},
+        {"broken by a stroke", chain(120, 0, 3, "0 0 1 RG 3 w 0 0 m 100 100 l S "), ""},
+        {"broken by an image", chain(120, 2, 4, "q 60 0 0 60 20 20 cm BI /W 2 /H 2 /CS /RGB /BPC 8 ID\n\xff\x00\x00\x00\xff\x00"
+                                                "\x00\x00\xff\xff\xff\x00 EI Q "), ""},
+        {"broken by a fill not opaque", chain(120, 0, 1, "/M gs 1 0 0 rg 0 0 100 100 re f "), blend},
+        {"broken by a soft mask", chain(120, 1, 0, "/S gs 0 1 0 rg 0 0 100 100 re f "), blend},
+        {"broken by a half-covering fill", chain(120, 2, 2, "0 0 0 rg 0 0 100 50.3 re f "), ""},
+        {"broken by a clip pop", "q " + chain(120, 0, 1, "Q q ") + "Q", ""},
+        {"ending mid-band, then text", "q " + chain(60, 1, 3, "", 0.5) + "Q 0 0 1 rg 10 80 30 7 re f", ""},
+        {"starting mid-band", "0 1 0 rg 0 0 100 100 re f q 20 40 60 30 re W n " + chain(60, 0, 0, ""), ""},
+        {"page blending elsewhere", chain(120, 2, 4, "") + "/M gs 0 0 1 rg 30 30 40 40 re f", blend},
+        {"huge coordinates", chain(60, 0, 2, "1e30 1e30 m 2e30 1e30 l 2e30 2e30 l h W n 1 0 0 rg 0 0 100 100 re f "), ""},
+        {"too short a chain", chain(6, 0, 0, ""), "", false},
+        {"fills in a blend mode", "/M gs " + chain(60, 0, 0, ""), blend, false},
+        {"strokes, not fills", [] {
+             std::string c;
+             for (int i = 0; i < 40; ++i) c += chainClip(0, 50, 50, 45 - i, 0, false) + "1 0 0 RG 200 w 0 50 m 100 50 l S ";
+             return c;
+         }(), "", false},
+    };
+    for (const Case& k : cases) {
+        const std::string pdf = onePage(k.content, k.res, "", k.res.empty() ? std::vector<std::string>{} : maskForm);
+        RenderSetup whole;
+        whole.fastPaths = 0;
+        whole.bandH = 100;
+        whole.threads = 1;
+        const Rendered ref = render(pdf, whole);
+        CHECK_MSG(ref.ok, k.what);
+        for (int bandH : {4, 7, 100})
+            for (int threads : {1, 4})
+                for (bool shared : {true, false}) {
+                    RenderSetup a, b;
+                    a.bandH = b.bandH = bandH;
+                    a.threads = b.threads = threads;
+                    a.sharedEdges = b.sharedEdges = shared;
+                    a.fastPaths = kFastAll & ~kFastClipRings;  // chains this long are the rings' (judged)
+                    b.fastPaths = 0;
+                    const Rendered ra = render(pdf, a), rb = render(pdf, b);
+                    const std::string what = std::string(k.what) + ", band " + std::to_string(bandH) + ", threads " +
+                                             std::to_string(threads) + (shared ? "" : ", no shared edges");
+                    CHECK_MSG(ra.ok, what);
+                    CHECK_MSG(ra.px == rb.px, what);
+                    if (shared) CHECK_MSG(ra.px == ref.px, what);
+                    CHECK_MSG((ra.st.rowsDeferred > 0) == k.taken, what);  // the fast path took the chain, or declined
+                    CHECK_MSG(rb.st.rowsDeferred == 0, what);
+                }
+    }
+}
+
+TEST_CASE("render: the clip ring fast path settles chains of star-shaped clips with exact areas") {
+    const char* paint[] = {"0 0 100 100 re f", "-5 -5 110 110 re f", "0 100 100 -100 re f",
+                           "0 0 m 100 0 l 100 100 l 0 100 l h f", "-50 -50 200 200 re f*"};
+    // Clips that narrow around a centre that wanders a little (circles, sixteen-point stars, or both), each
+    // followed by the whole page painted in another colour; 'extra' is put after step 'at'. All of them hold the
+    // middle of the clips' common box, so they are seen whole from there.
+    auto chain = [&](int n, int shape, const std::string& extra = "", int at = -1) {
+        std::string c;
+        char col[64];
+        for (int i = 0; i < n; ++i) {
+            const double t = double(i) / n;
+            c += chainClip(shape == 2 ? i % 2 : shape, 50 + 2 * std::sin(i * 0.3), 50 + 2 * std::cos(i * 0.21), 46 - 38 * t,
+                           i * 0.07, i % 3 == 0);
+            std::snprintf(col, sizeof col, "%.3f %.3f %.3f rg ", 0.5 + 0.5 * std::cos(i * 0.1), 0.5 + 0.5 * std::sin(i * 0.13),
+                          double(i % 7) / 6);
+            c += col + std::string(paint[i % 5]) + " ";
+            if (i == at) c += extra;
+        }
+        return c;
+    };
+    const std::string blend = "/ExtGState << /M << /BM /Multiply /ca 0.8 >> /S << /SMask << /S /Luminosity /G 5 0 R >> >> >>";
+    const std::vector<std::string> maskForm = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>",
+                  "0.6 g 0 0 100 100 re f")};
+    // A disc painted, then a clip of the page with a hole of the same outline (the run is drawn around it).
+    const std::string disc = chainClip(0, 30, 70, 12, 0.3, false);
+    const std::string holed = "0.9 0.2 0.5 rg " + disc.substr(0, disc.size() - 4) + "f 0 0 100 100 re " +
+                              disc.substr(0, disc.size() - 4) + "W* n ";
+    struct Case {
+        const char* what;
+        std::string content, res;
+        bool taken;
+    };
+    const std::vector<Case> cases = {
+        {"circles", chain(120, 0), "", true},
+        {"stars, some even-odd", chain(120, 1), "", true},
+        {"circles and stars", chain(120, 2), "", true},
+        {"inside a clip with a hole, over what was drawn", "0 0 1 rg 0 0 100 100 re f q " + holed + chain(120, 2) + "Q", "", true},
+        {"page blending elsewhere", "q " + chain(120, 0) + "Q /M gs 0 0 1 rg 30 30 40 40 re f", blend, true},
+        {"a clip of huge coordinates", chain(120, 0, "-1e30 -1e30 m 1e30 -1e30 l 1e30 1e30 l -1e30 1e30 l h W n ", 60), "", true},
+        {"too short a chain", chain(40, 0), "", false},
+        {"broken by a stroke", chain(120, 0, "0 0 1 RG 3 w 0 0 m 100 100 l S ", 60), "", false},
+        {"broken by a fill not covering the page", chain(120, 2, "0 0 0 rg 0 0 100 50.3 re f ", 60), "", false},
+        {"a mark before the pops", "q " + chain(120, 0) + "0 0 1 RG 1 w 0 0 m 100 100 l S Q", "", false},
+        {"a clip around no common point", chain(120, 0, "70 70 m 95 70 l 95 95 l 70 95 l h W n ", 60), "", false},
+        {"a clip that turns back around the point",
+         chain(120, 0, "5 5 m 95 5 l 95 95 l 5 95 l 5 52 l 60 52 l 60 48 l 5 48 l h W n ", 60), "", false},
+        {"a soft mask in force", "/S gs " + chain(120, 0), blend, false},
+    };
+    for (const Case& k : cases) {
+        const std::string pdf = onePage(k.content, k.res, "", k.res.empty() ? std::vector<std::string>{} : maskForm);
+        // The exact picture: the general path at 16 x 16 points per pixel, averaged.
+        std::vector<double> exact;
+        if (k.taken) {
+            RenderSetup e;
+            e.fastPaths = 0;
+            e.width = 1600;
+            e.threads = 4;
+            const Rendered re = render(pdf, e);
+            CHECK(re.ok);
+            if (!re.ok) continue;
+            exact.assign(100 * 100 * 3, 0.0);
+            for (int y = 0; y < 1600; ++y)
+                for (int x = 0; x < 1600; ++x) {
+                    const uint32_t p = re.px[size_t(y) * 1600 + x];
+                    double* c = &exact[(size_t(y / 16) * 100 + size_t(x / 16)) * 3];
+                    c[0] += R(p) / 256.0, c[1] += G(p) / 256.0, c[2] += B(p) / 256.0;
+                }
+        }
+        std::vector<uint32_t> first[2];
+        for (int bandH : {4, 7, 100})
+            for (int threads : {1, 4})
+                for (bool shared : {true, false}) {
+                    RenderSetup a, b;
+                    a.bandH = b.bandH = bandH;
+                    a.threads = b.threads = threads;
+                    a.sharedEdges = b.sharedEdges = shared;
+                    b.fastPaths = kFastAll & ~kFastClipRings;
+                    const Rendered ra = render(pdf, a), rb = render(pdf, b);
+                    const std::string what = std::string(k.what) + ", band " + std::to_string(bandH) + ", threads " +
+                                             std::to_string(threads) + (shared ? "" : ", no shared edges");
+                    CHECK_MSG(ra.ok && rb.ok, what);
+                    CHECK_MSG((ra.st.ringRows > 0) == k.taken, what);  // settled by the rings, or declined
+                    if (!k.taken) {
+                        CHECK_MSG(ra.px == rb.px, what);
+                        continue;
+                    }
+                    // the same bytes whatever the bands and threads
+                    if (first[shared].empty()) first[shared] = ra.px;
+                    CHECK_MSG(ra.px == first[shared], what);
+                    // inside the rings (where the general path's pixel and its eight neighbours agree), its bytes
+                    size_t inner = 0, same = 0;
+                    for (int y = 1; y < 99; ++y)
+                        for (int x = 1; x < 99; ++x) {
+                            bool flat = true;
+                            for (int dy = -1; dy <= 1 && flat; ++dy)
+                                for (int dx = -1; dx <= 1 && flat; ++dx) flat = rb.at(x + dx, y + dy) == rb.at(x, y);
+                            if (!flat) continue;
+                            ++inner;
+                            same += ra.at(x, y) == rb.at(x, y);
+                        }
+                    CHECK_MSG(inner > 0 && same == inner, what);
+                    if (!shared || bandH != 100 || threads != 4) continue;
+                    // nearer the exact picture than the general path: on average, and at worst
+                    double ea = 0, eb = 0, ma = 0, mb = 0;
+                    for (size_t i = 0; i < 100 * 100; ++i) {
+                        const uint32_t pa = ra.px[i], pb = rb.px[i];
+                        const double* c = &exact[i * 3];
+                        const double da = std::max({std::abs(R(pa) - c[0]), std::abs(G(pa) - c[1]), std::abs(B(pa) - c[2])});
+                        const double db = std::max({std::abs(R(pb) - c[0]), std::abs(G(pb) - c[1]), std::abs(B(pb) - c[2])});
+                        ea += da, eb += db, ma = std::max(ma, da), mb = std::max(mb, db);
+                    }
+                    CHECK_MSG(ea <= eb, what + ": mean error " + std::to_string(ea / 1e4) + " vs " + std::to_string(eb / 1e4));
+                    CHECK_MSG(ma <= mb + 1, what + ": largest error " + std::to_string(ma) + " vs " + std::to_string(mb));
+                }
+    }
+    // Work beyond the budget: the rings give up before drawing anything.
+    {
+        const Rendered r = render(onePage(chain(120, 0), "", "", {}));
+        CHECK(r.ok);
+        const Viewport vp = fitViewport(r.pd, 0, 100, 0);
+        fastpath::ClipRings rings;
+        CHECK(rings.build(r.pd, r.pd.paints, vp.m, vp.w, vp.h, nullptr));
+        CHECK(!rings.build(r.pd, r.pd.paints, vp.m, vp.w, vp.h, nullptr, nullptr, 1e-6));
+        CHECK(rings.declined != nullptr && std::string(rings.declined) == "work budget");
     }
 }
 

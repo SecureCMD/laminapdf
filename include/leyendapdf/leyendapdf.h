@@ -144,12 +144,30 @@ typedef struct lp_reader {
 
 LP_API void lp_reader_init(lp_reader* reader);
 
+/* Strict specification profile: behaviours of ISO 32000 that are off by default, as bits of lp_open_options.strict
+   and lp_document_set_strict. */
+enum {
+    LP_STRICT_TEXT_KNOCKOUT = 1,       /* text knockout (TK, true unless a graphics state sets it false): glyphs of  */
+                                       /* one text object painted with transparency do not add up where they overlap */
+    LP_STRICT_DEFAULT_COLORSPACES = 2, /* /DefaultGray, /DefaultRGB and /DefaultCMYK in the resources replace the    */
+                                       /* device colour spaces they name: colours, images and shadings, in pages,    */
+                                       /* forms, patterns and glyphs, each with its own resources                    */
+    LP_STRICT_TYPE3_RENDER_MODES = 4,  /* Type 3 glyphs are painted whatever the text rendering mode, the invisible  */
+                                       /* modes 3 and 7 included                                                     */
+    LP_STRICT_DEEP_NESTING = 8,        /* forms, Type 3 glyphs and soft masks nest without the depth limit of 64.   */
+                                       /* lp_page_load then interprets the page on a thread of its own, which calls */
+                                       /* its progress callback                                                      */
+    LP_STRICT_ALL = 15
+};
+
 typedef struct lp_open_options {
     uint32_t size;
     const char* password;  /* user or owner password; NULL for none (the empty password is always tried)      */
     lp_cancel* cancel;     /* optional: the open stops with LP_ERR_CANCELLED                                   */
     lp_progress progress;  /* optional: LP_STAGE_READ (lp_document_open_reader), LP_STAGE_REPAIR              */
     void* progress_user;
+    uint32_t strict;       /* LP_STRICT_* bits (default 0: none); unknown bits give LP_ERR_ARGUMENT. Read only   */
+                           /* when 'size' reaches it.                                                          */
 } lp_open_options;
 
 LP_API void lp_open_options_init(lp_open_options* options);
@@ -169,6 +187,10 @@ LP_API lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* reade
                                          lp_document** out);
 /* Loaded pages keep the document alive until they are closed. */
 LP_API void lp_document_close(lp_document* doc);
+/* The LP_STRICT_* bits pages are loaded with (lp_open_options.strict at open). Pages loaded after the call use the
+   new bits; pages already loaded keep theirs. Unknown bits give LP_ERR_ARGUMENT. */
+LP_API lp_status lp_document_set_strict(lp_document* doc, uint32_t bits);
+LP_API uint32_t lp_document_strict(const lp_document* doc);
 
 /* ---- loading in pieces ------------------------------------------------------------------------------ */
 

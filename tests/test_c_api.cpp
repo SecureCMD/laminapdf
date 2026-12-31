@@ -4,8 +4,10 @@
 #include <deque>
 #include <leyendapdf/leyendapdf.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -2341,4 +2343,101 @@ TEST_CASE("c api: forms nested past the depth limit are reported as dropped, tho
     // Near the limit the interpreter's stack guard may cut sooner, by how much stack each level takes here.
     CHECK(dropped(40) == 0);
     CHECK(dropped(70) == LP_DROP_FORM_DEPTH);
+}
+
+TEST_CASE("c api: the strict profile is set at open, by size, and on the document") {
+    // A Type 3 glyph in render mode 3: painted only with LP_STRICT_TYPE3_RENDER_MODES.
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>");
+    pb.add(streamObj("", "3 Tr 0 g BT /F 20 Tf 10 5 Td (a) Tj ET"));
+    pb.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+           "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>");
+    pb.add(streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const double m[6] = {1, 0, 0, -1, 0, 30};
+    auto painted = [&](lp_page* page) {  // the glyph's middle, page (20, 15)
+        const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
+        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) == 0;
+    };
+    auto open = [&](const lp_open_options* o, lp_document** doc) {
+        *doc = nullptr;
+        return lp_document_open_memory(ctx, pdf.data(), pdf.size(), o, nullptr, nullptr, doc);
+    };
+    lp_open_options o;
+    lp_open_options_init(&o);
+    CHECK(o.strict == 0);
+    lp_document* doc = nullptr;
+    // Default: none.
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == 0);
+    lp_page* before = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &before) == LP_OK);
+    REQUIRE(before);
+    CHECK(!painted(before));
+    // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
+    CHECK(lp_document_set_strict(doc, LP_STRICT_TYPE3_RENDER_MODES) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    lp_page* after = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
+    REQUIRE(after);
+    CHECK(painted(after));
+    CHECK(!painted(before));
+    // Unknown bits are refused and change nothing.
+    CHECK(lp_document_set_strict(doc, 16) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    CHECK(lp_document_set_strict(nullptr, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_strict(nullptr) == 0);
+    CHECK(lp_document_set_strict(doc, 0) == LP_OK);
+    CHECK(lp_document_strict(doc) == 0);
+    lp_page_close(after);
+    lp_page_close(before);
+    lp_document_close(doc);
+    // The open option.
+    o.strict = LP_STRICT_ALL;
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == LP_STRICT_ALL);
+    CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
+    REQUIRE(after);
+    CHECK(painted(after));
+    lp_page_close(after);
+    lp_document_close(doc);
+    // Options from before 'strict' (a smaller size) open with none; one byte short of them is refused.
+    o.size = uint32_t(offsetof(lp_open_options, strict));
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == 0);
+    lp_document_close(doc);
+    o.size -= 1;
+    CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
+    CHECK(doc == nullptr);
+    // Unknown bits at open are refused, by every opening call.
+    lp_open_options_init(&o);
+    o.strict = 16;
+    CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
+    CHECK(doc == nullptr);
+    lp_reader r;
+    lp_reader_init(&r);
+    r.length = pdf.size();
+    r.user = const_cast<std::string*>(&pdf);
+    r.read = [](void* user, uint64_t at, void* dst, size_t n) -> size_t {
+        const std::string& s = *static_cast<const std::string*>(user);
+        if (at > s.size()) return 0;
+        n = std::min<size_t>(n, s.size() - size_t(at));
+        std::memcpy(dst, s.data() + at, n);
+        return n;
+    };
+    CHECK(lp_document_open_reader(ctx, &r, &o, &doc) == LP_ERR_ARGUMENT);
+    o.strict = LP_STRICT_DEEP_NESTING;
+    CHECK(lp_document_open_reader(ctx, &r, &o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
 }

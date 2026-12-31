@@ -7,10 +7,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -195,6 +197,9 @@ public:
     // A document-lifetime stream built by the engine (an appearance drawn for an annotation without one): the
     // dictionary parsed from 'dictText', the data copied, no filters. Identical ones are interned.
     const Stream* internSynthetic(std::string_view dictText, std::string_view data);
+    // A document-lifetime copy of stream 's' with its dictionary's entry 'key' set to *value (an object that lives
+    // as long as the document), sharing the data. The same copy for the same arguments.
+    const Stream* withEntry(const Stream* s, std::string_view key, const Obj* value);
 
     // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
     // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.
@@ -383,6 +388,7 @@ private:
         bool synthetic;
     };
     std::unordered_multimap<uint64_t, Interned> inline_;
+    std::map<std::tuple<const Stream*, std::string, const Obj*>, const Stream*> withEntry_;
     std::recursive_mutex mu_;
     std::atomic<uint32_t> repairs_[kRepairKinds]{};
     std::mutex repairMu_;  // guards repairSeen_ only

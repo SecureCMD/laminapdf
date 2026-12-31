@@ -2385,7 +2385,10 @@ private:
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
-            dl.glyphs.push_back(prog ? g.font->slot(code, float(w0 * 1000.0)) : uint16_t(code));
+            // Text without a font draws nothing: its codes are not slots of whichever font the page has first.
+            dl.glyphs.push_back(prog         ? g.font->slot(code, float(w0 * 1000.0))
+                                : opt_.fonts ? FontProgram::kNoSlot
+                                             : uint16_t(code));
             if (clipMode && prog) {  // the outline as placed: the run's matrix, then the glyph's origin
                 const GlyphOutline& o = prog->outline(dl.glyphs.back());
                 if (c.clipTextPts.size() + o.pts.size() <= kMaxClipTextPts) {

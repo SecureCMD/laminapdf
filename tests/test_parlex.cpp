@@ -460,3 +460,30 @@ TEST_CASE("parallel interpretation: once the page's thread draws the rest itself
     sameHoweverCut(pageOf("/G gs 3 w " + shapes(40) + path + shapes(40) + path + shapes(300), gs), "order-path");
     sameHoweverCut(pageOf("/G gs 3 w " + shapes(5) + path + shapes(400), gs), "order-early-path");
 }
+
+TEST_CASE("text without a font draws nothing, on one thread or several") {
+    // Every code of the text shown with no font is, as a number, one of the glyphs the first font has loaded.
+    std::string s = "BT /F1 14 Tf 10 250 Td";
+    for (int i = 33; i < 126; ++i) s += std::string(" (") + (i == '(' || i == ')' || i == '\\' ? "\\" : "") + char(i) + ") Tj" + (i % 20 ? "" : " -100 -16 Td");
+    s += " ET\n";
+    const std::string lost = " 12 TL 20 60 Td ( !\"#$%&) Tj T* (012345) Tj ET\n";
+    const std::string fonts = "/Font << /F1 5 0 R /F2 6 0 R >>";
+    const std::string with = s + "BT /Missing 30 Tf" + lost + "BT /F2 10 Tf 5 5 Td (end) Tj ET";
+    const std::string without = s + "BT /F2 10 Tf 5 5 Td (end) Tj ET";
+    sameHoweverCut(pageOf(with, fonts), "no-font");
+    const auto alone = [](const std::string& pdf) {
+        const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/no-font-alone.pdf";
+        std::ofstream(path, std::ios::binary).write(pdf.data(), std::streamsize(pdf.size()));
+        lp_context_options co;
+        lp_context_options_init(&co);
+        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(&co, &ctx) == LP_OK);
+        uint32_t problems = 0;
+        std::vector<uint8_t> px = render(ctx, path, problems);
+        lp_context_destroy(ctx);
+        std::remove(path.c_str());
+        return px;
+    };
+    CHECK(alone(pageOf(with, fonts)) == alone(pageOf(without, fonts)));
+}

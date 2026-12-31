@@ -15,6 +15,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <atomic>
 #include <condition_variable>
@@ -36,6 +37,8 @@ constexpr size_t kAutoMin = size_t(32) << 20;  // compressed size from which fla
 // inside one long block (or a run of fixed-code blocks, which have no header to find) there is nothing to find,
 // and the joining thread would otherwise wait for the whole chunk to be searched before decoding it itself.
 constexpr size_t kSearchMax = size_t(256) << 10;
+// Bytes that may follow the final block of a stream: its checksum, and some to spare.
+constexpr size_t kFinalTail = 64;
 
 // ---- chunk decoder ---------------------------------------------------------------------------------------------
 struct Decoder {
@@ -199,11 +202,13 @@ struct Decoder {
         const uint32_t len = b.take(16), nlen = b.take(16);
         if (len != (~nlen & 0xffff)) return false;
         if (o + len > cap) return false;
-        for (uint32_t k = 0; k < len; ++k) {
-            if (b.cnt < 8) b.refill();
-            out[o++] = uint16_t(b.take(8));
-        }
-        return !b.over();
+        if (b.over() || b.pos() / 8 + len > b.n) return false;
+        uint32_t k = 0;
+        for (; b.cnt >= 8 && k < len; ++k) out[o++] = uint16_t(b.take(8));  // bytes already in the bit buffer
+        const uint8_t* p = b.base + b.pos() / 8;
+        for (uint32_t r = k; r < len; ++r) out[o++] = p[r - k];
+        b = Bits(b.base, b.n, (uint64_t(p - b.base) + (len - k)) * 8);
+        return true;
     }
 
     // Decodes blocks from 'start' until the first block boundary at or past 'stop', or the final block.
@@ -246,13 +251,17 @@ inline bool maybeDynamic(const uint8_t* in, size_t n, uint64_t bit) {
     if (((v >> 1) & 3) != 2) return false;                            // BTYPE
     if (((v >> 3) & 31) > 29 || ((v >> 8) & 31) > 29) return false;  // HLIT, HDIST
     const int ncode = int((v >> 13) & 15) + 4;
-    int kraft = 0;
-    for (int i = 0; i < ncode; ++i) {
-        const int off = 17 + 3 * i;
-        const uint64_t w = off + 3 <= 64 ? v >> off : off >= 64 ? v2 >> (off - 64) : (v >> off) | (v2 << (64 - off));
-        const int l = int(w & 7);
-        if (l) kraft += 128 >> l;
-    }
+    // The code lengths' lengths, 3 bits each from bit 17 (57 bits at most), four at a time.
+    static const auto kraft4 = [] {
+        std::array<uint16_t, 4096> t{};
+        for (int x = 0; x < 4096; ++x)
+            for (int k = 0; k < 4; ++k)
+                if (const int l = (x >> (3 * k)) & 7) t[size_t(x)] = uint16_t(t[size_t(x)] + (128 >> l));
+        return t;
+    }();
+    const uint64_t w = ((v >> 17) | (v2 << 47)) & ((uint64_t(1) << (3 * ncode)) - 1);
+    const int kraft = kraft4[w & 4095] + kraft4[(w >> 12) & 4095] + kraft4[(w >> 24) & 4095] +
+                      kraft4[(w >> 36) & 4095] + kraft4[(w >> 48) & 4095];
     return kraft == 128;
 }
 
@@ -286,6 +295,26 @@ inline uint64_t storedCandidates(const uint8_t* in, size_t p) {
             }
     }
     return m;
+}
+
+// For a stored block guessed at 'bit' (its LEN and NLEN agree): whether what follows its data can be a block
+// header (unless it is the final block): not the reserved type, and a stored one with its own LEN and NLEN.
+// Checked before its data is read, which costs up to 64 KB for each such guess; most of them are bytes of data
+// that happen to agree.
+inline bool storedFollowed(const uint8_t* in, size_t n, uint64_t bit) {
+    if ((in[bit >> 3] >> (bit & 7)) & 1) return true;  // final: nothing follows but the checksum
+    const size_t q = size_t(bit >> 3) + 1;  // LEN, NLEN: the four bytes after the header's byte
+    if (q + 4 > n) return true;
+    const size_t len = size_t(in[q]) | size_t(in[q + 1]) << 8;
+    const size_t next = q + 4 + len;  // the next header, byte aligned
+    if (next + 5 > n) return true;    // near the end: left to the decoder
+    const uint8_t h = in[next];
+    const unsigned type = (h >> 1) & 3;
+    if (type == 3) return false;
+    if (type == 0)
+        return (uint32_t(in[next + 1]) | uint32_t(in[next + 2]) << 8) ==
+               (~(uint32_t(in[next + 3]) | uint32_t(in[next + 4]) << 8) & 0xffff);
+    return true;
 }
 
 // Whether a stored block found at 'found' is the one whose header the stream has at 'at': the same byte, BTYPE 00
@@ -348,6 +377,7 @@ void resolve(const uint16_t* sym, size_t len, const uint8_t* prev, uint8_t* out)
 }  // namespace
 
 std::atomic<uint64_t> g_flateZlibRuns{0};
+std::atomic<uint64_t> g_flateRedone{0};
 
 bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::vector<uint8_t>&&)>& onBuffer,
                    size_t chunk, int threads, const std::function<void(size_t)>& consumed) {
@@ -398,6 +428,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
         if (startOf[k] == e) return;  // started there (and, if it failed from there, zlib takes it)
         if (state[k] == 1 && storedAt[k] && storedSame(in, e, startOf[k])) return;
         fixing[k] = 1;
+        g_flateRedone.fetch_add(1, std::memory_order_relaxed);
         fixups.emplace_back(k, e);
     };
     auto publish = [&](size_t i, ChunkP c, bool fix) {  // under the lock
@@ -473,9 +504,12 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(std::ve
                 c->ok = dec.run(in, n, 0, stopBit, false, c->end, c->final);
             } else {
                 auto tryAt = [&](uint64_t b, bool stored) {  // false: stop asked
-                    if (!stored && !maybeDynamic(in, n, b)) return true;
+                    if (stored ? !storedFollowed(in, n, b) : !maybeDynamic(in, n, b)) return true;
                     if (stop.load(std::memory_order_relaxed)) return false;
-                    if (dec.run(in, n, b, stopBit, !stored, c->end, c->final)) {
+                    // A final block far before the end of the data is no place the stream has reached from a
+                    // real start: such guesses (a stored header in the data, marked final) ended the search early.
+                    if (dec.run(in, n, b, stopBit, !stored, c->end, c->final) &&
+                        (!c->final || uint64_t(n) * 8 - c->end <= kFinalTail * 8)) {
                         c->ok = true;
                         c->start = b;
                         c->stored = stored;

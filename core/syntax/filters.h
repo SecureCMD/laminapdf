@@ -89,6 +89,9 @@ size_t inflateSerial(const uint8_t* in, size_t n, size_t skip, size_t piece,
 extern int g_inflateSerial;
 // How many times flateParallel has handed a stretch to zlib because no thread had decoded it (for tests).
 extern std::atomic<uint64_t> g_flateZlibRuns;
+// How many chunks flateParallel has decoded again from where the one before ends, their own start being wrong or
+// none found (for tests).
+extern std::atomic<uint64_t> g_flateRedone;
 // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
 // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
 // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread

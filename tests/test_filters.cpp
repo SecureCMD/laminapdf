@@ -449,6 +449,25 @@ TEST_CASE("filters: streams of fixed-code blocks are decoded by our own decoders
     CHECK_MSG(g_flateZlibRuns.load() - before <= 2, std::to_string(g_flateZlibRuns.load() - before));
 }
 
+TEST_CASE("filters: a guessed start that ends in a final block far from the end is not taken") {
+    // Data stored as it is, with bytes here and there that read as an empty stored block marked final (header bit
+    // 5 set, the type bits after it clear, LEN 0 and NLEN 0xffff). Taken as the start of a chunk, such a guess
+    // "decoded" at once to the end of the stream, the join refused it, and the chunk was decoded again from where
+    // the one before ends. A final block far before the end of the data is no start: the search goes on to the
+    // real one.
+    std::vector<uint8_t> data(3 << 20);
+    uint32_t r = 9;
+    for (auto& b : data) b = uint8_t((r = r * 1664525u + 1013904223u) >> 24);
+    const uint8_t fake[] = {0x20, 0x00, 0x00, 0xff, 0xff};
+    for (size_t at = 1000; at + sizeof fake < data.size(); at += 5000) memcpy(data.data() + at, fake, sizeof fake);
+    const auto z = deflateWith(data, 0, Z_DEFAULT_STRATEGY, 0, 0);
+    const uint64_t zlib = g_flateZlibRuns.load(), redone = g_flateRedone.load();
+    CHECK(parallelMatches(z, 200000, 4));
+    const size_t chunks = (z.size() + 199999) / 200000;
+    CHECK_MSG(g_flateRedone.load() - redone <= chunks / 4, std::to_string(g_flateRedone.load() - redone));
+    CHECK(g_flateZlibRuns.load() - zlib <= chunks / 4);
+}
+
 TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {
     uint32_t r = 3;
     auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };

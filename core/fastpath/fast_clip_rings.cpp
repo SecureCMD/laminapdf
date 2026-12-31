@@ -23,98 +23,159 @@ inline double dot(V2 a, V2 b) { return a.x * b.x + a.y * b.y; }
 inline V2 half(V2 a, V2 b) { return {(a.x + b.x) * 0.5, (a.y + b.y) * 0.5}; }
 bool finite(V2 p) { return std::isfinite(p.x) && std::isfinite(p.y); }
 
-double segDist(V2 o, V2 a, V2 b) {
-    const V2 ab = b - a;
-    const double l = dot(ab, ab);
-    const double t = l > 0 ? std::clamp(dot(o - a, ab) / l, 0.0, 1.0) : 0.0;
-    const V2 q = a + ab * t - o;
-    return std::sqrt(dot(q, q));
-}
-
 // One piece of an outline: a line (b == a, c == d) or a cubic curve.
 struct Curve {
     V2 a, b, c, d;
 };
 
-constexpr int kSectors = 128;     // angular sectors around the point
-constexpr int kGroupSectors = 4;  // settled together, apart from the other groups (on any thread)
-constexpr int kGroups = kSectors / kGroupSectors;
+constexpr int kSectors = 64;  // angular sectors around the point, each settled on its own (on any thread)
+constexpr int kOctant = kSectors / 8;
+constexpr double kRingsTolerance = 1.0 / 64;  // flatness of the chords, in device pixels
 
-int sectorAt(V2 v) {  // v relative to the point
-    const int s = int((std::atan2(v.y, v.x) + M_PI) * (kSectors / (2 * M_PI)));
-    return std::clamp(s, 0, kSectors - 1);
+// tan(k pi / (4 kOctant)), k = 1..kOctant - 1: the sector boundaries within an octant.
+struct OctantSplits {
+    double t[kOctant - 1];
+    OctantSplits() {
+        for (int k = 1; k < kOctant; ++k) t[k - 1] = std::tan(k * M_PI / (4 * kOctant));
+    }
+};
+const OctantSplits kSplits;
+
+// v relative to the point; sector s spans angles [-pi + 2 pi s / kSectors, -pi + 2 pi (s + 1) / kSectors).
+int sectorAt(V2 v) {
+    static_assert(kSectors % 8 == 0 && kSectors >= 16, "whole sectors to an octant");
+    const double ax = std::abs(v.x), ay = std::abs(v.y);
+    const bool flat = ax >= ay;
+    const double t = flat ? (ax > 0 ? ay / ax : 0) : ax / ay;
+    const int k = int(std::upper_bound(kSplits.t, kSplits.t + kOctant - 1, t) - kSplits.t);  // in sectors
+    const double a = flat ? k + 0.5 : 2 * kOctant - 0.5 - k;  // the angle in the first quadrant, mid-sector
+    const double half = 4 * kOctant;                           // half a turn
+    const double th = v.x >= 0 ? (v.y >= 0 ? a : -a) : (v.y >= 0 ? half - a : a - half);
+    return std::clamp(int(th + half), 0, kSectors - 1);
 }
-// Whether a curve turns one way around o by less than half a turn (its control points do).
+V2 rayOf(int s) {
+    const double t = -M_PI + 2 * M_PI * (s % kSectors) / kSectors;
+    return {std::cos(t), std::sin(t)};
+}
+// Whether a curve turns one way around o by less than half a turn (its control points do): then so does every
+// piece of it, and the rays from o through its ends bound it.
 bool oneWay(V2 o, const Curve& k) {
     const V2 a = k.a - o, b = k.b - o, c = k.c - o, d = k.d - o;
-    return cross(a, b) >= 0 && cross(b, c) >= 0 && cross(c, d) >= 0 && cross(a, c) >= 0 && cross(b, d) >= 0 &&
-           cross(a, d) > 0;
+    // within rounding of the points' own size: a control point on its end point, or on the chord
+    auto ahead = [](V2 u, V2 v) { return cross(u, v) >= -1e-12 * (dot(u, u) + dot(v, v)); };
+    return ahead(a, b) && ahead(b, c) && ahead(c, d) && ahead(a, c) && ahead(b, d) && cross(a, d) > 0;
 }
 
 }  // namespace
 
-// Settles a run in one group of sectors [g0, g1): the front there, and the pieces cut away so far.
-class RingSettler {
+// Settles a run in one sector: its front (a polyline from the sector's first ray to its last, by angle), and the
+// pieces cut away from it so far.
+class Wedge {
 public:
     struct Piece {
         float x0, y0, x1, y1;
         uint32_t cin, cout;
     };
-    RingSettler(std::vector<Piece>& out, V2 o, int w, int h, double tol, int64_t budget, int g0, int g1)
-        : out_(out), o_(o), w_(w), h_(h), tol_(tol), budget_(budget), g0_(g0), g1_(g1),
-          zero_(g0 <= kSectors / 2 && kSectors / 2 < g1) {
-        for (int s = 0; s <= kSectors; ++s) {
-            const double t = -M_PI + 2 * M_PI * s / kSectors;
-            ray_[s] = {std::cos(t), std::sin(t)};
-        }
-        ray_[kSectors] = ray_[0];
+    Wedge(std::vector<Piece>& out, V2 o, int w, int h, double tol, int64_t budget, int s)
+        : out_(out), o_(o), w_(w), h_(h), tol_(tol), budget_(budget), s_(s), r0_(rayOf(s)), r1_(rayOf(s + 1)) {
+        f_.push_back({rectHit(r0_), 0});
         const V2 corner[4] = {{0, 0}, {double(w), 0}, {double(w), double(h)}, {0, double(h)}};
-        for (int s = g0; s < g1; ++s) {
-            auto& f = sec_[s].f;
-            f.push_back({rectHit(ray_[s]), 0});
-            V2 in[4];
-            int nin = 0;
-            for (const V2& c : corner)
-                if (cross(ray_[s], c - o_) > 0 && cross(c - o_, ray_[s + 1]) > 0) in[nin++] = c;
-            std::sort(in, in + nin, [&](V2 a, V2 b) { return cross(a - o_, b - o_) > 0; });
-            for (int k = 0; k < nin; ++k) f.push_back({in[k], 0});
-            f.push_back({rectHit(ray_[s + 1]), 0});
-            sec_[s].rmax = 0;
-            for (const Node& n : f) sec_[s].rmax = std::max(sec_[s].rmax, dist(n.p));
-        }
+        V2 in[4];
+        int nin = 0;
+        for (const V2& c : corner)
+            if (cross(r0_, c - o_) > 0 && cross(c - o_, r1_) > 0) in[nin++] = c;
+        std::sort(in, in + nin, [&](V2 a, V2 b) { return cross(a - o_, b - o_) > 0; });
+        for (int k = 0; k < nin; ++k) f_.push_back({in[k], 0});
+        f_.push_back({rectHit(r1_), 0});
+        support();
     }
 
     void fill(uint32_t colour) { cur_ = colour; }
 
-    // A clip whose outline is the closed sequence of curves, the angle around o increasing along it; span[k]:
-    // the sectors curve k reaches (first, last), or first < 0 if it does not turn one way around o. False: it
-    // does not fit (the run gives up).
-    bool clip(const std::vector<Curve>& outline, const int16_t* span) {
-        pts_.clear();
-        ok_.clear();
-        turns_ = 0;
-        pts_.push_back(outline[0].a);
-        for (size_t k = 0; k < outline.size(); ++k) {
-            const Curve& c = outline[k];
-            if (span[2 * k] >= 0 && !meets(span[2 * k], span[2 * k + 1])) {  // another group's
-                add(c.d, false);
+    // A clip: n curves (8 floats each, the angle around o increasing along them, each turning one way by less
+    // than half a turn); first[s]: the curve that crosses into sector s. False: the run gives up.
+    bool clip(const float* cv, uint32_t n, const uint16_t* first) {
+        if (++work_ > budget_) return fail("work budget");
+        const int nc = int(n);
+        const int fa = first[s_], fb = first[(s_ + 1) % kSectors];
+        const int cnt = std::min(nc, (fb - fa + nc) % nc + 3);  // one more each side: sectors found by angle
+        const int k0 = (fa - 1 + nc) % nc;
+        in_.clear();
+        bool beyond = true;
+        for (int t = 0; t < cnt; ++t) {
+            const float* q = cv + 8 * size_t((k0 + t) % nc);
+            const Curve c{{q[0], q[1]}, {q[2], q[3]}, {q[4], q[5]}, {q[6], q[7]}};
+            if (!(cross(r0_, c.d - o_) > 0 && cross(r1_, c.a - o_) < 0)) {  // not in the sector
+                if (!in_.empty()) break;
                 continue;
             }
-            if (!piece(c.a, c.b, c.c, c.d, 0)) return fail(why_ ? why_ : "outline");
+            in_.push_back(c);
+            beyond = beyond && past(c);
         }
-        // One turn around o: the pieces, each turning one way by less than half a turn, cross the ray to the
-        // right of o once. That ray lies in one group, which counts.
-        if (zero_ && turns_ != 1) return fail("not one turn around the point");
-        pts_.pop_back();  // the last point is the first one
-        return merge();
+        if (in_.empty()) return fail("outline misses a sector");
+        if (beyond) return true;
+        if (!flatten()) return false;
+        const size_t m = chain_.size();
+        if (m < 2 || !(cross(r0_, chain_[0] - o_) <= 0 && cross(r0_, chain_[1] - o_) > 0) ||
+            !(cross(r1_, chain_[m - 2] - o_) < 0 && cross(r1_, chain_[m - 1] - o_) >= 0))
+            return fail("outline out of order in a sector");
+        chain_[0] = onRay(chain_[0], chain_[1], r0_);
+        chain_[m - 1] = onRay(chain_[m - 2], chain_[m - 1], r1_);
+        bool near = false;
+        for (const V2& p : chain_) near = near || dot(nrm_, p - o_) <= limit_;
+        if (!near) return true;
+        if (merge()) support();
+        return work_ <= budget_ || fail("work budget");
+    }
+
+    // The curves as chords flat to tol_, from the last point before the first ray to the first after the last.
+    bool flatten() {
+    chain_.clear();
+    for (const Curve& c : in_) {
+        const double m = std::sqrt(std::max(dot(c.a - c.b * 2 + c.c, c.a - c.b * 2 + c.c),
+                                            dot(c.b - c.c * 2 + c.d, c.b - c.c * 2 + c.d)));
+        const double want = std::ceil(std::sqrt(0.75 * m / tol_));  // chord error <= h^2 / 8 * max |B''|
+        if (!(want <= 65536)) return fail("curve too long");
+        const int np = std::max(1, int(want));
+        const V2 b1 = (c.b - c.a) * 3, c1 = (c.c - c.b) * 3 - b1, d1 = c.d - c.a - b1 - c1;
+        auto at = [&](int i) {
+            if (i == 0) return c.a;
+            if (i == np) return c.d;
+            const double t = double(i) / np;
+            return c.a + (b1 + (c1 + d1 * t) * t) * t;
+        };
+        int lo = 0, hi = np;
+        if (cross(r0_, c.a - o_) < 0) {  // the last point at or before the first ray
+            int l = 0, u = np;
+            while (u - l > 1) {
+                const int mid = (l + u) / 2;
+                if (cross(r0_, at(mid) - o_) > 0) u = mid;
+                else l = mid;
+            }
+            lo = l;
+        }
+        if (cross(r1_, c.d - o_) > 0) {  // the first point at or after the last ray
+            int l = lo, u = np;
+            while (u - l > 1) {
+                const int mid = (l + u) / 2;
+                if (cross(r1_, at(mid) - o_) >= 0) u = mid;
+                else l = mid;
+            }
+            hi = u;
+        }
+        for (int i = lo; i <= hi; ++i) {
+            const V2 p = at(i);
+            if (i == 0 && !chain_.empty() && chain_.back().x == p.x && chain_.back().y == p.y) continue;
+            chain_.push_back(p);
+        }
+        work_ += hi - lo + 1;
+    }
+        return true;
     }
 
     // The pieces left at the end hold the last colour inside.
     void finish() {
-        for (int s = g0_; s < g1_; ++s) {
-            const auto& f = sec_[s].f;
-            for (size_t k = 0; k + 1 < f.size(); ++k) cut(f[k].p, f[k + 1].p, f[k].col);
-        }
+        for (size_t k = 0; k + 1 < f_.size(); ++k) cut(f_[k].p, f_[k + 1].p, f_[k].col);
     }
 
     int64_t work() const { return work_; }
@@ -125,20 +186,11 @@ private:
         V2 p;
         uint32_t col;  // the colour beyond the piece from this point to the next
     };
-    struct Sector {
-        std::vector<Node> f;  // from ray s to ray s + 1, by angle
-        double rmax = 0;      // the farthest point of the front in it
-    };
 
     bool fail(const char* why) {
         why_ = why;
         return false;
     }
-    double dist(V2 p) const { return std::sqrt(dot(p - o_, p - o_)); }
-    static int sectorOf(V2 v) { return sectorAt(v); }
-    bool mine(int s) const { return s >= g0_ && s < g1_; }
-    // Whether sectors s0, s0 + 1, ..., s1 (going round) meet the group.
-    bool meets(int s0, int s1) const { return s0 <= s1 ? s0 < g1_ && s1 >= g0_ : s0 < g1_ || s1 >= g0_; }
     V2 rectHit(V2 r) const {
         double t = INFINITY;
         if (r.x > 1e-15) t = std::min(t, (w_ - o_.x) / r.x);
@@ -147,7 +199,7 @@ private:
         if (r.y < -1e-15) t = std::min(t, -o_.y / r.y);
         return o_ + r * t;
     }
-    // Where the line through u and v meets the ray from o through direction dir.
+    // Where the line through u and v meets the ray from o along dir.
     V2 onRay(V2 u, V2 v, V2 dir) const {
         const V2 e = v - u;
         const double den = cross(dir, e);
@@ -161,6 +213,32 @@ private:
         if (std::abs(den) < 1e-300) return g0;
         return g0 + e * std::clamp(cross(h0 - g0, f) / den, 0.0, 1.0);
     }
+    // A line beyond the whole front, seen from o: points farther out than it along both rays are beyond it.
+    void support() {
+        const V2 e = f_.back().p - f_.front().p;
+        nrm_ = {e.y, -e.x};  // away from o
+        double lim = 0;
+        for (const Node& k : f_) lim = std::max(lim, dot(nrm_, k.p - o_));
+        limit_ = lim * (1 + 1e-12) + 1e-12;
+        if (!(dot(nrm_, r0_) > 0 && dot(nrm_, r1_) > 0 && lim > 0)) limit_ = INFINITY;  // no such line: test it all
+    }
+    // Whether the part of curve c in the sector lies beyond that line. A curve bowing away from o lies beyond its
+    // chord on every ray, so the chord's part in the sector will do, or else those of its halves (which bow
+    // away too), a few times over; any other curve by its control points.
+    bool past(const Curve& c, int depth = 4) const {
+        const V2 a = c.a - o_, b = c.b - o_, cc = c.c - o_, d = c.d - o_, ch = d - a;
+        if (cross(ch, b - a) <= 0 && cross(ch, cc - a) <= 0) {
+            const V2 pa = cross(r0_, a) >= 0 ? a : onRay(c.a, c.d, r0_) - o_;
+            const V2 pd = cross(r1_, d) <= 0 ? d : onRay(c.a, c.d, r1_) - o_;
+            if (dot(nrm_, pa) > limit_ && dot(nrm_, pd) > limit_) return true;
+            if (depth == 0 || (c.b.x == c.a.x && c.b.y == c.a.y && c.c.x == c.d.x && c.c.y == c.d.y)) return false;  // a line
+            const V2 q01 = half(c.a, c.b), q12 = half(c.b, c.c), q23 = half(c.c, c.d);
+            const V2 q012 = half(q01, q12), q123 = half(q12, q23), m = half(q012, q123);
+            const bool inL = cross(r0_, m - o_) > 0, inR = cross(r1_, m - o_) < 0;  // the halves that meet the sector
+            return (!inL || past({c.a, q01, q012, m}, depth - 1)) && (!inR || past({m, q123, q23, c.d}, depth - 1));
+        }
+        return dot(nrm_, a) > limit_ && dot(nrm_, b) > limit_ && dot(nrm_, cc) > limit_ && dot(nrm_, d) > limit_;
+    }
 
     // A piece of the front cut away: colour difference integrated once.
     void cut(V2 a, V2 b, uint32_t beyond) {
@@ -168,201 +246,38 @@ private:
         out_.push_back({float(a.x), float(a.y), float(b.x), float(b.y), cur_, beyond});
     }
 
-    // ---- an outline into pieces that either may cut the front (leaves, flat to tol_) or lie beyond it ----
-    void add(V2 p, bool leaf) {
-        const V2 a = pts_.back() - o_, b = p - o_;
-        if (a.y < 0 && b.y >= 0 && a.x + (b.x - a.x) * (-a.y / (b.y - a.y)) > 0) ++turns_;
-        pts_.push_back(p);
-        ok_.push_back(leaf);
-    }
-    bool piece(V2 p0, V2 p1, V2 p2, V2 p3, int depth) {
-        if (++work_ > budget_) return fail("work budget");
-        if (!finite(p0) || !finite(p1) || !finite(p2) || !finite(p3)) return fail("not finite");
-        const V2 a = p0 - o_, b = p1 - o_, c = p2 - o_, d = p3 - o_;
-        const double c03 = cross(a, d);
-        // The control points turn one way around o, by less than half a turn: so does the curve (it crosses
-        // each ray from o at most as often as they do).
-        const bool mono = cross(a, b) >= 0 && cross(b, c) >= 0 && cross(c, d) >= 0 && cross(a, c) >= 0 &&
-                          cross(b, d) >= 0 && c03 > 0;
-        int s0 = 0, s1 = 0;
-        if (mono) {
-            s0 = sectorOf(a), s1 = sectorOf(d);
-            if (!meets(s0, s1)) {  // another group's
-                add(p3, false);
-                return true;
-            }
-        }
-        const V2 e = p3 - p0;
-        const double len = std::sqrt(dot(e, e));
-        const double q1 = len > 1e-12 ? cross(e, p1 - p0) / len : 0, q2 = len > 1e-12 ? cross(e, p2 - p0) / len : 0;
-        const double dev = len > 1e-12 ? std::max(std::abs(q1), std::abs(q2))
-                                       : std::max(std::sqrt(dot(p1 - p0, p1 - p0)), std::sqrt(dot(p2 - p0, p2 - p0)));
-        if (mono && beyond(p0, p3, std::max({0.0, q1, q2}), dev, len, s0, s1)) {
-            add(p3, false);
-            return true;
-        }
-        if (dev <= tol_) {
-            if (!(c03 > 0)) {
-                if (len < 1e-9) return true;  // a point
-                return fail("outline turns back around the point");
-            }
-            add(p3, true);
-            return true;
-        }
-        if (depth >= 48) return fail("curve too fine");
-        const V2 q01 = half(p0, p1), q12 = half(p1, p2), q23 = half(p2, p3);
-        const V2 q012 = half(q01, q12), q123 = half(q12, q23), m = half(q012, q123);
-        return piece(p0, q01, q012, m, depth + 1) && piece(m, q123, q23, p3, depth + 1);
-    }
-    // Whether a curve turning one way around o (sectors s0..s1) lies beyond the front in this group: its
-    // control points' hull does, as seen first from the farthest the front comes in those sectors, then from the
-    // front itself in its angular range, against the curve's chord moved in by how far the control points lie
-    // inside it (inner).
-    bool beyond(V2 p0, V2 p3, double inner, double dev, double len, int s0, int s1) {
-        // The sectors of the curve in the group, going round from the first.
-        int a = s0, b = s1;
-        if (!mine(a)) a = g0_;
-        if (!mine(b)) b = g1_ - 1;
-        const double lo = segDist(o_, p0, p3) - dev;  // the control points' hull lies within dev of the chord
-        double far = 0;
-        for (int s = a;; s = (s + 1) % kSectors) {
-            far = std::max(far, sec_[s].rmax);
-            if (s == b) break;
-        }
-        if (lo > far + 1e-9) return true;
-        if (len < 1e-12) return false;
-        // The front between the rays through p0 and p3: inside the chord's half-plane, moved in by inner.
-        const V2 e = p3 - p0;
-        const double need = (inner + 1e-9) * len;
-        auto inside = [&](V2 f) { return cross(e, f - p0) > need; };
-        for (int s = a;; s = (s + 1) % kSectors) {
-            const auto& f = sec_[s].f;
-            const size_t m = f.size() - 1;
-            size_t i = 0, j = m - 1;
-            const bool first = s == s0, last = s == s1;
-            if (first) i = before(f, p0 - o_, true);
-            if (last) j = before(f, p3 - o_, false);
-            if (first && !inside(onRay(f[i].p, f[i + 1].p, p0 - o_))) return false;
-            if (last && !inside(onRay(f[j].p, f[j + 1].p, p3 - o_))) return false;
-            const size_t from = first ? i + 1 : 0, to = last ? j : m;
-            for (size_t k = from; k <= to && k <= m; ++k) {
-                ++work_;
-                if (!inside(f[k].p)) return false;
-            }
-            if (s == b) break;
-        }
-        return true;
-    }
-    // The piece of f (k, k + 1) that holds the angle of v: the last point at or before it (atOrBefore), or
-    // strictly before it.
-    size_t before(const std::vector<Node>& f, V2 v, bool atOrBefore) const {
-        const size_t m = f.size() - 1;
-        size_t lo = 1, hi = m;  // first point after v in [1, m)
-        while (lo < hi) {
-            const size_t mid = (lo + hi) / 2;
-            const double c = cross(f[mid].p - o_, v);
-            if (atOrBefore ? c >= 0 : c > 0) lo = mid + 1;
-            else hi = mid;
-        }
-        return lo - 1;
-    }
-
-    // ---- the leaves into the front, sector by sector ----
-    struct Q {
-        V2 p;
-        int ray;  // a ray's index, or -1
-        bool ok;  // the piece from here to the next point is a leaf
-    };
-    bool merge() {
-        // Leaves split where they cross a ray between sectors.
-        q_.clear();
-        const size_t n = pts_.size();
-        for (size_t k = 0; k < n; ++k) {
-            const V2 a = pts_[k], b = pts_[(k + 1) % n];
-            q_.push_back({a, -1, bool(ok_[k])});
-            if (!ok_[k]) continue;
-            const int sa = sectorOf(a - o_), sb = sectorOf(b - o_);
-            for (int s = sa; s != sb;) {
-                s = (s + 1) % kSectors;
-                q_.push_back({onRay(a, b, ray_[s]), s, true});
-            }
-        }
-        // Start where a chain can start: on a ray, or after a piece beyond the front.
-        const size_t m = q_.size();
-        size_t start = m;
-        for (size_t k = 0; k < m && start == m; ++k)
-            if (q_[k].ray >= 0 || !q_[(k + m - 1) % m].ok) start = k;
-        if (start == m) return fail("no place to start");
-        chain_.clear();
-        int rayStart = -1;
-        for (size_t t = 0; t <= m; ++t) {
-            const Q& x = q_[(start + t) % m];
-            if (!chain_.empty()) chain_.push_back(x.p);
-            const bool ends = chain_.size() >= 2 && (x.ray >= 0 || !x.ok || t == m);
-            if (ends) {
-                const int s = rayStart >= 0 ? rayStart % kSectors
-                              : x.ray >= 0  ? (x.ray + kSectors - 1) % kSectors
-                                            : sectorOf(half(chain_[0], chain_[1]) - o_);
-                if (mine(s)) mergeChain(s, rayStart >= 0, x.ray >= 0);
-                chain_.clear();
-                if (work_ > budget_) return fail("work budget");
-            }
-            if (t == m) break;
-            if (x.ok && chain_.empty()) {
-                chain_.push_back(x.p);
-                rayStart = x.ray;
-            }
-            if (!x.ok) chain_.clear(), rayStart = -1;
-        }
-        return work_ <= budget_ || fail("work budget");
-    }
-
-    // Whether the chain h comes nearer than the front g anywhere: at the points of each, against the other's
+    // Whether the chain h comes nearer than the front anywhere: at the points of each, against the other's
     // piece at that angle (between them both are straight). Only then is it merged.
-    // g: the front from its point at the chain's first angle (ga), through f[i0 + 1 .. j0], to its point at the
-    // last angle (gb).
-    bool cuts(V2 ga, V2 gb, const std::vector<Node>& f, size_t i0, size_t j0, const std::vector<V2>& h) const {
-        const size_t hn = h.size() - 1, gn = j0 - i0 + 1;
-        auto gp = [&](size_t k) { return k == 0 ? ga : k == gn ? gb : f[i0 + k].p; };
+    bool cuts(const std::vector<V2>& h) const {
+        const size_t hn = h.size() - 1, gn = f_.size() - 1;
         size_t gi = 0, hj = 0;
-        auto inside = [&](V2 p, V2 u, V2 v) {  // p on o's side of the line u v, by more than tol_
+        auto inside = [&](V2 p, V2 u, V2 v) {  // p on o's side of the line u v
             const V2 e = v - u;
             return cross(e, p - u) > 1e-12 * (1 + dot(e, e));
         };
-        if (inside(h[0], gp(0), gp(1))) return true;
+        if (inside(h[0], f_[0].p, f_[1].p)) return true;
         while (gi < gn && hj < hn) {
-            const V2 g1 = gp(gi + 1);
+            const V2 g1 = f_[gi + 1].p;
             if (cross(g1 - o_, h[hj + 1] - o_) >= 0) {  // a point of the front first
                 const V2 u = h[hj], v = h[hj + 1], e = v - u;
                 if (cross(e, g1 - u) < -1e-12 * (1 + dot(e, e))) return true;  // beyond the chain
                 ++gi;
             } else {
-                if (inside(h[hj + 1], gp(gi), g1)) return true;
+                if (inside(h[hj + 1], f_[gi].p, g1)) return true;
                 ++hj;
             }
         }
         return false;
     }
 
-    // The front of sector s and the chain h (a polyline turning one way, between the rays through its ends):
-    // the nearer of the two at every angle. What the chain cuts away of the front gets its colour difference.
-    void mergeChain(int s, bool startRay, bool endRay) {
-        auto& f = sec_[s].f;
+    // The front and the chain (both from the first ray to the last, by angle): the nearer of the two at every
+    // angle. What the chain cuts away of the front gets its colour difference. True: the front changed.
+    bool merge() {
         const auto& h = chain_;
-        const size_t m = f.size() - 1, hn = h.size() - 1;
-        const V2 a = h.front() - o_, b = h.back() - o_;
-        const size_t i = startRay ? 0 : before(f, a, true);
-        size_t j = endRay ? m - 1 : before(f, b, false);
-        if (j < i) j = i;
-        const Node ga = startRay ? f[0] : Node{onRay(f[i].p, f[i + 1].p, a), f[i].col};
-        const Node gb = endRay ? f[m] : Node{onRay(f[j].p, f[j + 1].p, b), f[j].col};
-        work_ += int64_t(j - i + 1 + hn);
-        if (!cuts(ga.p, gb.p, f, i, j, h)) return;
-        g_.clear();
-        g_.push_back(ga);
-        for (size_t k = i + 1; k <= j; ++k) g_.push_back(f[k]);
-        g_.push_back(gb);
-        const size_t gn = g_.size() - 1;
+        const auto& g = f_;
+        const size_t hn = h.size() - 1, gn = g.size() - 1;
+        work_ += int64_t(gn + hn);
+        if (!cuts(h)) return false;
         auto nearer = [&](V2 gp, V2 hp) {
             const double rg = dot(gp - o_, gp - o_), rh = dot(hp - o_, hp - o_);
             return rh < rg * (1 - 1e-12) - 1e-18;
@@ -376,41 +291,40 @@ private:
             e_.push_back({p, col});
         };
         size_t gi = 0, hj = 0;
-        bool st = nearer(g_[0].p, h[0]), changed = st;
-        V2 from = g_[0].p;  // where the stretch of the front being cut away began
+        bool st = nearer(g[0].p, h[0]);
+        V2 from = g[0].p;  // where the stretch of the front being cut away began
         if (st) emit(h[0], cur_);
-        else emit(g_[0].p, g_[0].col);
+        else emit(g[0].p, g[0].col);
         while (gi < gn || hj < hn) {
             bool takeG, takeH;
             if (gi == gn) takeG = false, takeH = true;
             else if (hj == hn) takeG = true, takeH = false;
             else {
-                const double c = cross(g_[gi + 1].p - o_, h[hj + 1] - o_);
+                const double c = cross(g[gi + 1].p - o_, h[hj + 1] - o_);
                 takeG = c >= 0;
                 takeH = c <= 0;
             }
             const size_t gs = std::min(gi, gn - 1), hs = std::min(hj, hn - 1);
-            const V2 dir = takeG ? g_[gi + 1].p - o_ : h[hj + 1] - o_;
-            const V2 ng = takeG ? g_[gi + 1].p : gi == gn ? g_[gn].p : onRay(g_[gs].p, g_[gs + 1].p, dir);
+            const V2 dir = takeG ? g[gi + 1].p - o_ : h[hj + 1] - o_;
+            const V2 ng = takeG ? g[gi + 1].p : gi == gn ? g[gn].p : onRay(g[gs].p, g[gs + 1].p, dir);
             const V2 nh = takeH ? h[hj + 1] : hj == hn ? h[hn] : onRay(h[hs], h[hs + 1], dir);
             const bool ns = nearer(ng, nh);
             if (ns != st) {
-                const V2 x = meet(g_[gs].p, g_[gs + 1].p, h[hs], h[hs + 1]);
+                const V2 x = meet(g[gs].p, g[gs + 1].p, h[hs], h[hs + 1]);
                 if (st) {
-                    cut(from, x, g_[gs].col);
-                    emit(x, g_[gs].col);
+                    cut(from, x, g[gs].col);
+                    emit(x, g[gs].col);
                 } else {
                     emit(x, cur_);
                     from = x;
-                    changed = true;
                 }
             }
             if (takeG) {
                 if (ns) {
-                    cut(from, ng, g_[gi].col);
+                    cut(from, ng, g[gi].col);
                     from = ng;
                 } else {
-                    emit(ng, g_[gi + 1].col);
+                    emit(ng, g[gi + 1].col);
                 }
                 ++gi;
             }
@@ -420,16 +334,8 @@ private:
             }
             st = ns;
         }
-        if (!changed) return;
-        if (st && !endRay) emit(g_[gn].p, g_[gn].col);
-        nf_.clear();
-        if (!startRay) nf_.insert(nf_.end(), f.begin(), f.begin() + std::ptrdiff_t(i) + 1);
-        nf_.insert(nf_.end(), e_.begin(), e_.end());
-        if (!endRay) nf_.insert(nf_.end(), f.begin() + std::ptrdiff_t(j) + 1, f.end());
-        f.swap(nf_);
-        double r = 0;
-        for (const Node& k : f) r = std::max(r, dist(k.p));
-        sec_[s].rmax = r;
+        f_.swap(e_);
+        return true;
     }
 
     std::vector<Piece>& out_;
@@ -437,17 +343,15 @@ private:
     int w_, h_;
     double tol_;
     int64_t budget_, work_ = 0;
-    int g0_, g1_;
-    bool zero_;  // the group holds the ray to the right of o
+    int s_;
+    V2 r0_, r1_;  // the sector's rays
     uint32_t cur_ = 0;
-    V2 ray_[kSectors + 1];
-    Sector sec_[kSectors];
-    std::vector<V2> pts_, chain_;
-    std::vector<uint8_t> ok_;
-    int turns_ = 0;
+    std::vector<Node> f_, e_;
+    V2 nrm_{0, 0};
+    double limit_ = INFINITY;
+    std::vector<Curve> in_;
+    std::vector<V2> chain_;
     const char* why_ = nullptr;
-    std::vector<Q> q_;
-    std::vector<Node> g_, e_, nf_;
 };
 
 namespace {
@@ -601,105 +505,140 @@ bool ClipRings::build(const PageDL& pd, const DL::Vec<Paint>& paints, const Mat&
         if (run && *run) (*run)(tasks, f);
         else for (int t = 0; t < tasks; ++t) f(t);
     };
-    // The colours, and the outlines in the device (once, for every group).
+    // The colours, and what happens in order: a fill (its colour) or a clip (its index).
     std::unordered_map<uint32_t, uint32_t> colourOf;
     palette_.assign(4, 0.f);
-    const size_t runLen = kEnd - k0;
-    std::vector<uint32_t> colAt(runLen, 0);
-    std::vector<size_t> slot(runLen + 1, 0);
+    std::vector<int32_t> events;
     std::vector<uint32_t> clipAt;
+    events.reserve(kEnd - k0);
     for (size_t i = k0; i < kEnd; ++i) {
         const Cmd& c = d.cmds[i];
-        slot[i - k0 + 1] = slot[i - k0];
         if (c.op == Op::Path) {
             const uint32_t abgr = paints[c.paint].fill | 0xff000000u;
             auto [it, fresh] = colourOf.emplace(abgr, uint32_t(palette_.size() / 4));
             if (fresh)
                 palette_.insert(palette_.end(), {float(abgr & 0xff), float((abgr >> 8) & 0xff), float((abgr >> 16) & 0xff), 1.f});
-            colAt[i - k0] = it->second;
+            events.push_back(-int32_t(it->second) - 1);
         } else if (c.op == Op::ClipPush) {
-            slot[i - k0 + 1] += size_t(c.b) + 1;
+            events.push_back(int32_t(clipAt.size()));
             clipAt.push_back(uint32_t(i));
         }
     }
-    std::vector<float> curves(slot[runLen] * 8);
-    std::vector<int16_t> spans(slot[runLen] * 2);
-    std::vector<uint32_t> ncurves(runLen, 0);
-    std::atomic<bool> bad{false};
+    // The outlines in the device, the angle around o increasing along them, in curves that each turn one way
+    // by less than half a turn; and where each crosses into each sector (one turn: each sector once).
+    struct ClipIx {
+        uint32_t task = 0, off = 0, n = 0;
+        uint16_t first[kSectors];
+    };
+    std::vector<ClipIx> ix(clipAt.size());
     constexpr int kDecodeTasks = 64;
+    std::vector<std::vector<float>> curves(kDecodeTasks);
+    std::vector<const char*> bad(kDecodeTasks, nullptr);
     forEach(kDecodeTasks, [&](int t) {
         PathScratch tps;
-        for (size_t k = clipAt.size() * size_t(t) / kDecodeTasks; k < clipAt.size() * size_t(t + 1) / kDecodeTasks; ++k) {
-            const size_t i = clipAt[k] - k0;
-            float* v = &curves[slot[i] * 8];
-            const size_t nc = outlineOf(d, d.cmds[clipAt[k]], M, tps, v);
-            ncurves[i] = uint32_t(nc);
-            if (!nc) {
-                bad = true;
-                continue;
+        std::vector<float> raw;
+        std::vector<float>& out = curves[size_t(t)];
+        auto at = [&](size_t c, int p) { return V2{raw[8 * c + 2 * size_t(p)], raw[8 * c + 2 * size_t(p) + 1]}; };
+        auto put = [&](const Curve& k) {
+            out.insert(out.end(), {float(k.a.x), float(k.a.y), float(k.b.x), float(k.b.y), float(k.c.x), float(k.c.y),
+                                   float(k.d.x), float(k.d.y)});
+        };
+        // A curve as pieces turning one way (halved a few times at most).
+        std::function<bool(const Curve&, int)> mono = [&](const Curve& k, int depth) {
+            if (k.a.x == k.d.x && k.a.y == k.d.y && k.a.x == k.b.x && k.a.y == k.b.y && k.a.x == k.c.x && k.a.y == k.c.y)
+                return true;  // a point
+            if (oneWay(o, k)) {
+                put(k);
+                return true;
             }
-            // Followed with the angle around o increasing (the control polygon's orientation).
-            auto at = [&](size_t c, int p) { return V2{v[8 * c + 2 * p], v[8 * c + 2 * p + 1]}; };
+            if (depth == 4) return false;
+            const V2 q01 = half(k.a, k.b), q12 = half(k.b, k.c), q23 = half(k.c, k.d);
+            const V2 q012 = half(q01, q12), q123 = half(q12, q23), m = half(q012, q123);
+            return mono({k.a, q01, q012, m}, depth + 1) && mono({m, q123, q23, k.d}, depth + 1);
+        };
+        for (size_t k = clipAt.size() * size_t(t) / kDecodeTasks; k < clipAt.size() * size_t(t + 1) / kDecodeTasks && !bad[size_t(t)]; ++k) {
+            const Cmd& c = d.cmds[clipAt[k]];
+            raw.resize((size_t(c.b) + 1) * 8);
+            const size_t nc = outlineOf(d, c, M, tps, raw.data());
+            if (!nc) {
+                bad[size_t(t)] = "clip not one closed outline";
+                break;
+            }
             double area = 0;
-            for (size_t c = 0; c < nc; ++c)
-                for (int p = 0; p < 3; ++p) area += cross(at(c, p) - o, at(c, p + 1) - o);
+            for (size_t q = 0; q < nc; ++q)
+                for (int p = 0; p < 3; ++p) area += cross(at(q, p) - o, at(q, p + 1) - o);
             if (!(std::abs(area) > 1e-9)) {
-                bad = true;
-                continue;
+                bad[size_t(t)] = "clip of no area";
+                break;
             }
             if (area < 0) {
-                std::reverse(reinterpret_cast<std::array<float, 8>*>(v), reinterpret_cast<std::array<float, 8>*>(v) + nc);
-                for (size_t c = 0; c < nc; ++c) {
-                    float* q = v + 8 * c;
-                    std::swap(q[0], q[6]), std::swap(q[1], q[7]), std::swap(q[2], q[4]), std::swap(q[3], q[5]);
+                std::reverse(reinterpret_cast<std::array<float, 8>*>(raw.data()),
+                             reinterpret_cast<std::array<float, 8>*>(raw.data()) + nc);
+                for (size_t q = 0; q < nc; ++q) {
+                    float* v = raw.data() + 8 * q;
+                    std::swap(v[0], v[6]), std::swap(v[1], v[7]), std::swap(v[2], v[4]), std::swap(v[3], v[5]);
                 }
             }
-            int16_t* sp = &spans[slot[i] * 2];
-            for (size_t c = 0; c < nc; ++c) {
-                const Curve cu{at(c, 0), at(c, 1), at(c, 2), at(c, 3)};
-                const bool one = oneWay(o, cu);
-                sp[2 * c] = int16_t(one ? sectorAt(cu.a - o) : -1);
-                sp[2 * c + 1] = int16_t(one ? sectorAt(cu.d - o) : -1);
+            ClipIx& x = ix[k];
+            x.task = uint32_t(t);
+            x.off = uint32_t(out.size() / 8);
+            for (size_t q = 0; q < nc && !bad[size_t(t)]; ++q)
+                if (!mono({at(q, 0), at(q, 1), at(q, 2), at(q, 3)}, 0)) bad[size_t(t)] = "outline turns back around the point";
+            if (bad[size_t(t)]) break;
+            x.n = uint32_t(out.size() / 8 - x.off);
+            if (x.n < 2 || x.n > 65535) {
+                bad[size_t(t)] = "outline of too few or too many pieces";
+                break;
             }
+            const float* v = &out[size_t(x.off) * 8];
+            int cur = sectorAt(V2{v[0], v[1]} - o), steps = 0;
+            for (uint32_t q = 0; q < x.n && steps <= kSectors; ++q) {
+                const int e = sectorAt(V2{v[8 * q + 6], v[8 * q + 7]} - o);
+                while (cur != e && steps <= kSectors) {
+                    cur = (cur + 1) % kSectors;
+                    x.first[cur] = uint16_t(q);
+                    ++steps;
+                }
+            }
+            if (steps != kSectors) bad[size_t(t)] = "not one turn around the point";
         }
     });
-    if (bad) {
-        declined = "clip not one closed outline with an area";
+    for (const char* b : bad)
+        if (b && !declined) declined = b;
+    if (declined) {
+        const size_t c0 = clips;
+        const char* r = declined;
+        *this = ClipRings();
+        clips = c0, declined = r;
         return false;
     }
-    // The groups of sectors, each through the whole run.
+    // Each sector through the whole run.
     const int64_t budget = int64_t(workScale * (5e7 + 4000.0 * double(nclips)));
-    std::vector<std::vector<RingSettler::Piece>> out(kGroups);
-    std::vector<int64_t> spent(kGroups, 0);
-    std::vector<const char*> why(kGroups, nullptr);
+    std::vector<std::vector<Wedge::Piece>> out(kSectors);
+    std::vector<int64_t> spent(kSectors, 0);
+    std::vector<const char*> why(kSectors, nullptr);
     std::atomic<bool> stop{false};
-    forEach(kGroups, [&](int g) {
-        RingSettler rs(out[size_t(g)], o, w, h, 1.0 / 128, budget / 4, g * kGroupSectors, (g + 1) * kGroupSectors);
-        std::vector<Curve> outline;
-        for (size_t i = k0; i < kEnd && !stop.load(std::memory_order_relaxed); ++i) {
-            const Cmd& c = d.cmds[i];
-            if (c.op == Op::Path) {
-                rs.fill(colAt[i - k0]);
-            } else if (c.op == Op::ClipPush) {
-                const float* v = &curves[slot[i - k0] * 8];
-                outline.resize(ncurves[i - k0]);
-                for (Curve& k : outline) {
-                    k = {{v[0], v[1]}, {v[2], v[3]}, {v[4], v[5]}, {v[6], v[7]}};
-                    v += 8;
-                }
-                if (!rs.clip(outline, &spans[slot[i - k0] * 2])) {
-                    why[size_t(g)] = rs.why();
-                    stop = true;
-                    break;
-                }
+    forEach(kSectors, [&](int s) {
+        Wedge wg(out[size_t(s)], o, w, h, kRingsTolerance, budget / 8, s);
+        for (const int32_t e : events) {
+            if (e < 0) {
+                wg.fill(uint32_t(-e - 1));
+                continue;
+            }
+            const ClipIx& x = ix[size_t(e)];
+            if (stop.load(std::memory_order_relaxed)) break;
+            if (!wg.clip(&curves[x.task][size_t(x.off) * 8], x.n, x.first)) {
+                why[size_t(s)] = wg.why();
+                stop = true;
+                break;
             }
         }
-        if (!why[size_t(g)]) rs.finish();
-        spent[size_t(g)] = rs.work();
+        if (!why[size_t(s)]) wg.finish();
+        spent[size_t(s)] = wg.work();
     });
-    for (int g = 0; g < kGroups; ++g) work += spent[size_t(g)];
-    for (int g = 0; g < kGroups; ++g)
-        if (why[size_t(g)] && !declined) declined = why[size_t(g)];
+    for (int s = 0; s < kSectors; ++s) work += spent[size_t(s)];
+    for (int s = 0; s < kSectors; ++s)
+        if (why[size_t(s)] && !declined) declined = why[size_t(s)];
     if (!declined && work > budget) declined = "work budget";
     if (declined) {
         const size_t c0 = clips;
@@ -714,9 +653,11 @@ bool ClipRings::build(const PageDL& pd, const DL::Vec<Paint>& paints, const Mat&
     pieces_.reserve(total);
     for (auto& v : out) {
         for (const auto& p : v) pieces_.push_back({p.x0, p.y0, p.x1, p.y1, p.cin, p.cout});
-        std::vector<RingSettler::Piece>().swap(v);
+        std::vector<Wedge::Piece>().swap(v);
     }
     pieces = pieces_.size();
+    static std::atomic<uint64_t> builds{0};
+    serial_ = ++builds;
     w_ = w, h_ = h;
     k0_ = uint32_t(k0), kEnd_ = uint32_t(kEnd);
     strips_.assign(size_t((h + kStrip - 1) / kStrip), {});
@@ -826,32 +767,77 @@ void ClipRings::source(int y0, int y1, uint32_t* out, std::vector<float>& acc) c
 void ClipRings::samples(int y, const int* xs, size_t n, uint32_t* out, std::vector<std::array<float, 5>>& cross) const {
     std::fill(out, out + 64 * n, 0u);
     if (y < 0 || y >= h_ || n == 0 || strips_.empty()) return;
-    const std::vector<uint32_t>& list = strips_[size_t(y / kStrip)];
-    for (int k = 0; k < 8; ++k) {
-        // Where the pieces cross this row of samples, with the change of colour across each, left to right.
-        const double sy = y + (k + 0.5) / 8;
-        cross.clear();
-        for (const uint32_t i : list) {
+    // The pieces that reach this row (the strip's pieces sorted into its rows once, on each thread), then each
+    // row of samples among them.
+    struct Edge {
+        float lo, hi, x0, y0, dxdy, d[4];  // its rows; where it crosses y = y0; the change of colour across it
+    };
+    struct Rows {
+        uint64_t build = 0;
+        int strip = -1;
+        std::vector<Edge> row[kStrip];
+    };
+    thread_local Rows cache;
+    thread_local std::vector<double> sum;     // per column: the changes of colour of the crossings in it
+    thread_local std::vector<int32_t> which;  // per column: the wanted pixel there, or -1
+    const int strip = y / kStrip;
+    if (cache.build != serial_ || cache.strip != strip) {
+        cache.build = serial_, cache.strip = strip;
+        for (auto& r : cache.row) r.clear();
+        for (const uint32_t i : strips_[size_t(strip)]) {
             const Piece& p = pieces_[i];
-            if (!(sy >= std::min(p.y0, p.y1) && sy < std::max(p.y0, p.y1))) continue;
-            const double xc = std::clamp(p.x0 + (sy - p.y0) * (double(p.x1) - p.x0) / (double(p.y1) - p.y0), 0.0, double(w_));
+            const float lo = std::min(p.y0, p.y1), hi = std::max(p.y0, p.y1);
             const float sgn = p.y1 > p.y0 ? 1.f : -1.f;
             const float* cin = &palette_[size_t(p.cin) * 4];
             const float* cout = &palette_[size_t(p.cout) * 4];
-            cross.push_back({float(xc), sgn * (cout[0] - cin[0]), sgn * (cout[1] - cin[1]), sgn * (cout[2] - cin[2]),
-                             sgn * (cout[3] - cin[3])});
+            const Edge e{lo, hi, p.x0, p.y0, float((double(p.x1) - p.x0) / (double(p.y1) - p.y0)),
+                         {sgn * (cout[0] - cin[0]), sgn * (cout[1] - cin[1]), sgn * (cout[2] - cin[2]), sgn * (cout[3] - cin[3])}};
+            for (int r = std::max(strip * kStrip, int(std::floor(lo))); r < std::min((strip + 1) * kStrip, h_) && float(r) < hi; ++r)
+                if (hi > float(r) && lo < float(r + 1)) cache.row[r - strip * kStrip].push_back(e);
+        }
+    }
+    const std::vector<Edge>& list = cache.row[y - strip * kStrip];
+    const int xmax = xs[n - 1];
+    sum.resize(size_t(xmax + 1) * 4);
+    which.assign(size_t(xmax + 1), -1);
+    for (size_t q = 0; q < n; ++q) which[size_t(xs[q])] = int32_t(q);
+    for (int k = 0; k < 8; ++k) {
+        // Where the pieces cross this row of samples, with the change of colour across each: summed by column,
+        // and kept one by one in the wanted pixels (cross[i][0]: x; the pixel's index in the order they come).
+        const double sy = y + (k + 0.5) / 8;
+        std::fill(sum.begin(), sum.end(), 0.0);
+        cross.clear();
+        for (const Edge& e : list) {
+            if (!(sy >= e.lo && sy < e.hi)) continue;
+            const double xc = std::clamp(e.x0 + (sy - e.y0) * e.dxdy, 0.0, double(w_));
+            const int col = std::min(int(xc), w_ - 1);
+            if (col > xmax) continue;  // right of every wanted sample
+            const float* d = e.d;
+            if (which[size_t(col)] >= 0) {
+                cross.push_back({float(xc), d[0], d[1], d[2], d[3]});
+                continue;
+            }
+            for (int ch = 0; ch < 4; ++ch) sum[size_t(col) * 4 + size_t(ch)] += d[ch];
         }
         std::stable_sort(cross.begin(), cross.end(), [](const auto& a, const auto& b) { return a[0] < b[0]; });
-        double c4[4] = {0, 0, 0, 0};
+        double run[4] = {0, 0, 0, 0};  // the colour at the left edge of column x
         size_t j = 0;
-        for (size_t q = 0; q < n; ++q)
+        int x = 0;
+        for (size_t q = 0; q < n; ++q) {
+            for (; x < xs[q]; ++x)
+                for (int ch = 0; ch < 4; ++ch) run[ch] += sum[size_t(x) * 4 + size_t(ch)];
+            for (; j < cross.size() && cross[j][0] < float(xs[q]); ++j)  // in an earlier wanted pixel
+                for (int ch = 0; ch < 4; ++ch) run[ch] += cross[j][size_t(ch) + 1];
+            double c4[4] = {run[0], run[1], run[2], run[3]};
+            size_t jj = j;
             for (int c = 0; c < 8; ++c) {
                 const float sx = float(xs[q] + (c + 0.5) / 8);  // a sample at or right of a crossing is beyond it
-                for (; j < cross.size() && cross[j][0] <= sx; ++j)
-                    for (int ch = 0; ch < 4; ++ch) c4[ch] += cross[j][size_t(ch) + 1];
+                for (; jj < cross.size() && cross[jj][0] <= sx; ++jj)
+                    for (int ch = 0; ch < 4; ++ch) c4[ch] += cross[jj][size_t(ch) + 1];
                 out[q * 64 + size_t(8 * k + c)] =
                     c4[3] > 0.5 ? 0xff000000u | q8(float(c4[2])) << 16 | q8(float(c4[1])) << 8 | q8(float(c4[0])) : 0;
             }
+        }
     }
 }
 
@@ -874,3 +860,4 @@ void ClipRings::draw(int y0, int y1, uint32_t* const* rows, std::vector<float>& 
 }
 
 }  // namespace leyenda::fastpath
+

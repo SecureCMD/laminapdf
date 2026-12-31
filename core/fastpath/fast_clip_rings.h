@@ -63,6 +63,7 @@ private:
         uint32_t cin, cout;  // colours inside and beyond (indices into palette_; 0: nothing)
     };
     static constexpr int kStrip = 16;  // rows per strip
+    uint64_t serial_ = 0;              // which build this is (for scratch kept between calls)
     void accumulate(const Piece& p, int r0, int r1, float* acc, size_t stride) const;
     std::vector<Piece> pieces_;
     std::vector<std::vector<uint32_t>> strips_;  // per strip: the pieces that cross its rows

@@ -5,7 +5,7 @@
 //   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]
 //                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]
-//                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--max-pixels N]
+//                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]
 //
 // A page whose bitmap would hold more than --max-pixels pixels (default 2^28, 1 GiB of RGBA; 0: no limit) is not
 // drawn: the tool says so and exits with status 1.
@@ -91,7 +91,7 @@ int usage() {
             "                     [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]\n"
             "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]\n"
             "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n"
-            "                     [--max-pixels N]\n");
+            "                     [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]\n");
     return 2;
 }
 
@@ -133,6 +133,7 @@ static int run(int argc, char** argv) {
         if (a == "--overprint") { overprint = true; continue; }
         if (a == "--system-fonts") { systemFonts = true; continue; }
         if (a == "--strict-jpx") { ropt.strictJpx = true; continue; }
+        if (a == "--no-fast-paths") { ropt.fastPaths = iopt.fastPaths = 0; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
         if (a == "--exact-overlaps") { ropt.exactOverlaps = true; continue; }
         if (a == "--no-glyph-cache") { ropt.glyphCache = nullptr; continue; }
@@ -162,6 +163,7 @@ static int run(int argc, char** argv) {
         else if (a == "--band") ropt.bandH = std::clamp(atoi(v), 4, 4096), ropt.bandPixels = 0;
         else if (a == "--repeat") repeat = std::clamp(atoi(v), 1, 1000);
         else if (a == "--max-pixels") maxPixels = strtoull(v, nullptr, 10);
+        else if (a == "--fast-paths") ropt.fastPaths = iopt.fastPaths = uint32_t(strtoul(v, nullptr, 0));
         else if (a == "--out") out = v;
         else if (a == "--password") password = v;
         else if (a == "--fonts") fontDir = v;

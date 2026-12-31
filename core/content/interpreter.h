@@ -3,6 +3,7 @@
 // Content stream interpreter: executes a page's content streams (and its annotation appearances) into an
 // immutable display list. No rasterization happens here.
 #pragma once
+#include "fastpath/fast_paths.h"
 #include <atomic>
 
 #include "displaylist/display_list.h"
@@ -41,6 +42,7 @@ struct InterpOptions {
     // interpreting thread.
     Progress* progress = nullptr;
     TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
+    uint32_t fastPaths = kFastAll;  // FastPath bits: which fast paths may read what fits them (0: general path only)
 };
 
 // Returns false when opt.cancel stopped it (the display list is then incomplete).

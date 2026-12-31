@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+// Fast paths: each checks a structural pattern and, when the content fits, draws it with its own algorithm;
+// otherwise the general path draws it. On what a fast path accepts its output is the same, byte for byte, as the
+// general path's. These bits turn them on and off, all together or one by one (to compare and to bisect).
+#pragma once
+#include <cstdint>
+
+namespace leyenda {
+
+enum FastPath : uint32_t {
+    kFastClipChain = 1u << 0,      // long chains of nested clips with fills of the whole open area between them
+    kFastDotCloud = 1u << 1,       // runs of zero-length strokes with round caps (dots)
+    kFastCalculator = 1u << 2,     // calculator functions compiled for many points at once
+    kFastLatticeMesh = 1u << 3,    // large lattice-form meshes
+    kFastCrossingPath = 1u << 4,   // single paths with very many self-crossing edges
+    kFastAll = 0xffffffffu,
+};
+
+}  // namespace leyenda

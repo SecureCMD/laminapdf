@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // CPU rasterizer for display lists: band-parallel, signed-area coverage.
 #pragma once
+#include "fastpath/fast_paths.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -53,6 +54,7 @@ struct RasterOptions {
     // own ink instead of merging into a solid area; isolated ones stay 1 px opaque.
     bool thinDensity = false;
     bool strictJpx = false;  // JPX images ignore their Decode array (ImageEntry::strictJpx)
+    uint32_t fastPaths = kFastAll;  // FastPath bits: which fast paths may draw what fits them (0: general path only)
     // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes
     // leave no seam (false: each shape blended on its own by its coverage, a little faster).
     bool sharedEdges = true;

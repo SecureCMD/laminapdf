@@ -187,9 +187,9 @@ inline const Table& fixedLens() {
 inline const Table& fixedDists() {
     static const Table t = [] {
         Table x;
-        uint8_t l[30];
-        std::fill(l, l + 30, 5);
-        x.build(l, 30, 8, Code::Dists);
+        uint8_t l[32];  // as zlib: 32 codes of 5 bits, a complete code; 30 and 31 decode as invalid
+        std::fill(l, l + 32, 5);
+        x.build(l, 32, 8, Code::Dists);
         return x;
     }();
     return t;

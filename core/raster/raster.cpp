@@ -977,6 +977,7 @@ private:
     static constexpr uint32_t kDenseMinVerbs = 4096;
     static constexpr float kDenseCrossings = 4;   // edge crossings per pixel, on average, to sample the union
     static constexpr int kDenseLines = 2;
+    static constexpr float kWideOverlap = 1;  // device length per pixel of a thin stroke's span that makes it dense
     // An edge as the sample lines see it: s0, the first line it crosses in the band (lines numbered from the
     // band's top, kDenseLines per row), n of them; x on its first line in the band's block and the step per
     // line, and 'skip', its lines in the block above the band. Edges between two lines are not kept.
@@ -1763,6 +1764,9 @@ private:
             const int a = std::max(rmin_, 0), z = std::min(rmax_, H_ - 1);
             const double width = std::clamp(capHi_, 0.0, double(W_)) - std::clamp(capLo_, 0.0, double(W_));
             dense = z >= a && capDy_ >= kDenseCrossings * std::max(1.0, width) * double(z - a + 1);
+            // Or, widened to a pixel, its lines would cover the area it spans once over: they would overlap and
+            // their union would lose the ink the lines add up to. At its true width the union is the geometry's.
+            dense = dense || (z >= a && strokeLen_ >= kWideOverlap * std::max(1.0, width) * double(z - a + 1));
         }
         Y0_ = y0; Y1_ = y1; H_ = h; rmin_ = r0; rmax_ = r1;
         capture_ = kNoCapture;

@@ -3601,7 +3601,8 @@ private:
             case K("BMC"): case K("EMC"): case K("BX"): case K("EX"):
                 return true;
             case K("Tr"): return num(0) >= 0 && num(0) < 4;
-            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3);
+            // text that clips is the page thread's: the scan does not follow the clip ET pushes
+            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3) && !(g.tr & 4);
             case K("CS"): case K("cs"): return nops_ > 0 && ops_[0].k == 1 && deviceSpaceName(ops_[0].s);
             case K("SC"): case K("SCN"): return isDeviceCS(g.strokeCS) && !nameOperand();
             case K("sc"): case K("scn"): return isDeviceCS(g.fillCS) && !nameOperand();
@@ -3636,7 +3637,7 @@ private:
             case K("Td"): case K("Tm"): case K("T*"):
                 return true;
             case K("Tj"): case K("TJ"): case K("'"):
-                return !(c.gs.font && c.gs.font->t3);
+                return !(c.gs.font && c.gs.font->t3) && !(c.gs.tr & 4);
             case K("BT"):
                 c.inText = true;
                 return true;

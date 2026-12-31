@@ -506,3 +506,19 @@ TEST_CASE("parallel interpretation: clips above a soft mask come back when the m
                                     "/DeviceGray >>", "0.6 g 0 0 200 280 re f")),
                    "mask-clips");
 }
+
+TEST_CASE("parallel interpretation: text that clips, in a mode set long before it, clips the same") {
+    // The mode is set once per block, before other shapes, so segments may start between it and the text.
+    std::string s;
+    for (int i = 0; i < 60; ++i) {
+        const std::string x = std::to_string((i * 37) % 120), y = std::to_string((i * 53) % 240);
+        const std::string mode = std::to_string(4 + i % 4);
+        s += "q " + mode + " Tr 0.4 0.1 0.7 rg\n";
+        for (int k = 0; k < i % 11; ++k) s += std::to_string((i + k * 31) % 190) + " " + y + " 5 5 re f\n";
+        s += "BT /F2 40 Tf " + x + " " + y + " Td (Clip) Tj ET\n";
+        if (i % 3 == 0) s += "BT /F1 30 Tf 9 TL " + x + " " + y + " Td 1 0 (ab) \" (cd) ' ET\n";
+        for (int k = 0; k < 1 + i % 6; ++k) s += "0.9 0." + std::to_string(k) + " 0.2 rg 0 " + std::to_string(k * 9 + i) + " 200 90 re f\n";
+        s += "Q 0.1 0.8 0.3 rg " + y + " " + x + " 7 7 re f\n";
+    }
+    sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >>"), "text-clips");
+}

@@ -2129,6 +2129,120 @@ TEST_CASE("render: large lattice meshes draw the same with and without their fas
     }
 }
 
+// A chain of nested forms, each placing five turned half-size copies of the one below in groups with the blend
+// modes 'modes' (the fourth under a luminosity soft mask), down to a form that only paints (a star filled with a
+// function shading through a calculator function, and stroked); 'depth' levels. 'variant' breaks the pattern:
+// "stroke" paints in a form that places forms, "clip" clips one with a triangle, "knockout" makes a group knock out.
+static std::string nestedGroupsPdf(const char* const modes[4], int depth, const std::string& variant = "") {
+    auto star = [](double r0, double r1, int n, double turn) {
+        std::string p;
+        for (int i = 0; i < 2 * n; ++i) {
+            const double a = turn + 3.14159265358979 * i / n, r = i % 2 ? r1 : r0;
+            char b[64];
+            snprintf(b, sizeof b, "%.2f %.2f %s ", 500 + r * std::cos(a), 500 + r * std::sin(a), i ? "l" : "m");
+            p += b;
+        }
+        return p + "h";
+    };
+    auto place = [](double s, double deg, double x, double y) {
+        const double a = deg * 3.14159265358979 / 180, c = s * std::cos(a), n = s * std::sin(a);
+        char b[160];
+        snprintf(b, sizeof b, "%.5f %.5f %.5f %.5f %.4f %.4f cm", c, n, -n, c, x - (c * 500 - n * 500), y - (n * 500 + c * 500));
+        return std::string(b);
+    };
+    std::vector<std::string> objs;
+    objs.push_back(streamObj("/FunctionType 4 /Domain [0 1000 0 1000] /Range [0 1 0 1 0 1]",
+                             "{ 2 copy mul 0.0123 mul sin 1 add 2 div 3 1 roll 0.9 mul sin exch 1.3 mul cos add 2 add 4 div dup 1 exch sub }"));
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1000 1000] /Group << /S /Transparency /CS /DeviceGray >> "
+                             "/Resources << /Shading << /M << /ShadingType 3 /ColorSpace /DeviceGray /Coords [500 500 0 500 500 520] "
+                             "/Function << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1.5 >> /Extend [true true] >> >> >>",
+                             "/M sh"));
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1000 1000] /Resources << /Shading << /S << /ShadingType 1 "
+                             "/ColorSpace /DeviceRGB /Domain [0 1000 0 1000] /Function 5 0 R >> >> >>",
+                             "q " + star(480, 200, 7, 0.1) + " W n /S sh Q 0.8 w 0.12 0.05 0.25 RG 1 j " + star(420, 150, 5, 0.4) + " S"));
+    const std::string gs = std::string("/ExtGState << /G0 << /ca 0.75 /BM /") + modes[0] + " >> /G1 << /ca 0.9 /BM /" + modes[1] +
+                           " >> /G2 << /BM /" + modes[2] + " /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >> /G3 << /ca 0.85 /BM /" +
+                           modes[3] + " >> >>";
+    for (int lvl = 1; lvl <= depth; ++lvl) {
+        std::string content = "q /G0 gs " + place(0.5, 2, 250, 250) + " /F Do Q q /G1 gs " + place(0.5, -3, 750, 250) +
+                              " /F Do Q q /G3 gs " + place(0.5, 4, 250, 750) + " /F Do Q q /G0 gs " + place(0.5, -2, 750, 750) +
+                              " /F Do Q q /G2 gs " + place(0.48, 45, 500, 500) + " /F Do Q";
+        std::string group = "/Group << /S /Transparency /I true /CS /DeviceRGB";
+        if (lvl == 3 && variant == "stroke") content += " 0 0 1 RG 5 w 100 100 m 900 900 l S";
+        if (lvl == 3 && variant == "clip") content = "100 100 m 900 100 l 500 900 l h W n " + content;
+        if (lvl == 2 && variant == "knockout") group += " /K true";
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1000 1000] " + group + " >> /Resources << /XObject << /F " +
+                                     std::to_string(6 + lvl) + " 0 R >> " + gs + " >>",
+                                 content));
+    }
+    return onePage("0.9 0.95 1 rg 0 0 100 100 re f q 0.1 0 0 0.1 0 0 cm /F Do Q",
+                   "/XObject << /F " + std::to_string(7 + depth) + " 0 R >>", "/Group << /S /Transparency /CS /DeviceRGB >>", objs);
+}
+
+TEST_CASE("render: nested groups blended point by point draw the same with and without their fast path") {
+    // Leaves of about half a pixel under eight levels of groups: the groups are blended point by point. The fast
+    // path draws the same points by rows, and must give the same bytes for every blend mode, threads and bands,
+    // and also when the textures do not fit the budget.
+    const char* const sets[4][4] = {{"Multiply", "Screen", "Difference", "Luminosity"},
+                                    {"Normal", "Overlay", "Darken", "Lighten"},
+                                    {"ColorDodge", "ColorBurn", "HardLight", "SoftLight"},
+                                    {"Exclusion", "Hue", "Saturation", "Color"}};
+    for (const auto& modes : sets) {
+        const std::string pdf = nestedGroupsPdf(modes, 8);
+        for (size_t budget : {size_t(0), size_t(1) << 20}) {
+            RenderSetup off;
+            off.width = 160;
+            off.fastPaths = 0;
+            off.pointBytes = budget;
+            const Rendered ref = render(pdf, off);
+            const std::string what = std::string(modes[0]) + " budget " + std::to_string(budget);
+            CHECK(ref.ok);
+            RenderSetup lin = off;
+            lin.pointGroups = false;
+            if (budget == 0) CHECK_MSG(render(pdf, lin).px != ref.px, what);  // point by point indeed
+            for (int threads : {1, 4})
+                for (int band : {0, 4, 7, 100}) {
+                    RenderSetup on = off;
+                    on.fastPaths = kFastAll;
+                    on.threads = threads;
+                    on.bandH = band;
+                    // Past the budget with no plan for it, the bands take textures first come first served, so
+                    // the page may differ with the bands and threads: there, fast against general at the same ones.
+                    if (budget && threads > 1) continue;
+                    RenderSetup gen = on;
+                    gen.fastPaths = 0;
+                    const Rendered a = render(pdf, on), g = budget ? render(pdf, gen) : ref;
+                    CHECK_MSG(a.px == g.px, what + " threads " + std::to_string(threads) + " band " + std::to_string(band));
+                    if (budget == 0) CHECK_MSG(a.st.fastPointGroups > 0, what);
+                    RenderSetup only = on;
+                    only.fastPaths = kFastPointQuadrature;
+                    if (threads == 1 && band == 0) CHECK_MSG(render(pdf, only).px == g.px, what);
+                }
+        }
+    }
+}
+
+TEST_CASE("render: nested groups the point-sampled fast path does not take draw the same with it on") {
+    // Near misses: a stroke in a form that places forms, a triangular clip around copies, a knockout group. The
+    // groups above them are not blended point by point (the general path draws them as before), and the fast
+    // path must leave every byte as it was.
+    const char* const modes[4] = {"Multiply", "Screen", "Difference", "Luminosity"};
+    for (const char* variant : {"stroke", "clip", "knockout"}) {
+        const std::string pdf = nestedGroupsPdf(modes, 8, variant);
+        for (int threads : {1, 4})
+            for (int band : {0, 7}) {
+                RenderSetup on, off;
+                on.width = off.width = 160;
+                on.threads = off.threads = threads;
+                on.bandH = off.bandH = band;
+                off.fastPaths = 0;
+                const Rendered a = render(pdf, on), b = render(pdf, off);
+                CHECK(a.ok);
+                CHECK_MSG(a.px == b.px, std::string(variant) + " threads " + std::to_string(threads) + " band " + std::to_string(band));
+            }
+    }
+}
+
 TEST_CASE("render: meshes of many overlapping triangles draw the same with and without their fast path") {
     // 30,000 free triangles (type 4) piled on each other over part of the page, later ones over earlier ones,
     // some tiny, some long and thin across many bands, some outside the page: the last triangle over each pixel

@@ -22,6 +22,7 @@
 #include "fastpath/fast_dot_cloud.h"
 #include "fastpath/fast_paths.h"
 #include "fastpath/fast_needles.h"
+#include "fastpath/fast_point_quadrature.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "gpu/gpu.h"
@@ -6924,6 +6925,12 @@ private:
         ptFail_ = false;
         ptMasks_.clear();
         ptK_ = kPointK;
+        if ((opt_.fastPaths & kFastPointQuadrature) && fastPoints().accepts(dl)) {  // fast path: the same points, by rows
+            if (!pq_->group(dl, M2, gi.blend, gi.alpha, x0, x1, y0, y1, out.data(), mk, W_, Y0_)) return false;
+            st.fastPointGroups++;
+            for (int y = y0; y < y1; ++y) memcpy(rowAt(y) + x0, out.data() + size_t(y - y0) * w, size_t(w) * 4);
+            return true;
+        }
         constexpr int B = kPointTile * kPointK;
         ptW_ = ptH_ = B;
         if (ptBuf_.empty()) ptBuf_.resize(1);
@@ -6967,6 +6974,47 @@ private:
         if (ptFail_) return false;
         for (int y = y0; y < y1; ++y) memcpy(rowAt(y) + x0, out.data() + size_t(y - y0) * w, size_t(w) * 4);
         return true;
+    }
+
+    // Fast path kFastPointQuadrature (core/fastpath/fast_point_quadrature.h): what it takes from this band.
+    struct PqHost {
+        Band& b;
+        using Tex = PtTex;
+        using Mask = PointMask;
+        using Leaf = PointLeaf;
+        static constexpr int kPointK = Band::kPointK, kTile = Band::kPointTile, kListDepth = Band::kListDepth;
+        static constexpr int kBlock = PtTex::kBlock;
+        static constexpr double kDirectSide = Band::kPtDirectSide;
+        const DL& dl(uint32_t i) const { return b.pd_.dls[i]; }
+        bool hidden(const Cmd& c) const { return b.pd_.hidden(c, b.opt_.ocgHidden); }
+        const GroupInfo* groupOf(const Cmd& c) const { return b.groupOf(c); }
+        int pointKind(uint32_t d) { return b.pointKind(d); }
+        bool rectPath(const DL& d, const Cmd& c, float* box) { return b.rectPath(d, c, box); }
+        const PointMask* pointMask(uint32_t sm) { return b.pointMask(sm); }
+        bool contentBox(uint32_t d, float* box) const { return b.contentBox(d, box); }
+        bool planDirect(uint32_t d, double need) { return b.planDirect(d, need); }
+        const PtTex* groupTex(uint32_t d, double need, int depth) { return b.groupTex(d, need, depth); }
+        const uint32_t* texBlock(const PtTex& T, int bx, int by) { return b.texBlock(T, bx, by); }
+        const PointLeaf* pointLeaf(uint32_t d, double devScale) { return b.pointLeaf(d, devScale); }
+        template <int kMode>
+        static void comp(float* d, const float* cs, float a) { Band::compositeT<kMode>(d, cs, a); }
+        static Mat invert(const Mat& m) { return Band::invertMat(m); }
+        static bool validBox(const float* box) { return leyenda::validBox(box); }
+        static void xf(const Mat& m, float x, float y, float& ox, float& oy) {
+            const Pt p = leyenda::xf(m, x, y);
+            ox = p.x;
+            oy = p.y;
+        }
+        static void xfBox(const Mat& m, const float* box, float* out) {
+            const DevBox d = leyenda::xfBox(m, box);
+            out[0] = d.x0; out[1] = d.y0; out[2] = d.x1; out[3] = d.y1;
+        }
+    };
+    PqHost pqHost_{*this};
+    std::unique_ptr<PointQuadrature<PqHost>> pq_;
+    PointQuadrature<PqHost>& fastPoints() {
+        if (!pq_) pq_ = std::make_unique<PointQuadrature<PqHost>>(pqHost_);
+        return *pq_;
     }
 
     // Soft-mask clip: render the mask group into a layer (over the backdrop colour for luminosity
@@ -8476,6 +8524,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         for (auto& s : sts) {
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills;
             st->needleFills += s.needleFills;
+            st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->fastPointGroups += s.fastPointGroups;
             st->dropped |= s.dropped;
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;

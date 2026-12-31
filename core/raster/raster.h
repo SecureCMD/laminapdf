@@ -71,6 +71,10 @@ struct RasterOptions {
     // reference; the output is identical either way).
     bool simd = true;
     int stride = 0;  // pixels per row of the output (0: the viewport width)
+    // With its alpha byte set, the colour (as stored) each band paints its rows with before it draws into them:
+    // the backdrop painted by the threads that draw, a band at a time, instead of all of it beforehand. 0: the
+    // output's pixels are the backdrop as they are.
+    uint32_t background = 0;
     // Checked before each band and each image decode: once set, the call returns early, leaving the output
     // partly drawn, and reports it in RasterStats::cancelled.
     const std::atomic<bool>* cancel = nullptr;

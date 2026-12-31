@@ -8596,11 +8596,18 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;
+        const size_t stride = size_t(opt.stride > 0 ? opt.stride : vp.w);
         for (;;) {
             int k = next.fetch_add(1);
             if (k >= nb) break;
             const int b = order[size_t(k)];
-            if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
+            if (opt.background >> 24)  // the band's backdrop, then (not cancelled) its drawing
+                for (int y = starts[size_t(b)]; y < starts[size_t(b) + 1]; ++y)
+                    std::fill_n(pixels + size_t(y) * stride, vp.w, opt.background);
+            if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) {
+                if (opt.background >> 24) continue;  // every band still gets its backdrop
+                break;
+            }
             band.begin(starts[size_t(b)], starts[size_t(b) + 1]);
             band.runTop(bins[size_t(b)], vp.m);
         }

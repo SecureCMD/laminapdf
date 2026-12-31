@@ -108,6 +108,9 @@ struct RenderSetup {
     size_t page = 0;               // the page drawn
     uint32_t fastPaths = kFastAll; // FastPath bits for interpreter and raster
     uint32_t strict = 0;           // InterpOptions::strict
+    uint32_t paper = 0xffffffffu;  // the backdrop, painted before drawing
+    bool bandPaper = false;        // paper painted by the bands as they draw (RasterOptions::background), over junk
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
@@ -140,8 +143,10 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     vp.m = vp.m.mul(Mat{rs.zoom, 0, 0, rs.zoom, 0, 0});
     r.w = vp.w;
     r.h = vp.h;
-    r.px.assign(size_t(vp.w) * vp.h, 0xffffffffu);
+    r.px.assign(size_t(vp.w) * vp.h, rs.bandPaper ? 0x5a3c1e77u : rs.paper);
     RasterOptions ro;
+    if (rs.bandPaper) ro.background = rs.paper;
+    ro.cancel = rs.cancel;
     ro.threads = rs.threads;
     ro.thinFull = rs.thinFull;
     ro.thinDensity = rs.thinDensity;
@@ -6702,6 +6707,37 @@ std::string mixPage(const std::string& content, const std::string& rest = "", co
     return onePage(content, mixRes(gs, rest), "", extra);
 }
 }  // namespace
+
+TEST_CASE("mixed: a backdrop painted by the bands as they draw is the one painted beforehand") {
+    // Translucent content and a blend mode read the backdrop. Every band paints its own rows before drawing them,
+    // in any band height and number of threads, white or another colour; cancelled, they still paint them.
+    for (uint64_t seed = 31; seed <= 33; ++seed) {
+        MixRng r{seed};
+        const std::string content = ordinary(r, 40) + "q /Mul gs 0 0.6 1 rg 20 15 55 60 re f Q " + ordinary(r, 15);
+        const std::string pdf = mixPage(content, "", {}, "/Mul << /BM /Multiply /ca 0.7 >> ");
+        for (uint32_t paper : {0xffffffffu, 0xff2080c0u}) {
+            RenderSetup before;
+            before.width = 173, before.paper = paper;
+            const Rendered want = render(pdf, before);
+            for (int bandH : {3, 16, 64, 300})
+                for (int threads : {1, 3}) {
+                    RenderSetup rs = before;
+                    rs.bandPaper = true, rs.bandH = bandH, rs.threads = threads;
+                    const Rendered got = render(pdf, rs);
+                    CHECK_MSG(got.ok && differing(want, got, nullptr) == 0,
+                              "seed " + std::to_string(seed) + " bandH " + std::to_string(bandH) + " threads " +
+                                  std::to_string(threads) + ": " + std::to_string(differing(want, got, nullptr)));
+                }
+        }
+        std::atomic<bool> cancelled{true};
+        RenderSetup rs;
+        rs.width = 173, rs.bandPaper = true, rs.paper = 0xff2080c0u, rs.cancel = &cancelled, rs.bandH = 16;
+        const Rendered got = render(pdf, rs);
+        size_t other = 0;
+        for (uint32_t v : got.px) other += v != 0xff2080c0u;
+        CHECK_MSG(other == 0, "cancelled: " + std::to_string(other) + " pixels not the backdrop");
+    }
+}
 
 TEST_CASE("mixed: ordinary content draws the same in any band height and number of threads") {
     // Band height decides which commands share a band, and so which are alone for shared edges, and whether a

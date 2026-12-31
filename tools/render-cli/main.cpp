@@ -262,11 +262,14 @@ static int run(int argc, char** argv) {
         printf("separations: %zu planes (%zu spots)  interpret %.1f ms\n", seps.planes.size(), pd.spots.size(), msSince(ts));
     }
     for (int r = 0; r < repeat; ++r) {
-        std::fill(px.begin(), px.end(), 0xffffffffu);
         if (coldGlyphs) glyphCache.clear();
         auto ts = clk::now();
-        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ropt, &st);
-        else rasterize(pd, vp, px.data(), ropt, &st, &index);
+        // White paper: painted by the bands as they draw (under separations, the colour under their inks), and
+        // timed with them.
+        RasterOptions ro = ropt;
+        ro.background = 0xffffffffu;
+        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ro, &st);
+        else rasterize(pd, vp, px.data(), ro, &st, &index);
         runs.push_back(msSince(ts));
         bins.push_back(st.binMs);
     }

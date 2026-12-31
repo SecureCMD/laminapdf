@@ -557,8 +557,11 @@ public enum StrictSpec : uint
     Type3RenderModes = 4,
     /// <summary>Forms, Type 3 glyphs and soft masks nest without the depth limit of 64.</summary>
     DeepNesting = 8,
+    /// <summary>Groups with a nonlinear blend mode over detail finer than a pixel are blended point by point rather
+    /// than from each pixel's mean colour: closer to the infinitely fine result, slower.</summary>
+    PointBlend = 16,
     /// <summary>All of them.</summary>
-    All = 15,
+    All = 31,
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

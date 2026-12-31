@@ -2388,7 +2388,7 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     CHECK(painted(after));
     CHECK(!painted(before));
     // Unknown bits are refused and change nothing.
-    CHECK(lp_document_set_strict(doc, 16) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_strict(doc, 32) == LP_ERR_ARGUMENT);
     CHECK(lp_document_set_strict(doc, LP_STRICT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
     CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
     CHECK(lp_document_set_strict(nullptr, 0) == LP_ERR_ARGUMENT);
@@ -2407,6 +2407,9 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     REQUIRE(after);
     CHECK(painted(after));
     lp_page_close(after);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_POINT_BLEND) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_POINT_BLEND);
+    CHECK(LP_STRICT_ALL == 31);
     lp_document_close(doc);
     // Options from before 'strict' (a smaller size) open with none; one byte short of them is refused.
     o.size = uint32_t(offsetof(lp_open_options, strict));
@@ -2419,7 +2422,7 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     CHECK(doc == nullptr);
     // Unknown bits at open are refused, by every opening call.
     lp_open_options_init(&o);
-    o.strict = 16;
+    o.strict = 32;
     CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
     CHECK(doc == nullptr);
     lp_reader r;

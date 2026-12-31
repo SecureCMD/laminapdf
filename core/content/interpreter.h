@@ -20,7 +20,9 @@ enum : uint32_t {
     kStrictDefaultColorSpaces = 2,  // DefaultGray, DefaultRGB, DefaultCMYK replace the device spaces (8.6.5.6)
     kStrictType3RenderModes = 4,    // Type 3 glyphs are painted in every text rendering mode
     kStrictDeepNesting = 8,         // forms, Type 3 glyphs and soft masks nest without the depth limit
-    kStrictAll = 15
+    kStrictPointBlend = 16,         // nonlinear blend modes over detail finer than a pixel: blended point by point
+                                    // (11.3.5) rather than from each pixel's mean colour (RasterOptions::pointGroups)
+    kStrictAll = 31
 };
 
 struct InterpOptions {

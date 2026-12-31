@@ -157,7 +157,11 @@ enum {
     LP_STRICT_DEEP_NESTING = 8,        /* forms, Type 3 glyphs and soft masks nest without the depth limit of 64.   */
                                        /* lp_page_load then interprets the page on a thread of its own, which calls */
                                        /* its progress callback                                                      */
-    LP_STRICT_ALL = 15
+    LP_STRICT_POINT_BLEND = 16,        /* groups with a blend mode that is not linear (Darken, Difference, the non- */
+                                       /* separable modes...) over detail finer than a pixel are blended point by   */
+                                       /* point, at 8 x 8 points per pixel, rather than from each pixel's mean      */
+                                       /* colour: closer to the infinitely fine result, slower. Read at render time */
+    LP_STRICT_ALL = 31
 };
 
 typedef struct lp_open_options {

@@ -62,8 +62,9 @@ struct RasterOptions {
     // the pixel gets the exact area of their union instead of the sum of their areas (off: the sum, clamped).
     bool exactOverlaps = false;
     // Groups composited with a nonlinear blend mode over detail finer than a pixel are blended point by point
-    // (developer override: false draws them from each pixel's mean colour, as before).
-    bool pointGroups = true;
+    // (strict profile, kStrictPointBlend). Off by default: they are blended from each pixel's mean colour, as
+    // other readers do.
+    bool pointGroups = false;
     // Bytes the textures of a page's point-sampled groups may take (0: the default, 128 MB). When they would take
     // more, the page decides before its bands which of them are made (Band::pointThreshold).
     size_t pointBytes = 0;

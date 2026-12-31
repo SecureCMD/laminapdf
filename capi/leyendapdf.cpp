@@ -2389,6 +2389,7 @@ lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitm
     ro.thinFull = p->thin_lines != LP_THIN_LINES_COVERAGE;
     ro.thinDensity = p->thin_lines == LP_THIN_LINES_BALANCED;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
+    ro.pointGroups = (page->strict & LP_STRICT_POINT_BLEND) != 0;
     ro.glyphCache = &d->ctx->glyphs;
     ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;
     ro.stride = int(dst->stride / 4);

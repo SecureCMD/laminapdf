@@ -490,7 +490,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(FlateBu
     if (threads <= 0) threads = int(std::min(std::thread::hardware_concurrency(), 16u));
     if (chunk == 0) {
         if (n < kAutoMin || threads < 2) return false;
-        chunk = size_t(1) << 20;
+        chunk = size_t(2) << 20;
     }
     in += 2;
     n -= 2;

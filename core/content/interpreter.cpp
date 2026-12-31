@@ -24,6 +24,7 @@
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
+#include "fastpath/fast_fill_run.h"
 #include "fastpath/fast_scan_run.h"
 #include "fastpath/fast_shape_run.h"
 #include "function/fast_calculator.h"
@@ -473,6 +474,7 @@ struct Operand {
 class Interp {
     friend class fastpath::ShapeRun;
     friend class fastpath::ScanRun;
+    friend class fastpath::FillRun;
 public:
     Interp(Document& doc, PageDL& out, const InterpOptions& opt) : doc_(doc), out_(out), opt_(opt), tmp_(1 << 16) {
         if (opt.color) color_ = opt.color;
@@ -3941,6 +3943,7 @@ private:
         const Stats& b = placed_.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
         a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
+        a.fillRuns += b.fillRuns;
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
@@ -4049,10 +4052,14 @@ private:
         };
         c.gs.font = mine(c.gs.font);
         for (GState& g : c.stack) g.font = mine(g.font);
-        const bool runs = opt_.fastPaths & kFastDotCloud;
+        const bool runs = opt_.fastPaths & kFastDotCloud, fills = opt_.fastPaths & kFastScanRuns;
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_;) {
                 if (const uint32_t n = runs ? fastpath::ShapeRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
+                    i += n;
+                    continue;
+                }
+                if (const uint32_t n = fills ? fastpath::FillRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
                     i += n;
                     continue;
                 }
@@ -4202,6 +4209,7 @@ private:
         const Stats& b = f.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
         a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
+        a.fillRuns += b.fillRuns;
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;

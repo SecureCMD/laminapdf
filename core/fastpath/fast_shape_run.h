@@ -16,7 +16,10 @@
 
 namespace leyenda::fastpath {
 
+class FillRun;
+
 class ShapeRun {
+    friend class FillRun;
     using Chunk = ParallelLexer::Chunk;
     using Group = ParallelLexer::Group;
     static constexpr uint32_t op(char a, char b = 0) { return uint32_t(uint8_t(a)) | uint32_t(uint8_t(b)) << 8; }

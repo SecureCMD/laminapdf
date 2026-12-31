@@ -590,8 +590,10 @@ BoxTaps boxTaps(int n, int m) {
 // A level reduced in blocks of f samples while decoding, n = ceil(len / f) of them, where the last block holds
 // fewer than f when len is not a multiple of f. The sampler spreads a level evenly over the image, so each of
 // the n samples is redistributed to cover len / n source samples: from the blocks it overlaps, each taken as
-// uniform over its own extent. Along 'stride'-apart runs of n samples, 'count' of them 'step' apart.
-void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step, size_t stride, size_t count) {
+// uniform over its own extent. Along 'stride'-apart runs of n samples, 'count' of them 'step' apart: no run reads
+// another's samples, so they are shared out over 'threads'.
+void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step, size_t stride, size_t count,
+                  int threads) {
     if (n <= 1 || len % f == 0) return;
     struct Tap { int j; float w; };
     std::vector<std::vector<Tap>> taps(static_cast<size_t>(n));
@@ -626,46 +628,50 @@ void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step,
         // Runs down the columns: a row at a time, in place from the last row up. Row i takes rows j <= i only
         // (a block is at least as long as a sample's span), so the rows it reads are still the original ones.
         // The same sums per sample, in the same order.
-        for (int i = n - 1; i >= 0; --i) {
-            const std::vector<Tap>& ti = taps[size_t(i)];
-            uint32_t* p = px.data() + size_t(i) * stride;
-            const bool w1 = whole[size_t(i)] != 0;
-            for (size_t x = 0; x < stride; ++x) {
+        FastReduce::split(int(count), threads, [&](int, int x0, int x1) {
+            for (int i = n - 1; i >= 0; --i) {
+                const std::vector<Tap>& ti = taps[size_t(i)];
+                uint32_t* p = px.data() + size_t(i) * stride;
+                const bool w1 = whole[size_t(i)] != 0;
+                for (size_t x = size_t(x0); x < size_t(x1); ++x) {
+                    uint32_t q1;
+                    if (w1 && uniform(ti, px.data() + x, stride, q1)) {
+                        p[x] = q1;
+                        continue;
+                    }
+                    float acc[4] = {0, 0, 0, 0};
+                    for (const Tap& t : ti) {
+                        const uint32_t q = px[size_t(t.j) * stride + x];
+                        for (int ch = 0; ch < 4; ++ch) acc[ch] += float(q >> (8 * ch) & 0xff) * t.w;
+                    }
+                    uint32_t v = 0;
+                    for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
+                    p[x] = v;
+                }
+            }
+        });
+        return;
+    }
+    FastReduce::split(int(count), threads, [&](int, int k0, int k1) {
+        std::vector<uint32_t> run(static_cast<size_t>(n));
+        for (size_t k = size_t(k0); k < size_t(k1); ++k) {
+            uint32_t* p = px.data() + k * step;
+            for (int i = 0; i < n; ++i) run[size_t(i)] = p[size_t(i) * stride];
+            for (int i = 0; i < n; ++i) {
                 uint32_t q1;
-                if (w1 && uniform(ti, px.data() + x, stride, q1)) {
-                    p[x] = q1;
+                if (whole[size_t(i)] && uniform(taps[size_t(i)], run.data(), 1, q1)) {
+                    p[size_t(i) * stride] = q1;
                     continue;
                 }
                 float acc[4] = {0, 0, 0, 0};
-                for (const Tap& t : ti) {
-                    const uint32_t q = px[size_t(t.j) * stride + x];
-                    for (int ch = 0; ch < 4; ++ch) acc[ch] += float(q >> (8 * ch) & 0xff) * t.w;
-                }
+                for (const Tap& t : taps[size_t(i)])
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += float(run[size_t(t.j)] >> (8 * ch) & 0xff) * t.w;
                 uint32_t v = 0;
                 for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
-                p[x] = v;
+                p[size_t(i) * stride] = v;
             }
         }
-        return;
-    }
-    std::vector<uint32_t> run(static_cast<size_t>(n));
-    for (size_t k = 0; k < count; ++k) {
-        uint32_t* p = px.data() + k * step;
-        for (int i = 0; i < n; ++i) run[size_t(i)] = p[size_t(i) * stride];
-        for (int i = 0; i < n; ++i) {
-            uint32_t q1;
-            if (whole[size_t(i)] && uniform(taps[size_t(i)], run.data(), 1, q1)) {
-                p[size_t(i) * stride] = q1;
-                continue;
-            }
-            float acc[4] = {0, 0, 0, 0};
-            for (const Tap& t : taps[size_t(i)])
-                for (int ch = 0; ch < 4; ++ch) acc[ch] += float(run[size_t(t.j)] >> (8 * ch) & 0xff) * t.w;
-            uint32_t v = 0;
-            for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
-            p[size_t(i) * stride] = v;
-        }
-    }
+    });
 }
 }  // namespace
 
@@ -1363,8 +1369,9 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
             }
             if (!batch && ok && y % fv != 0 && y / fv < out.h) emit(sums[0], y / fv, y % fv);  // last partial row of blocks
             // the short last column and row of blocks: the level spans exactly the image, as the sampler assumes
-            respanBlocks(px, out.w, w, f, size_t(out.w), 1, size_t(out.h));
-            respanBlocks(px, out.h, h, fv, 1, size_t(out.w), size_t(out.w));
+            const int rt = quick && int64_t(out.w) * out.h >= FastReduce::kRespanMin ? FastReduce::threads(int64_t(w) * h) : 1;
+            respanBlocks(px, out.w, w, f, size_t(out.w), 1, size_t(out.h), rt);
+            respanBlocks(px, out.h, h, fv, 1, size_t(out.w), size_t(out.w), rt);
         }
     }
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).

@@ -24,6 +24,8 @@
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
+#include "fastpath/fast_fill_run.h"
+#include "fastpath/fast_scan_run.h"
 #include "fastpath/fast_shape_run.h"
 #include "function/fast_calculator.h"
 #include "function/function.h"
@@ -471,6 +473,8 @@ struct Operand {
 
 class Interp {
     friend class fastpath::ShapeRun;
+    friend class fastpath::ScanRun;
+    friend class fastpath::FillRun;
 public:
     Interp(Document& doc, PageDL& out, const InterpOptions& opt) : doc_(doc), out_(out), opt_(opt), tmp_(1 << 16) {
         if (opt.color) color_ = opt.color;
@@ -3771,11 +3775,11 @@ private:
         SysVec<uint8_t> tailVerbs;
         SysVec<float> tailPts;
         MaskClipCopies maskClips;  // the clips above a soft mask it leaves on the stack
-        void add(const ParallelLexer::Chunk* ch, uint32_t gi) {
+        void add(const ParallelLexer::Chunk* ch, uint32_t gi, uint32_t n = 1) {
             if (pieces.empty()) keep = ch->start;
-            if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + 1;
-            else pieces.push_back({ch, gi, gi + 1});
-            ++ops;
+            if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + n;
+            else pieces.push_back({ch, gi, gi + n});
+            ops += n;
         }
     };
     struct SegPool {
@@ -3939,6 +3943,7 @@ private:
         const Stats& b = placed_.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
         a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
+        a.fillRuns += b.fillRuns;
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
@@ -4047,10 +4052,14 @@ private:
         };
         c.gs.font = mine(c.gs.font);
         for (GState& g : c.stack) g.font = mine(g.font);
-        const bool runs = opt_.fastPaths & kFastDotCloud;
+        const bool runs = opt_.fastPaths & kFastDotCloud, fills = opt_.fastPaths & kFastScanRuns;
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_;) {
                 if (const uint32_t n = runs ? fastpath::ShapeRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
+                    i += n;
+                    continue;
+                }
+                if (const uint32_t n = fills ? fastpath::FillRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
                     i += n;
                     continue;
                 }
@@ -4200,6 +4209,7 @@ private:
         const Stats& b = f.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
         a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
+        a.fillRuns += b.fillRuns;
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
@@ -4256,6 +4266,39 @@ private:
         carryVerbs_ = {};
         carryPts_ = {};
         serialRun_ = 0;
+    }
+
+    // ---- what the scan of runs (fastpath::ScanRun) asks about the state
+    // No default colour space stands for a device one.
+    bool scanDevice(const Ctx& c) {
+        if (c.res != scanRes_ || scanDevice_ < 0) {
+            scanRes_ = c.res;
+            scanDevice_ = deviceDefault(c, &g_gray) == &g_gray && deviceDefault(c, &g_rgb) == &g_rgb &&
+                          deviceDefault(c, &g_cmyk) == &g_cmyk;
+        }
+        return scanDevice_ > 0;
+    }
+    const Dict* scanRes_ = nullptr;
+    int scanDevice_ = -1;
+    static int scanFillComps(const Ctx& c) {  // 0: not a device space
+        return c.gs.fillCS == &g_rgb ? 3 : c.gs.fillCS == &g_gray ? 1 : c.gs.fillCS == &g_cmyk ? 4 : 0;
+    }
+    static bool scanText(const Ctx& c) { return !(c.gs.font && c.gs.font->t3) && !(c.gs.tr & 4); }
+    bool scanSameFont(const Ctx& c, const uint8_t* name, size_t n) const {
+        return c.gs.font && c.gs.font == lastFont_ && c.res == lastFontRes_ && lastFontName_.size() == n &&
+               memcmp(lastFontName_.data(), name, n) == 0;
+    }
+    // Scans a run of groups from i on into the open segment, short of filling it; returns how many.
+    uint32_t stepRun(Ctx& c, const ParallelLexer::Chunk& ch, size_t i) {
+        if (!seg_ || seg_->ops + 1 >= segOps_) return 0;
+        mode_ = Mode::Scan;
+        const uint32_t n = fastpath::ScanRun::scan(*this, c, ch, i, std::min(segOps_ - 1 - seg_->ops, 4096u));
+        mode_ = Mode::Normal;
+        if (n == 0) return 0;
+        seg_->add(&ch, uint32_t(i), n);
+        cancelTick_ += n;
+        if (poll(ch.endOf(ch.groups[i + n - 1]))) cancelled_ = true;
+        return n;
     }
 
     // One group of the contents, in order: scanned into the open segment, or run here.
@@ -4324,6 +4367,7 @@ private:
             if (n > 0) pool.threads.emplace_back([this, &pool] { placer(pool); });
             parInterp_ = n > 0;
         }
+        const bool scanRuns = opt_.fastPaths & kFastScanRuns;
         uint64_t cur = 0;
         bool trailing = false;
         while (!cancelled_) {
@@ -4337,6 +4381,11 @@ private:
                 bool looked = false, moved = false;
                 size_t i = size_t(gi);
                 for (; i < ch->groups.size() && !cancelled_; ++i) {
+                    if (const uint32_t n = scanRuns ? stepRun(c, *ch, i) : 0) {
+                        i += n - 1;  // all of them end inside the chunk's own part
+                        cur = ch->endOf(ch->groups[i]);
+                        continue;
+                    }
                     step(c, *ch, i);
                     cur = ch->endOf(ch->groups[i]);
                     if (cur >= chEnd && !ch->last) {  // into the next chunk: go on with its reading where it agrees

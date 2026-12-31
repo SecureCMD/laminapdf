@@ -438,6 +438,8 @@ enum Problem : uint32_t {
 struct Stats {
     uint64_t paths = 0, segments = 0, curves = 0, clips = 0, glyphs = 0, images = 0, inlineImages = 0;
     uint64_t maskClips = 0;  // clips above a soft mask taken from the segments that pushed them (kFastMaskClips)
+    uint64_t scanRuns = 0;   // operators the page thread scanned in runs (kFastScanRuns)
+    uint64_t fillRuns = 0;   // polygons filled in runs by the segments' threads (kFastScanRuns)
     uint64_t instances = 0, forms = 0, shadings = 0, ops = 0, qOps = 0, annots = 0;
     uint64_t contentBytes = 0;
     uint64_t tinyShapes = 0;    // paths read by the fast path for clouds of tiny shapes

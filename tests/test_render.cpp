@@ -8558,3 +8558,131 @@ TEST_CASE("render: clips above a soft mask pushed by the segments' threads give 
     leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
     leyenda::g_parInterpOps = 0;
 }
+
+TEST_CASE("render: runs of coloured polygons and labels read in one loop give the page they give one by one") {
+    // Polygons of 2 to 20 points, some crossing themselves, each with its colour set in one of the ways there are,
+    // labels in changing sizes, and now and then what ends a run: clips, strokes, states, operands that do not fit.
+    std::string s = "BT /F 5 Tf ET\n";
+    unsigned seed = 11;
+    const auto r = [&seed](unsigned n) { return (seed = seed * 1103515245u + 12345u) / 65536u % n; };
+    const auto num = [&](unsigned n) { return std::to_string(r(n)) + "." + std::to_string(r(10)) + " "; };
+    const auto unit = [&] { return "0." + std::to_string(r(10)) + " "; };
+    const auto colour = [&]() -> std::string {
+        switch (r(12)) {
+            case 0: return unit() + "g\n";
+            case 1: return unit() + unit() + unit() + unit() + "k\n";
+            case 2: return "/DeviceRGB cs " + unit() + unit() + unit() + "sc\n";
+            case 3: return "/DeviceGray cs " + unit() + "scn\n";
+            case 4: return "/DeviceCMYK cs " + unit() + unit() + unit() + unit() + "scn\n";
+            case 5: return "/DeviceRGB cs\n";
+            case 6: return "/DeviceRGB cs " + unit() + unit() + "sc\n";  // short of a component
+            case 7: return unit() + unit() + "rg\n";                      // short of an operand: skipped
+            case 8: return unit() + unit() + unit() + unit() + "rg\n";    // one too many
+            case 9: return "";
+            default: return unit() + unit() + unit() + "rg\n";
+        }
+    };
+    const auto polygon = [&] {
+        std::string p = num(95) + num(95) + "m ";
+        for (unsigned k = 1 + r(r(6) ? 7 : 19); k > 0; --k) p += num(95) + num(95) + "l ";
+        if (r(9) == 0) p += "h " + num(95) + num(95) + "l ";
+        if (r(2)) p += "h ";
+        const unsigned k = r(20);
+        return p + (k == 0 ? "S" : k == 1 ? "B" : k == 2 ? "n" : k < 7 ? "f*" : k < 9 ? "F" : "f") + "\n";
+    };
+    const auto label = [&] {
+        std::string t = "BT ";
+        if (r(3)) t += "/F " + std::to_string(3 + r(9)) + " Tf ";
+        t += r(2) ? num(80) + num(90) + "Td " : "1 0 0 1 " + num(80) + num(90) + "Tm ";
+        if (r(5) == 0) t += colour();
+        return t + (r(2) ? "(Ab-1) Tj" : "[(A) -120 (b)] TJ") + " ET\n";
+    };
+    for (int i = 0; i < 500; ++i) {
+        for (unsigned k = r(7); k > 0; --k) s += colour() + polygon();
+        for (unsigned k = r(4); k > 0; --k) s += label();
+        switch (r(12)) {
+            case 0: s += "q 0.9 0 0 0.8 3 4 cm " + colour() + polygon() + "Q\n"; break;
+            case 1: s += "q 5 5 80 80 re W n " + colour() + polygon() + polygon() + "Q\n"; break;
+            case 2: s += "q /T gs " + colour() + polygon() + polygon() + "Q\n"; break;
+            case 3: s += num(90) + num(90) + "7 6 re f\n" + num(50) + num(50) + "l f\n"; break;
+            case 4: s += "5 5 m 40 8 l " + colour() + "20 60 l f\n"; break;  // a colour inside a path
+            case 5: s += "BT 10 10 Td (Ab) Tj ET\n" + polygon(); break;     // the size set last
+            case 6: {  // a long path whose curves start at the current point, or at the subpath's after h
+                s += num(90) + num(90) + "m ";
+                for (unsigned k = 5 + r(60); k > 0; --k) {
+                    if (r(5) == 0) s += "h ";
+                    if (r(4) == 0) s += colour();
+                    s += r(3) ? num(95) + num(95) + "l " : num(95) + num(95) + num(95) + num(95) + "v ";
+                }
+                s += "f\n";
+                break;
+            }
+            default: break;
+        }
+    }
+    const auto listOf = [](const Rendered& x) {
+        std::string t;
+        const DL& d = x.pd.dls[0];
+        const auto put = [&t](const auto& v) { t.append(reinterpret_cast<const char*>(&v), sizeof v); };
+        for (const Cmd& c : d.cmds) {
+            t += char(c.op), t += char(c.flags);
+            put(c.bb);
+            if (c.op == Op::Path || c.op == Op::Glyphs) {
+                const Paint& p = x.pd.paints[c.paint];
+                put(p.fill), put(p.stroke), put(p.width), put(p.miter), put(p.cap), put(p.join), put(p.fillShade), put(p.dash), put(p.pen);
+            }
+            if (c.op == Op::Glyphs) {
+                t.append(reinterpret_cast<const char*>(d.glyphs.data() + c.a), (c.b & 0xffff) * sizeof d.glyphs[0]);
+                continue;
+            }
+            if (c.op != Op::Path && c.op != Op::ClipPush) continue;
+            t.append(reinterpret_cast<const char*>(d.verbs.data()) + c.a, c.b);
+            size_t np = 0;
+            for (uint32_t k = 0; k < c.b; ++k) {
+                const Verb v = Verb(d.verbs[c.a + k]);
+                np += v == Verb::Close ? 0 : v == Verb::Cubic ? 3 : 1;
+            }
+            t.append(reinterpret_cast<const char*>(d.pts.data() + 2 * size_t(c.c)), np * 2 * sizeof(float));
+        }
+        return t;
+    };
+    leyenda::g_parLexMode = 1;
+    for (const bool defaults : {false, true}) {
+        PdfBuilder b;
+        b.add("<< /Type /Catalog /Pages 2 0 R >>");
+        b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        b.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /ExtGState << /T << "
+                          "/ca 0.5 >> >> /Font << /F 5 0 R >> ") +
+              (defaults ? "/ColorSpace << /DefaultRGB [/CalRGB << /WhitePoint [0.95 1 1.09] /Gamma [1.8 1.8 1.8] >>] >> " : "") + ">> >>");
+        b.add("<< /Length " + std::to_string(s.size()) + " >>\nstream\n" + s + "\nendstream");
+        b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        const std::string pdf = b.build();
+        for (const bool live : {false, true}) {
+            RenderSetup rs;
+            rs.compactLive = rs.compact = live;
+            if (live) rs.compactBatch = 256;
+            leyenda::g_parInterpMode = 2;
+            const Rendered one = render(pdf, rs);
+            CHECK(one.ok);
+            leyenda::g_parInterpMode = 1;
+            for (const uint32_t ops : {2u, 7u, 40u, 333u, 5000u}) {
+                leyenda::g_parInterpOps = ops;
+                for (const uint32_t bits : {uint32_t(kFastAll), uint32_t(kFastScanRuns), 0u, uint32_t(kFastAll & ~kFastScanRuns)}) {
+                    rs.fastPaths = bits;
+                    const Rendered x = render(pdf, rs);
+                    const std::string what = std::to_string(ops) + " operators, bits " + std::to_string(bits) +
+                                             (defaults ? ", default spaces" : "") + (live ? ", compact" : "");
+                    const bool on = bits & kFastScanRuns;
+                    CHECK_MSG(x.px == one.px, what);
+                    if (!live) CHECK_MSG(listOf(x) == listOf(one), what);
+                    CHECK_MSG((x.pd.st.scanRuns > 0) == on, what);
+                    CHECK_MSG(on ? defaults || ops < 40 || x.pd.st.fillRuns > 100 : x.pd.st.fillRuns == 0, what);
+                    CHECK_MSG(x.pd.st.ops == one.pd.st.ops && x.pd.st.paths == one.pd.st.paths &&
+                                  x.pd.st.segments == one.pd.st.segments && x.pd.problems == one.pd.problems, what);
+                }
+            }
+        }
+    }
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
+}

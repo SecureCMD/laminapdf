@@ -2610,7 +2610,7 @@ private:
                     double m = 0.05 * std::max(tb[2] - tb[0], tb[3] - tb[1]);
                     out_.dls[sub].setFrame(tb[0] - m, tb[1] - m, tb[2] + m, tb[3] + m);
                 }
-                GState g0 = inner;
+                GState& g0 = inner;  // not used after this: no second copy on the stack
                 g0.ctm = fm;
                 g0.clipDepth = 0;
                 g0.clipLevel = 0;
@@ -2637,7 +2637,7 @@ private:
                 out_.st.instances++;
             }
         } else {
-            GState g0 = c.gs;
+            GState& g0 = inner;  // c.gs: forms not instanced leave it as it is
             g0.ctm = fm.mul(c.gs.ctm);
             g0.clipDepth = c.gs.clipDepth;
             g0.clipLevel = c.gs.clipDepth;
@@ -2705,8 +2705,8 @@ private:
         if (damaged) problem(kProblemStreamData);
         out_.st.decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         out_.st.contentBytes += buf.size();
-        GState g = g0;
-        int baseDepth = g.clipDepth;
+        // No copy of g0 here: every byte of this frame is taken again at each level of nesting.
+        const int baseDepth = g0.clipDepth;
         if (bb) {  // clip to BBox
             DL& d = out_.dls[dl];
             uint32_t v0 = uint32_t(d.verbs.size()), p0 = uint32_t(d.pts.size() / 2);
@@ -2720,9 +2720,8 @@ private:
             Cmd cmd{Op::ClipPush, 0, 0, 0, v0, 5, p0, {}};
             { float tb[4]; transformBox(bbm, bb[0], bb[1], bb[2], bb[3], tb); d.setBox(cmd, tb); }
             d.cmds.push_back(cmd);
-            g.clipDepth++;
         }
-        run(buf.data(), buf.size(), res, dl, g, depth, baseDepth, uncolored);
+        run(buf.data(), buf.size(), res, dl, g0, depth, baseDepth, uncolored, nullptr, bb != nullptr);
     }
 
     // An "EI" keyword after p (inline image end), as a whole word.
@@ -4160,8 +4159,9 @@ private:
         nops_ = g.tn;
     }
 
+    // clipped: a clip was pushed for this content (a form's BBox), one level above g0's.
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,
-             bool uncolored = false, ContentChain* chain = nullptr) {
+             bool uncolored = false, ContentChain* chain = nullptr, bool clipped = false) {
         Ctx c;
         c.uncolored = uncolored;
         c.glyph = glyphRun_;
@@ -4171,6 +4171,7 @@ private:
         c.dl = dl;
         c.res = res;
         c.gs = g0;
+        c.gs.clipDepth += clipped;
         c.baseCtm = g0.ctm;
         c.ocg = g0.ocgBase;
         c.depth = depth;

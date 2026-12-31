@@ -1089,6 +1089,96 @@ TEST_CASE("render: a DeviceN image of sixteen inks interpolates its tint transfo
         }
 }
 
+namespace {
+// A 400 x 400 grey image of crossed stripes (3 of 7 columns, 2 of 5 rows): its means over a pixel's footprint vary
+// with where the footprint's edges fall.
+std::string stripes400() {
+    std::string img(400 * 400, '\0');
+    for (int y = 0; y < 400; ++y)
+        for (int x = 0; x < 400; ++x) img[size_t(y * 400 + x)] = char(((x % 7 < 3) != (y % 5 < 2)) ? 30 : 220);
+    return img;
+}
+double stripesMean(double u0, double u1, double v0, double v1) {  // over samples [u0, u1) x [v0, v1)
+    auto part = [](int k, double a, double b) { return std::max(0.0, std::min(b, k + 1.0) - std::max(a, double(k))); };
+    double s = 0, a = 0;
+    for (int y = int(std::floor(v0)); y < int(std::ceil(v1)); ++y)
+        for (int x = int(std::floor(u0)); x < int(std::ceil(u1)); ++x) {
+            const double wgt = part(x, u0, u1) * part(y, v0, v1);
+            s += wgt * (((x % 7 < 3) != (y % 5 < 2)) ? 30 : 220);
+            a += wgt;
+        }
+    return s / a;
+}
+}  // namespace
+
+TEST_CASE("render: an image drawn eight times smaller or more is reduced exactly to its pixels") {
+    // 400 x 400 samples drawn 41.3 x 41.3 px at (20.35, 28.1) from the top: each pixel the exact mean of the samples
+    // under it, and the pixels on its edges that mean over the part they cover, on the background.
+    const std::string pdf = onePage("q 41.3 0 0 41.3 20.35 30.6 cm /I Do Q", "/XObject << /I 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /Width 400 /Height 400 /ColorSpace "
+                                               "/DeviceGray /BitsPerComponent 8", stripes400())});
+    const double x0 = 20.35, y0 = 100 - 71.9, side = 41.3, k = 400 / side;
+    for (const uint32_t bits : {uint32_t(kFastAll), uint32_t(kFastAll & ~kFastImageBox)}) {
+        RenderSetup rs;
+        rs.fastPaths = bits;
+        const Rendered r = render(pdf, rs);
+        CHECK(r.ok);
+        if (!r.ok) return;
+        double worst = 0, worstEdge = 0;
+        for (int y = 30; y < 68; ++y)
+            for (int x = 20; x <= 61; ++x) {
+                const double a = std::max(double(x), x0), b = std::min(x + 1.0, x0 + side);
+                const double mean = stripesMean((a - x0) * k, (b - x0) * k, (y - y0) * k, (y + 1 - y0) * k);
+                const double cover = b - a, want = mean * cover + 255 * (1 - cover);
+                const double d = std::fabs(double(G(r.at(x, y))) - want);
+                (x == 20 || x == 61 ? worstEdge : worst) = std::max(x == 20 || x == 61 ? worstEdge : worst, d);
+            }
+        if (bits & kFastImageBox) {
+            CHECK_MSG(worst <= 1.0, "inside: " + std::to_string(worst));
+            CHECK_MSG(worstEdge <= 1.5, "edges: " + std::to_string(worstEdge));
+            CHECK(r.st.imagesDrawn > 0);
+        } else {
+            CHECK_MSG(worst > 3, "the other way, inside: " + std::to_string(worst));  // what it mends
+        }
+    }
+}
+
+TEST_CASE("render: images reduced exactly that abut leave no seam between them") {
+    // Two flat images side by side, the edge between them at x = 50.45, both reduced 10 times or more: the pixel they
+    // share takes the one colour on the samples each covers, with nothing of the white page between them.
+    const std::string flat(1000 * 400, char(80));
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 1000 /Height 400 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", flat);
+    const std::string pdf = onePage("q 40.15 0 0 40 10.3 30 cm /I Do Q q 39.2 0 0 40 50.45 30 cm /I Do Q",
+                                    "/XObject << /I 5 0 R >>", "", {img});
+    const Rendered r = render(pdf);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    CHECK(r.st.imagesDrawn >= 2);
+    for (int y = 35; y < 65; y += 7) {
+        CHECK_MSG(std::abs(int(G(r.at(50, y))) - 80) <= 1, "between them: " + std::to_string(G(r.at(50, y))));
+        CHECK_MSG(std::abs(int(G(r.at(10, y))) - int(std::lround(0.7 * 80 + 0.3 * 255))) <= 1,
+                  "left edge: " + std::to_string(G(r.at(10, y))));
+        CHECK(G(r.at(30, y)) == 80);
+    }
+}
+
+TEST_CASE("render: images the exact reduction does not take draw as before") {
+    // Reduced under eight times, with a soft mask, and turned: the other paths' pixels, byte for byte.
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 400 /Height 400 /ColorSpace /DeviceGray "
+                                      "/BitsPerComponent 8", stripes400());
+    const std::string masked = streamObj("/Type /XObject /Subtype /Image /Width 400 /Height 400 /ColorSpace /DeviceGray "
+                                         "/BitsPerComponent 8 /SMask 5 0 R", stripes400());
+    for (const char* content : {"q 80.3 0 0 80.3 10.2 10.6 cm /I Do Q", "q 30.3 0 0 30.3 10.2 10.6 cm /M Do Q",
+                                "q 21.4 21.4 -21.4 21.4 50.2 20.6 cm /I Do Q"}) {
+        const std::string pdf = onePage(content, "/XObject << /I 5 0 R /M 6 0 R >>", "", {img, masked});
+        RenderSetup on, off;
+        off.fastPaths = kFastAll & ~kFastImageBox;
+        const Rendered a = render(pdf, on), b = render(pdf, off);
+        CHECK_MSG(a.ok && b.ok && a.px == b.px, content);
+    }
+}
+
 TEST_CASE("render: text with a substituted standard font") {
     const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     Rendered r = render(onePage("BT /F1 40 Tf 10 30 Td (HI) Tj ET", res));

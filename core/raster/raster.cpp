@@ -458,6 +458,26 @@ struct NeedleShare {
     std::vector<Entry> entries;
 };
 
+// Fast path kFastImageBox: for an image drawn upright with unit square -> device IM on a page of pw x ph pixels,
+// at least kImageBoxMin times smaller than its w x h samples each way, the device pixels it touches and where each
+// falls in its samples. False when the path does not apply.
+constexpr double kImageBoxMin = 8;
+inline bool imageBoxGrid(const Mat& IM, int w, int h, int pw, int ph, BoxGrid& g) {
+    if (IM.b != 0 || IM.c != 0 || !(std::fabs(IM.a) >= 1 && std::fabs(IM.d) >= 1)) return false;
+    if (!(w / std::fabs(IM.a) >= kImageBoxMin && h / std::fabs(IM.d) >= kImageBoxMin)) return false;
+    const double xa = std::min(IM.e, IM.e + IM.a), xb = std::max(IM.e, IM.e + IM.a);
+    const double ya = std::min(IM.f, IM.f + IM.d), yb = std::max(IM.f, IM.f + IM.d);
+    if (!(std::isfinite(xa + xb + ya + yb) && xb - xa < 1e7 && yb - ya < 1e7)) return false;
+    const int x0 = std::max(0, int(std::floor(xa))), x1 = std::min(pw, int(std::ceil(xb)));
+    const int y0 = std::max(0, int(std::floor(ya))), y1 = std::min(ph, int(std::ceil(yb)));
+    if (x0 >= x1 || y0 >= y1) return false;
+    g.x0 = x0, g.y0 = y0, g.nx = x1 - x0, g.ny = y1 - y0;
+    // u = (X - e) / a in the unit square, w of them across; v = (Y - f) / d, rows from v = 1 down
+    g.ua = w / IM.a, g.ue = -IM.e * w / IM.a;
+    g.va = -h / IM.d, g.ve = h + IM.f * h / IM.d;
+    return true;
+}
+
 struct LatData {
     std::vector<float> dev, rowY;
     StripRuns strips;  // fast path kFastLatticeMesh: cells (or free triangles) by strip of device rows
@@ -2387,14 +2407,21 @@ private:
             s = std::copysign(1.0, s);
             o = mid - s / 2;
         };
-        if (IM.b == 0 && IM.c == 0) widen(IM.a, IM.e), widen(IM.d, IM.f);
-        else if (IM.a == 0 && IM.d == 0) widen(IM.c, IM.e), widen(IM.b, IM.f);
+        // Fast path kFastImageBox: reduced to the device pixels at once, each the exact mean of its samples, and drawn
+        // one sample a pixel.
+        const ImageLevel* box = nullptr;
+        BoxGrid bg;
+        if ((opt_.fastPaths & kFastImageBox) && tileDepth_ == 0 && vpx_ == 1.f && pageH_ > 0 && pageH_ != INT_MAX &&
+            ie.boxable() && imageBoxGrid(IM, ie.w, ie.h, W_, pageH_, bg))
+            box = ie.boxLevel(bg, opt_.fastPaths);
+        if (!box && IM.b == 0 && IM.c == 0) widen(IM.a, IM.e), widen(IM.d, IM.f);
+        else if (!box && IM.a == 0 && IM.d == 0) widen(IM.c, IM.e), widen(IM.b, IM.f);
         float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));
         int denom = ie.denomFor(need);
-        bool tiled = ie.tiledAt(denom);
+        bool tiled = !box && ie.tiledAt(denom);
         float needU, needV;
         axisNeeds(IM, ie, needU, needV);
-        const ImageLevel* L = tiled ? nullptr : ie.level(need, needU, needV, opt_.fastPaths);
+        const ImageLevel* L = box ? box : tiled ? nullptr : ie.level(need, needU, needV, opt_.fastPaths);
         if (!tiled && (!L || L->w <= 0 || L->h <= 0)) {
             if (!L) st.problems |= kProblemImage;
             return;
@@ -2439,6 +2466,11 @@ private:
         // A stencil painted with a shading: the shading's colour at each pixel.
         const ShadeSampler* shade = stencil && p.fillShade ? prepShade(p.fillShade, M) : nullptr;
         if (stencil && p.fillShade && (!shade || !ensureTile())) return;
+        if (box) {
+            imageBox(*box, bg, IM, x0, y0, x1, y1, galpha, mk);
+            st.imagesDrawn++;
+            return;
+        }
         if (src && !shade && ((IM.b == 0 && IM.c == 0) || (IM.a == 0 && IM.d == 0))) {  // axis-aligned / 90° (scans)
             imageAxisAligned(IM, src, lw, lh, x0, y0, x1, y1, stencil, p.fill, galpha, mk, !tiled && L->opaque, ie.crisp);
             st.imagesDrawn++;
@@ -2491,6 +2523,66 @@ private:
     static double sharpen(double f, double mag) {
         return mag > 1 ? std::clamp((f - 0.5) * mag + 0.5, 0.0, 1.0) : f;
     }
+
+    // Fast path kFastImageBox: level L of grid g (one sample a device pixel) drawn for the image whose unit square
+    // goes to device rect IM. A pixel inside the image takes its sample whole; one on its edge, the share of it
+    // the image covers, on the samples it covers (through the shared pixels: images that abut fill a pixel
+    // between them with no gap).
+    void imageBox(const ImageLevel& L, const BoxGrid& g, const Mat& IM, int x0, int y0, int x1, int y1, float galpha,
+                  const uint8_t* mk) {
+        const double xa = std::min(IM.e, IM.e + IM.a), xb = std::max(IM.e, IM.e + IM.a);
+        const double ya = std::min(IM.f, IM.f + IM.d), yb = std::max(IM.f, IM.f + IM.d);
+        x0 = std::max(x0, g.x0), x1 = std::min(x1, g.x0 + g.nx);
+        y0 = std::max(y0, g.y0), y1 = std::min(y1, g.y0 + g.ny);
+        // the share of pixel k inside [lo, hi), and the 8 sample columns (or rows) whose centres are inside
+        auto share = [](int k, double lo, double hi, uint32_t& bits) {
+            bits = 0;
+            for (int s = 0; s < 8; ++s) {
+                const double c = k + (s + 0.5) / 8;
+                if (c >= lo && c < hi) bits |= 1u << s;
+            }
+            return std::clamp(std::min(hi, k + 1.0) - std::max(lo, double(k)), 0.0, 1.0);
+        };
+        std::vector<float>& cx = boxShare_;
+        std::vector<uint32_t>& cb = boxBits_;
+        cx.resize(size_t(std::max(0, x1 - x0)));
+        cb.resize(cx.size());
+        for (int x = x0; x < x1; ++x) cx[size_t(x - x0)] = float(share(x, xa, xb, cb[size_t(x - x0)]));
+        for (int y = y0; y < y1; ++y) {
+            uint32_t rbits;
+            const float cy = float(share(y, ya, yb, rbits));
+            if (cy <= 0) continue;
+            uint64_t rows = 0;  // the sample rows inside, as the mask's bytes
+            for (int k = 0; k < 8; ++k)
+                if (rbits >> k & 1) rows |= uint64_t(0xff) << (8 * k);
+            const int r = y - Y0_;
+            uint32_t* row = rowAt(y);
+            const uint32_t* src = &L.px[size_t(y - g.y0) * size_t(L.w) + size_t(x0 - g.x0)];
+            for (int x = x0; x < x1; ++x) {
+                float a = galpha;
+                if (mk) a *= mk[size_t(r) * W_ + x] / 255.f;
+                if (a <= kMinCov) continue;
+                const uint32_t col = src[x - x0] & 0x00ffffffu;
+                const float cv = cy * cx[size_t(x - x0)];
+                if (cv >= 1.f) {
+                    put(row[x], col, a);
+                    continue;
+                }
+                if (cv <= 0.f) continue;
+                if (shared_ && !mk) {
+                    uint64_t m = 0;
+                    const uint32_t cbits = cb[size_t(x - x0)];
+                    for (int k = 0; k < 8; ++k) m |= uint64_t(cbits) << (8 * k);
+                    m &= rows;
+                    sharedPut(r, x, cv, &m, col | 0xff000000u, a);
+                } else {
+                    put(row[x], col, a * cv);
+                }
+            }
+        }
+    }
+    std::vector<float> boxShare_;
+    std::vector<uint32_t> boxBits_;
 
     // Axis-aligned or 90-degree-rotated image: the source address of a device pixel is
     // rowPart(y) + colPart(x), each with its own fraction, so both are tabulated once.
@@ -8510,12 +8602,21 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         std::vector<LevelJob> jobs;
         struct TileJob { ImageEntry* ie; int denom, tx0, ty0, tx1, ty1; };
         std::vector<TileJob> tjobs;
+        std::vector<std::pair<ImageEntry*, BoxGrid>> bjobs;  // kFastImageBox: as Band::image makes them
         for (auto& bin : bins)
             for (uint32_t i : bin) {
                 const Cmd& c = d.cmds[i];
                 if (c.op != Op::Image || c.b >= pd.images.size() || !pd.images[c.b]) continue;
                 ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
                 Mat IM = d.mats[c.a].mul(vp.m);
+                if ((opt.fastPaths & kFastImageBox) && ie->boxable()) {
+                    BoxGrid g;
+                    if (imageBoxGrid(IM, ie->w, ie->h, vp.w, vp.h, g)) {
+                        if (std::find_if(bjobs.begin(), bjobs.end(), [&](auto& j) { return j.first == ie && j.second == g; }) == bjobs.end())
+                            bjobs.push_back({ie, g});
+                        continue;
+                    }
+                }
                 float need = float(std::max(std::hypot(IM.a, IM.b) / std::max(1, ie->w), std::hypot(IM.c, IM.d) / std::max(1, ie->h)));
                 int denom = ie->denomFor(need);
                 if (ie->tiledAt(denom)) {
@@ -8537,10 +8638,15 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             return int64_t(a.first->w) * a.first->h > int64_t(b.first->w) * b.first->h;
         });
         std::atomic<size_t> nj{0};
-        size_t total = jobs.size() + tjobs.size();
+        size_t total = bjobs.size() + jobs.size() + tjobs.size();
         auto dec = [&] {
             for (size_t k; (k = nj.fetch_add(1)) < total;) {
                 if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
+                if (k < bjobs.size()) {
+                    bjobs[k].first->boxLevel(bjobs[k].second, opt.fastPaths);
+                    continue;
+                }
+                k -= bjobs.size();
                 if (k < jobs.size()) jobs[k].first->level(jobs[k].second, jobs[k].u, jobs[k].v, opt.fastPaths);
                 else { auto& t = tjobs[k - jobs.size()]; t.ie->decodeTiles(t.denom, t.tx0, t.ty0, t.tx1, t.ty1); }
             }

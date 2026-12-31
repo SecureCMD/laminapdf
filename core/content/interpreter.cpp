@@ -3650,6 +3650,9 @@ private:
                 c.scanPath = false;
                 return true;
             case K("W"): case K("W*"):
+                // Above a soft mask the page's thread keeps a copy of each clip, to push it again when the mask is
+                // replaced: it draws them itself.
+                if (c.gs.smaskDepth > 0) return false;
                 c.clipPending = true;
                 c.clipEO = g.op == K("W*");
                 return true;

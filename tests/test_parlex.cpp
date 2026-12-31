@@ -429,7 +429,7 @@ void sameHoweverCut(const std::string& pdf, const char* name) {
     std::remove(path.c_str());
 }
 
-std::string pageOf(const std::string& contents, const std::string& resources) {
+std::string pageOf(const std::string& contents, const std::string& resources, const std::string& extra = "") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
@@ -437,6 +437,7 @@ std::string pageOf(const std::string& contents, const std::string& resources) {
     b.add(streamObj("/Filter /FlateDecode", zlibCompress(contents)));
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>");
+    if (!extra.empty()) b.add(extra);  // object 7
     return b.build();
 }
 
@@ -486,4 +487,22 @@ TEST_CASE("text without a font draws nothing, on one thread or several") {
         return px;
     };
     CHECK(alone(pageOf(with, fonts)) == alone(pageOf(without, fonts)));
+}
+
+TEST_CASE("parallel interpretation: clips above a soft mask come back when the mask is replaced") {
+    // Each block sets a mask, clips above it, then ends the mask under the clip, which is pushed again: the one of
+    // this block, not of one before. Plain shapes between blocks let segments start and end anywhere.
+    std::string s;
+    for (int i = 0; i < 120; ++i) {
+        const std::string x = std::to_string((i * 37) % 150), y = std::to_string((i * 53) % 230);
+        s += "q /M gs " + x + " " + y + " m " + x + " " + std::to_string((i * 53) % 230 + 40) + " l 190 " + y + " l h W n\n";
+        for (int k = 0; k < i % 9; ++k) s += "0.2 0.6 0." + std::to_string(k) + " rg " + x + " " + y + " 9 9 re f\n";
+        s += "q " + x + " " + y + " 30 25 re W* n /N gs 0." + std::to_string(i % 10) + " 0.3 0.5 rg 0 0 200 280 re f Q\n";
+        s += "0.8 0." + std::to_string(i % 7) + " 0.1 rg 0 0 200 280 re f Q\n";
+        for (int k = 0; k < i % 13; ++k) s += std::to_string((i + k * 31) % 190) + " " + y + " 5 5 re f\n";
+    }
+    sameHoweverCut(pageOf(s, "/ExtGState << /M << /SMask << /S /Luminosity /G 7 0 R >> >> /N << /SMask /None >> >>",
+                          streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS "
+                                    "/DeviceGray >>", "0.6 g 0 0 200 280 re f")),
+                   "mask-clips");
 }

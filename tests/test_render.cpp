@@ -2651,6 +2651,36 @@ TEST_CASE("render: a packed thin stroke drawn at its true width unites lines dra
     CHECK_MSG(std::fabs(ink - exact) < 1.5, "mean ink " + std::to_string(ink) + ", exact " + std::to_string(exact));
 }
 
+TEST_CASE("render: a thin stroke is dense or not for all of it, not block by block") {
+    // A grid of 49 x 49 closed squares of 1.406 at -20.8 degrees, 0.1 wide, one path, drawn by coverage. Its density
+    // is near the threshold: decided block by block (64 rows), the upper block drew it at its true width and the
+    // lower one widened, with a seam between them (35 against 26 levels of ink). One decision for the stroke.
+    RenderSetup cov;
+    cov.thinFull = false;
+    const double c = std::cos(-20.8 * std::numbers::pi / 180), sn = std::sin(-20.8 * std::numbers::pi / 180), s = 1.406, o = -49 * s / 2;
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "q %.6f %.6f %.6f %.6f 50 50 cm 0 G 0.1 w ", c, sn, -sn, c);
+    std::string content = buf;
+    for (int i = 0; i < 49; ++i)
+        for (int j = 0; j < 49; ++j) {
+            const double x = o + i * s, y = o + j * s;
+            std::snprintf(buf, sizeof buf, "%.4f %.4f m %.4f %.4f l %.4f %.4f l %.4f %.4f l h ", x, y, x + s, y, x + s, y + s, x, y + s);
+            content += buf;
+        }
+    content += "S Q";
+    const Rendered r = render(onePage(content), cov);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    auto ink = [&](int y0, int y1) {
+        double sum = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = 40; x < 60; ++x) sum += 255 - G(r.at(x, y));
+        return sum / ((y1 - y0) * 20);
+    };
+    const double above = ink(40, 62), below = ink(66, 80);
+    CHECK_MSG(std::fabs(above - below) < 3, "ink above row 64 " + std::to_string(above) + ", below " + std::to_string(below));
+}
+
 TEST_CASE("render: dashes of a pixel with gaps of a pixel stay visible when units do not divide pixels exactly") {
     // 14.4 units over 992 px: a dash and a gap of one pixel each, written in units, make a period that the scale
     // turns into 2 px give or take a rounding error. It is drawn dash by dash, not as a solid line at half tone.

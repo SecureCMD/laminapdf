@@ -7066,3 +7066,166 @@ TEST_CASE("render: strict deep nesting draws Type 3 glyphs nested in forms past 
     CHECK(strict.pd.dropped == 0);
     CHECK(strict.at(50, 50) == 0xffff0000u);
 }
+
+TEST_CASE("render: fills of very many needles draw their union") {
+    // Needles (triangles far thinner than a pixel) in one nonzero fill, written as the general path would meet
+    // them: many per subpath, joined by bridges walked there and back, some sides as straight curves, some needles
+    // repeated. A grating of needles side by side covers its box once; two gratings of half cover crossing each
+    // other cover three quarters. Near misses go to the general path untouched.
+    struct Tri { double x[3], y[3]; };
+    auto grating = [](double x0, double x1, double y0, double y1, double cell, double share, bool vertical) {
+        std::vector<Tri> t;
+        const double w = cell * share;
+        for (double a = x0; a + cell <= x1 + 1e-9; a += cell) {
+            Tri up{{a, a + w, a + w / 2}, {y0, y0, y1}};
+            Tri down{{a + w / 2, a + w, a + 1.5 * w}, {y1, y0, y1}};
+            if (share < 1) down = Tri{{a + w, a + 1.5 * w, a + 2 * w}, {y1, y0, y1}};
+            for (Tri* q : {&up, &down}) {
+                if (!vertical)
+                    for (int i = 0; i < 3; ++i) std::swap(q->x[i], q->y[i]);
+                t.push_back(*q);
+            }
+        }
+        return t;
+    };
+    auto pathOf = [](const std::vector<Tri>& tris, bool reverseOne, const char* paint) {
+        std::string s;
+        char buf[160];
+        size_t i = 0;
+        int k = 0;
+        while (i < tris.size()) {
+            const size_t n = std::min<size_t>(tris.size() - i, 300);
+            std::vector<std::pair<double, double>> starts;
+            for (size_t j = i; j < i + n; ++j, ++k) {
+                Tri t = tris[j];
+                if (reverseOne && j == tris.size() / 2) std::swap(t.x[1], t.x[2]), std::swap(t.y[1], t.y[2]);
+                const bool flip = (t.x[1] - t.x[0]) * (t.y[2] - t.y[0]) - (t.x[2] - t.x[0]) * (t.y[1] - t.y[0]) < 0;
+                if (flip && !(reverseOne && j == tris.size() / 2)) std::swap(t.x[1], t.x[2]), std::swap(t.y[1], t.y[2]);  // all one way
+                std::snprintf(buf, sizeof buf, "%.4f %.4f %s\n", t.x[0], t.y[0], starts.empty() ? "m" : "l");
+                s += buf;
+                starts.push_back({t.x[0], t.y[0]});
+                for (int q = 1; q <= 3; ++q) {
+                    const int e = q % 3, b = q - 1;
+                    if (k % 7 == 3)  // a straight curve: control points on its ends
+                        std::snprintf(buf, sizeof buf, "%.4f %.4f %.4f %.4f %.4f %.4f c\n", t.x[b], t.y[b], t.x[e], t.y[e], t.x[e], t.y[e]);
+                    else
+                        std::snprintf(buf, sizeof buf, "%.4f %.4f l\n", t.x[e], t.y[e]);
+                    s += buf;
+                }
+                if (k % 11 == 5) {  // a repeat, back at its start
+                    for (int q = 1; q <= 3; ++q) {
+                        std::snprintf(buf, sizeof buf, "%.4f %.4f l\n", t.x[q % 3], t.y[q % 3]);
+                        s += buf;
+                    }
+                }
+            }
+            for (size_t j = starts.size() - 1; j-- > 0;) {  // the bridges back
+                std::snprintf(buf, sizeof buf, "%.4f %.4f l\n", starts[j].first, starts[j].second);
+                s += buf;
+            }
+            s += "h\n";
+            i += n;
+        }
+        return std::string("0 g\n") + s + paint + "\n";
+    };
+    auto gray = [](uint32_t p) { return int((p >> 8) & 255); };
+    auto draw = [&](const std::string& content, bool fast, int threads = 2) {
+        RenderSetup rs;
+        rs.width = 100;
+        rs.thinFull = false;
+        rs.threads = threads;
+        rs.fastPaths = fast ? kFastAll : 0;
+        return render(onePage(content), rs);
+    };
+
+    {  // a grating side by side covers its box
+        const std::string c = pathOf(grating(20, 80, 20, 80, 0.1, 1, true), false, "f");
+        for (int threads : {1, 3}) {
+            const Rendered a = draw(c, true, threads);
+            CHECK(a.st.needleFills > 0);
+            int worst = 0;
+            for (int y = 22; y < 78; ++y)
+                for (int x = 22; x < 78; ++x) worst = std::max(worst, gray(a.at(x, y)));
+            CHECK(worst <= 2);
+            CHECK(gray(a.at(10, 50)) == 255);
+            CHECK(gray(a.at(50, 90)) == 255);
+        }
+    }
+    {  // two crossing gratings of half cover three quarters
+        std::vector<Tri> t = grating(20, 80, 20, 80, 0.1, 0.5, true);
+        const std::vector<Tri> h = grating(20, 80, 20, 80, 0.1, 0.5, false);
+        t.insert(t.end(), h.begin(), h.end());
+        const std::string c = pathOf(t, false, "f");
+        const Rendered a = draw(c, true), b = draw(c, false);
+        CHECK(a.st.needleFills > 0);
+        double errA = 0, errB = 0;
+        int worst = 0, n = 0;
+        for (int y = 24; y < 76; ++y)
+            for (int x = 24; x < 76; ++x) {
+                const int ga = gray(a.at(x, y)), gb = gray(b.at(x, y));
+                errA += std::abs(ga - 64);
+                errB += std::abs(gb - 64);
+                worst = std::max(worst, std::abs(ga - 64));
+                ++n;
+            }
+        errA /= n;
+        errB /= n;
+        CHECK_MSG(errA <= 3, "mean error " + std::to_string(errA));
+        CHECK(worst <= 12);
+        CHECK_MSG(errA <= errB + 0.5, "fast " + std::to_string(errA) + " general " + std::to_string(errB));
+    }
+    {  // near misses draw as the general path does
+        const std::vector<Tri> g = grating(20, 80, 20, 80, 0.1, 1, true);
+        const std::vector<Tri> few(g.begin(), g.begin() + 900);
+        for (const std::string& c : {pathOf(g, true, "f"), pathOf(g, false, "f*"), pathOf(few, false, "f")}) {
+            const Rendered a = draw(c, true), b = draw(c, false);
+            CHECK(a.st.needleFills == 0);
+            CHECK(a.px == b.px);
+        }
+    }
+    {  // a fan folding over itself along its envelope (a caustic), judged against the general path at 8 times
+        std::vector<Tri> t;
+        const int n = 2000;
+        for (int k = 0; k < n; ++k) {
+            const double th = 1.5707963 * k / n, c = std::cos(th), s = std::sin(th);
+            const double tx = 50 + 20 * c, ty = 50 + 20 * s, dx = -s, dy = c, w = 0.03;
+            const double ax = tx - 25 * dx, ay = ty - 25 * dy;
+            t.push_back(Tri{{ax - w * dy, ax + w * dy, tx + 25 * dx}, {ay + w * dx, ay - w * dx, ty + 25 * dy}});
+        }
+        const std::string c = pathOf(t, false, "f");
+        const Rendered a = draw(c, true), b = draw(c, false);
+        CHECK(a.st.needleFills > 0);
+        RenderSetup big;
+        big.width = 800;
+        big.thinFull = false;
+        big.fastPaths = 0;
+        const Rendered r = render(onePage(c), big);
+        double errA = 0, errB = 0;
+        int n2 = 0;
+        for (int y = 0; y < 100; ++y)
+            for (int x = 0; x < 100; ++x) {
+                double ref = 0;
+                for (int j = 0; j < 8; ++j)
+                    for (int i = 0; i < 8; ++i) ref += gray(r.at(8 * x + i, 8 * y + j));
+                ref /= 64;
+                if (ref > 250 && gray(a.at(x, y)) > 250) continue;
+                errA += std::abs(gray(a.at(x, y)) - ref);
+                errB += std::abs(gray(b.at(x, y)) - ref);
+                ++n2;
+            }
+        errA /= std::max(1, n2);
+        errB /= std::max(1, n2);
+        CHECK_MSG(errA <= errB + 0.25, "fast " + std::to_string(errA) + " general " + std::to_string(errB));
+    }
+    {  // a figure with a hole among the needles
+        const std::string fig = "30 30 m 50 30 l 50 50 l 30 50 l h 36 36 m 36 44 l 44 44 l 44 36 l h\n";
+        std::string c = pathOf(grating(20, 80, 20, 80, 0.1, 0.5, true), false, "");
+        c = c.substr(0, c.size() - 1) + fig + "f\n";
+        const Rendered a = draw(c, true), b = draw(c, false);
+        CHECK(a.st.needleFills > 0);
+        CHECK(gray(a.at(32, 100 - 32)) <= 2);           // the figure: covered
+        CHECK(std::abs(gray(a.at(40, 60)) - 128) <= 12);  // its hole: the grating's half
+        CHECK(std::abs(gray(a.at(60, 40)) - 128) <= 12);  // outside it
+        CHECK(std::abs(gray(a.at(40, 60)) - gray(b.at(40, 60))) <= 12);
+    }
+}

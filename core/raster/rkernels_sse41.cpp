@@ -458,7 +458,106 @@ void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
     else gradRowLanes(o, x0, n, y, g);
 }
 
-const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow};
+// Channel 'sh' of four samples, as floats.
+inline __m128 channel4(__m128i q, int sh) {
+    return _mm_cvtepi32_ps(_mm_and_si128(_mm_srl_epi32(q, _mm_cvtsi32_si128(sh)), _mm_set1_epi32(0xff)));
+}
+
+// x * (1 - f) + y * f, as the portable code writes it.
+inline __m128 mix4(__m128 x, __m128 y, __m128 f, __m128 omf) { return _mm_add_ps(_mm_mul_ps(x, omf), _mm_mul_ps(y, f)); }
+
+// sharpenFraction over two fractions as doubles: std::clamp((f - 0.5) * mag + 0.5, 0, 1).
+inline __m128d sharpen2(__m128d f, __m128d mag) {
+    const __m128d h = _mm_set1_pd(0.5), z = _mm_setzero_pd(), one = _mm_set1_pd(1);
+    __m128d r = _mm_add_pd(_mm_mul_pd(_mm_sub_pd(f, h), mag), h);
+    r = _mm_blendv_pd(r, z, _mm_cmplt_pd(r, z));
+    return _mm_blendv_pd(r, one, _mm_cmpgt_pd(r, one));
+}
+
+inline __m128 sharpen4(__m128 f, double mag) {
+    const __m128d m = _mm_set1_pd(mag);
+    const __m128d lo = sharpen2(_mm_cvtps_pd(f), m), hi = sharpen2(_mm_cvtps_pd(_mm_movehl_ps(f, f)), m);
+    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
+}
+
+// u < 0 || u >= 1 || v < 0 || v >= 1, two pixels.
+inline __m128d outside2(__m128d u, __m128d v) {
+    const __m128d z = _mm_setzero_pd(), one = _mm_set1_pd(1);
+    return _mm_or_pd(_mm_or_pd(_mm_cmplt_pd(u, z), _mm_cmpge_pd(u, one)), _mm_or_pd(_mm_cmplt_pd(v, z), _mm_cmpge_pd(v, one)));
+}
+
+// imagePixel four pixels a step, the portable arithmetic lane by lane; u and v summed one pixel at a time.
+void sampleRowLanes(uint32_t* col, float* a, int n, const ImageSample& s) {
+    double u = s.u, v = s.v;
+    const __m128d dlw = _mm_set1_pd(double(s.lw)), dlh = _mm_set1_pd(double(s.lh)), h = _mm_set1_pd(0.5), one = _mm_set1_pd(1);
+    const __m128i wmax = _mm_set1_epi32(s.lw - 1), hmax = _mm_set1_epi32(s.lh - 1), z32 = _mm_setzero_si128();
+    const __m128i one32 = _mm_set1_epi32(1);
+    const __m128 onef = _mm_set1_ps(1), k255 = _mm_set1_ps(255), ga = _mm_set1_ps(s.alpha), minCov = _mm_set1_ps(kMinCov);
+    const __m128 halff = _mm_set1_ps(.5f), all = _mm_castsi128_ps(_mm_set1_epi32(-1));
+    const bool shU = s.crisp && s.magU > 1, shV = s.crisp && s.magV > 1;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        alignas(16) double us[4], vs[4];
+        for (int k = 0; k < 4; ++k, u += s.du, v += s.dv) us[k] = u, vs[k] = v;
+        const __m128d u0 = _mm_load_pd(us), u1 = _mm_load_pd(us + 2), v0 = _mm_load_pd(vs), v1 = _mm_load_pd(vs + 2);
+        const __m128 outside = _mm_shuffle_ps(_mm_castpd_ps(outside2(u0, v0)), _mm_castpd_ps(outside2(u1, v1)), _MM_SHUFFLE(2, 0, 2, 0));
+        if (_mm_movemask_ps(outside) == 0xf) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(col + i), z32);
+            _mm_storeu_ps(a + i, _mm_setzero_ps());
+            continue;
+        }
+        const __m128 sx = _mm_movelh_ps(_mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(u0, dlw), h)), _mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(u1, dlw), h)));
+        const __m128 sy = _mm_movelh_ps(_mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(_mm_sub_pd(one, v0), dlh), h)),
+                                        _mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(_mm_sub_pd(one, v1), dlh), h)));
+        const __m128i ix = _mm_cvttps_epi32(_mm_floor_ps(sx)), iy = _mm_cvttps_epi32(_mm_floor_ps(sy));
+        __m128 fx = _mm_sub_ps(sx, _mm_cvtepi32_ps(ix)), fy = _mm_sub_ps(sy, _mm_cvtepi32_ps(iy));
+        if (shU) fx = sharpen4(fx, s.magU);
+        if (shV) fy = sharpen4(fy, s.magV);
+        alignas(16) int32_t x0[4], x1[4], y0[4], y1[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(x0), _mm_max_epi32(_mm_min_epi32(ix, wmax), z32));
+        _mm_store_si128(reinterpret_cast<__m128i*>(x1), _mm_max_epi32(_mm_min_epi32(_mm_add_epi32(ix, one32), wmax), z32));
+        _mm_store_si128(reinterpret_cast<__m128i*>(y0), _mm_max_epi32(_mm_min_epi32(iy, hmax), z32));
+        _mm_store_si128(reinterpret_cast<__m128i*>(y1), _mm_max_epi32(_mm_min_epi32(_mm_add_epi32(iy, one32), hmax), z32));
+        alignas(16) uint32_t t00[4], t10[4], t01[4], t11[4];
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t* r0 = s.src + size_t(y0[k]) * size_t(s.lw);
+            const uint32_t* r1 = s.src + size_t(y1[k]) * size_t(s.lw);
+            t00[k] = r0[x0[k]], t10[k] = r0[x1[k]], t01[k] = r1[x0[k]], t11[k] = r1[x1[k]];
+        }
+        const __m128i q00 = _mm_load_si128(reinterpret_cast<const __m128i*>(t00)), q10 = _mm_load_si128(reinterpret_cast<const __m128i*>(t10));
+        const __m128i q01 = _mm_load_si128(reinterpret_cast<const __m128i*>(t01)), q11 = _mm_load_si128(reinterpret_cast<const __m128i*>(t11));
+        const __m128 omfx = _mm_sub_ps(onef, fx), omfy = _mm_sub_ps(onef, fy);
+        __m128 c[4];
+        for (int k = s.stencil ? 3 : 0; k < 4; ++k) {
+            const __m128 ta = mix4(channel4(q00, 8 * k), channel4(q10, 8 * k), fx, omfx);
+            const __m128 tb = mix4(channel4(q01, 8 * k), channel4(q11, 8 * k), fx, omfx);
+            c[k] = mix4(ta, tb, fy, omfy);
+        }
+        __m128 al = _mm_mul_ps(_mm_div_ps(c[3], k255), ga);
+        if (s.m) {
+            int32_t mb;
+            std::memcpy(&mb, s.m + i, 4);
+            al = _mm_mul_ps(al, _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(mb))), k255));
+        }
+        const __m128i keep = _mm_castps_si128(_mm_andnot_ps(_mm_or_ps(outside, _mm_cmple_ps(al, minCov)), all));
+        __m128i cv = _mm_set1_epi32(int32_t(s.fill));
+        if (!s.stencil)
+            cv = _mm_or_si128(_mm_or_si128(_mm_cvttps_epi32(_mm_add_ps(c[0], halff)), _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(c[1], halff)), 8)),
+                              _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(c[2], halff)), 16));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(col + i), _mm_and_si128(cv, keep));
+        _mm_storeu_ps(a + i, _mm_and_ps(al, _mm_castsi128_ps(keep)));
+    }
+    sampleRowTail(col, a, i, n, u, v, s);
+}
+
+// No step is fused here: a build that fuses the portable arithmetic gets the portable row.
+void sampleRow(uint32_t* col, float* a, int n, const ImageSample& s) {
+    static const bool fused = fusesMulAdd();
+    if (fused) sampleRowPortable(col, a, n, s);
+    else sampleRowLanes(col, a, n, s);
+}
+
+const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow, sampleRow};
 
 }  // namespace
 #if defined(__clang__)

@@ -27,6 +27,20 @@ struct ImageRow {
 
 // One pixel of an image line reduced by area: three consecutive samples from 'first', weights in 1/256ths
 // (at most 256 together). first < 0: the pixel is outside the image.
+// An image drawn under a transform that is not axis-aligned, along one device row.
+struct ImageSample {
+    const uint32_t* src;   // the level's samples, straight RGBA, lw x lh, row 0 at the top
+    int lw, lh;
+    double u, v;           // the first pixel's centre in the image's unit square
+    double du, dv;         // what each pixel to the right adds to u and v, one pixel at a time
+    bool crisp;            // fractions sharpened by magU, magV where above 1 (an enlarged image, not interpolated)
+    double magU, magV;
+    float alpha;           // constant alpha
+    const uint8_t* m;      // the clip mask from the first pixel (nullptr: none)
+    bool stencil;          // colour 'fill' with the image's alpha
+    uint32_t fill;
+};
+
 struct AreaTap {
     int32_t first;
     uint16_t w[3];
@@ -73,6 +87,9 @@ struct Kernels {
     // n pixels of a device row at y: o[i] = the colour of g at (x0 + i + 0.5, y), as gradPoint gives it (0 outside
     // its BBox).
     void (*gradRow)(uint32_t* o, int x0, int n, float y, const Gradient& g);
+    // n pixels of an image row, as imagePixel gives them: col[i] and its alpha a[i] (both 0 where the pixel takes
+    // nothing: outside the image, or alpha at most kMinCov).
+    void (*sampleRow)(uint32_t* col, float* a, int n, const ImageSample& s);
 };
 
 // The build of a level (null when this binary has none for it), the portable one, and the one to use: the
@@ -82,6 +99,7 @@ const Kernels& portable();
 // The portable axial/radial row itself, one compiled function: a build that has no faster row of its own (32-bit
 // ARM, whose NEON unit is compiled with other floating-point options) points at it, so that the two agree bit for bit.
 void gradRowPortable(uint32_t* o, int x0, int n, float y, const Gradient& g);
+void sampleRowPortable(uint32_t* col, float* a, int n, const ImageSample& s);
 const Kernels& best();
 
 // Per-level builds (each defined only where its instruction set exists).

@@ -2508,36 +2508,36 @@ private:
             return;
         }
         const double crispU = std::hypot(IM.a, IM.b) / lw, crispV = std::hypot(IM.c, IM.d) / lh;
+        if (src && !shade) {
+            const int n = x1 - x0;
+            std::vector<uint32_t> cols(static_cast<size_t>(n));
+            std::vector<float> as(static_cast<size_t>(n));
+            rk::ImageSample s{src, lw, lh, 0, 0, ia, ib, ie.crisp, crispU, crispV, galpha, nullptr, stencil, p.fill};
+            for (int y = y0; y < y1; ++y) {
+                uint32_t* row = rowAt(y);
+                const double dy = y + 0.5 - IM.f;
+                s.u = ia * (x0 + 0.5 - IM.e) + ic * dy, s.v = ib * (x0 + 0.5 - IM.e) + id * dy;
+                s.m = mk ? mk + size_t(y - Y0_) * W_ + x0 : nullptr;
+                k_->sampleRow(cols.data(), as.data(), n, s);
+                for (int i = 0; i < n; ++i)
+                    if (as[size_t(i)] > kMinCov) put(row[x0 + i], cols[size_t(i)], as[size_t(i)]);
+            }
+            st.imagesDrawn++;
+            return;
+        }
+        auto fetch = [&](int x, int y) { return src ? src[size_t(y) * lw + x] : fetchTiled(x, y); };
         for (int y = y0; y < y1; ++y) {
             uint32_t* row = rowAt(y);
             double dy = y + 0.5 - IM.f;
             double u = ia * (x0 + 0.5 - IM.e) + ic * dy, v = ib * (x0 + 0.5 - IM.e) + id * dy;
             for (int x = x0; x < x1; ++x, u += ia, v += ib) {
-                if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
-                float sx = float(u * lw - 0.5), sy = float((1 - v) * lh - 0.5);
-                int ix = ifloor(sx), iy = ifloor(sy);
-                float fx = sx - ix, fy = sy - iy;
-                if (ie.crisp) fx = float(sharpen(fx, crispU)), fy = float(sharpen(fy, crispV));
-                int ix0 = std::clamp(ix, 0, lw - 1), ix1 = std::clamp(ix + 1, 0, lw - 1);
-                int iy0 = std::clamp(iy, 0, lh - 1), iy1 = std::clamp(iy + 1, 0, lh - 1);
-                uint32_t q00, q10, q01, q11;
-                if (src) {
-                    q00 = src[size_t(iy0) * lw + ix0]; q10 = src[size_t(iy0) * lw + ix1];
-                    q01 = src[size_t(iy1) * lw + ix0]; q11 = src[size_t(iy1) * lw + ix1];
-                } else {
-                    q00 = fetchTiled(ix0, iy0); q10 = fetchTiled(ix1, iy0);
-                    q01 = fetchTiled(ix0, iy1); q11 = fetchTiled(ix1, iy1);
-                }
-                auto ch = [&](int k) {
-                    float a = float((q00 >> k) & 0xff) * (1 - fx) + float((q10 >> k) & 0xff) * fx;
-                    float bb = float((q01 >> k) & 0xff) * (1 - fx) + float((q11 >> k) & 0xff) * fx;
-                    return a * (1 - fy) + bb * fy;
-                };
-                float a = ch(24) / 255.f * galpha;
+                float ch[4];
+                if (!imageChannels(u, v, lw, lh, ie.crisp, crispU, crispV, fetch, ch)) continue;
+                float a = ch[3] / 255.f * galpha;
                 if (mk) a *= mk[size_t(y - Y0_) * W_ + x] / 255.f;
                 if (a <= kMinCov) continue;
                 uint32_t col = stencil ? p.fill
-                                       : uint32_t(ch(0) + .5f) | uint32_t(ch(8) + .5f) << 8 | uint32_t(ch(16) + .5f) << 16;
+                                       : uint32_t(ch[0] + .5f) | uint32_t(ch[1] + .5f) << 8 | uint32_t(ch[2] + .5f) << 16;
                 if (shade) {
                     col = shade->at(x + 0.5f, y + 0.5f, x, y - Y0_);
                     a *= float(col >> 24) * (1.f / 255.f);
@@ -2549,11 +2549,8 @@ private:
         st.imagesDrawn++;
     }
 
-    // The fraction between two samples, for a crisp image enlarged 'mag' times: the samples' common edge lies at
-    // fraction 0.5, and only the pixel it crosses blends them (by how much of it lies on each side).
-    static double sharpen(double f, double mag) {
-        return mag > 1 ? std::clamp((f - 0.5) * mag + 0.5, 0.0, 1.0) : f;
-    }
+    // sharpenFraction, for the image code below.
+    static double sharpen(double f, double mag) { return sharpenFraction(f, mag); }
 
     // Fast path kFastImageBox: level L of grid g (one sample a device pixel) drawn for the image whose unit square
     // goes to device rect IM. A pixel inside the image takes its sample whole; one on its edge, the share of it

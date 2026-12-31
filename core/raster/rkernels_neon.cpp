@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 
 #include <cstring>
@@ -510,7 +511,130 @@ constexpr auto kGradRow = &gradRow;
 constexpr auto kGradRow = &gradRowPortable;
 #endif
 
-const Kernels kNeon{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, kGradRow};
+#if defined(LEYENDA_CPU_ARM64)
+// Channel 8 * K of four samples, as floats.
+template <int K>
+inline float32x4_t channel(uint32x4_t q) {
+    if constexpr (K == 0) return vcvtq_f32_u32(vandq_u32(q, vdupq_n_u32(0xff)));
+    else if constexpr (K == 3) return vcvtq_f32_u32(vshrq_n_u32(q, 24));
+    else return vcvtq_f32_u32(vandq_u32(vshrq_n_u32(q, 8 * K), vdupq_n_u32(0xff)));
+}
+
+// x * (1 - f) + y * f, as the portable code writes it (fused, the left product, where the build fuses).
+template <bool Fused>
+inline float32x4_t mix(float32x4_t x, float32x4_t y, float32x4_t f, float32x4_t omf) {
+    return Fused ? vfmaq_f32(vmulq_f32(y, f), x, omf) : vaddq_f32(vmulq_f32(x, omf), vmulq_f32(y, f));
+}
+
+// sharpenFraction over four fractions, in doubles two at a time.
+template <bool Fused>
+inline float32x4_t sharpen4(float32x4_t f, double mag) {
+    const float64x2_t m = vdupq_n_f64(mag), h = vdupq_n_f64(0.5), z = vdupq_n_f64(0), one = vdupq_n_f64(1);
+    auto two = [&](float64x2_t x) {
+        const float64x2_t t = vsubq_f64(x, h);
+        const float64x2_t r = Fused ? vfmaq_f64(h, t, m) : vaddq_f64(vmulq_f64(t, m), h);
+        return vbslq_f64(vcltq_f64(r, z), z, vbslq_f64(vcgtq_f64(r, one), one, r));  // std::clamp(r, 0, 1)
+    };
+    return vcvt_high_f32_f64(vcvt_f32_f64(two(vcvt_f64_f32(vget_low_f32(f)))), two(vcvt_high_f64_f32(f)));
+}
+
+// imagePixel four pixels a step. u and v are summed one pixel at a time, as the portable row sums them; the
+// samples are fetched one by one; the arithmetic is the portable arithmetic lane by lane.
+template <bool Fused>
+void sampleRowLanes(uint32_t* col, float* a, int n, const ImageSample& s) {
+    double u = s.u, v = s.v;
+    const float64x2_t dlw = vdupq_n_f64(double(s.lw)), dlh = vdupq_n_f64(double(s.lh));
+    const float64x2_t z = vdupq_n_f64(0), one = vdupq_n_f64(1), h = vdupq_n_f64(0.5), nh = vdupq_n_f64(-0.5);
+    const int32x4_t wmax = vdupq_n_s32(s.lw - 1), hmax = vdupq_n_s32(s.lh - 1), z32 = vdupq_n_s32(0), one32 = vdupq_n_s32(1);
+    const float32x4_t onef = vdupq_n_f32(1), k255 = vdupq_n_f32(255), ga = vdupq_n_f32(s.alpha);
+    const float32x4_t minCov = vdupq_n_f32(kMinCov), halff = vdupq_n_f32(.5f);
+    const bool shU = s.crisp && s.magU > 1, shV = s.crisp && s.magV > 1;
+    const uint32x4_t fill = vdupq_n_u32(s.fill);
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        alignas(16) double us[4], vs[4];
+        for (int k = 0; k < 4; ++k, u += s.du, v += s.dv) us[k] = u, vs[k] = v;
+        const float64x2_t u0 = vld1q_f64(us), u1 = vld1q_f64(us + 2), v0 = vld1q_f64(vs), v1 = vld1q_f64(vs + 2);
+        auto out2 = [&](float64x2_t uu, float64x2_t vv) {  // u < 0 || u >= 1 || v < 0 || v >= 1
+            return vorrq_u64(vorrq_u64(vcltq_f64(uu, z), vcgeq_f64(uu, one)), vorrq_u64(vcltq_f64(vv, z), vcgeq_f64(vv, one)));
+        };
+        const uint32x4_t outside = vcombine_u32(vmovn_u64(out2(u0, v0)), vmovn_u64(out2(u1, v1)));
+        if (vminvq_u32(outside) != 0) {
+            vst1q_u32(col + i, vdupq_n_u32(0));
+            vst1q_f32(a + i, vdupq_n_f32(0));
+            continue;
+        }
+        auto sx2 = [&](float64x2_t uu) { return Fused ? vfmaq_f64(nh, uu, dlw) : vsubq_f64(vmulq_f64(uu, dlw), h); };
+        auto sy2 = [&](float64x2_t vv) {
+            const float64x2_t t = vsubq_f64(one, vv);
+            return Fused ? vfmaq_f64(nh, t, dlh) : vsubq_f64(vmulq_f64(t, dlh), h);
+        };
+        const float32x4_t sx = vcvt_high_f32_f64(vcvt_f32_f64(sx2(u0)), sx2(u1));
+        const float32x4_t sy = vcvt_high_f32_f64(vcvt_f32_f64(sy2(v0)), sy2(v1));
+        const int32x4_t ix = vcvtmq_s32_f32(sx), iy = vcvtmq_s32_f32(sy);
+        float32x4_t fx = vsubq_f32(sx, vcvtq_f32_s32(ix)), fy = vsubq_f32(sy, vcvtq_f32_s32(iy));
+        if (shU) fx = sharpen4<Fused>(fx, s.magU);
+        if (shV) fy = sharpen4<Fused>(fy, s.magV);
+        alignas(16) int32_t x0[4], x1[4], y0[4], y1[4];
+        vst1q_s32(x0, vmaxq_s32(vminq_s32(ix, wmax), z32));
+        vst1q_s32(x1, vmaxq_s32(vminq_s32(vaddq_s32(ix, one32), wmax), z32));
+        vst1q_s32(y0, vmaxq_s32(vminq_s32(iy, hmax), z32));
+        vst1q_s32(y1, vmaxq_s32(vminq_s32(vaddq_s32(iy, one32), hmax), z32));
+        alignas(16) uint32_t t00[4], t10[4], t01[4], t11[4];
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t* r0 = s.src + size_t(y0[k]) * size_t(s.lw);
+            const uint32_t* r1 = s.src + size_t(y1[k]) * size_t(s.lw);
+            t00[k] = r0[x0[k]], t10[k] = r0[x1[k]], t01[k] = r1[x0[k]], t11[k] = r1[x1[k]];
+        }
+        const uint32x4_t q00 = vld1q_u32(t00), q10 = vld1q_u32(t10), q01 = vld1q_u32(t01), q11 = vld1q_u32(t11);
+        const float32x4_t omfx = vsubq_f32(onef, fx), omfy = vsubq_f32(onef, fy);
+        auto ch = [&](auto k) {
+            constexpr int K = decltype(k)::value;
+            const float32x4_t ta = mix<Fused>(channel<K>(q00), channel<K>(q10), fx, omfx);
+            const float32x4_t tb = mix<Fused>(channel<K>(q01), channel<K>(q11), fx, omfx);
+            return mix<Fused>(ta, tb, fy, omfy);
+        };
+        float32x4_t al = vmulq_f32(vdivq_f32(ch(std::integral_constant<int, 3>{}), k255), ga);
+        if (s.m) {
+            uint32_t mb;
+            std::memcpy(&mb, s.m + i, 4);
+            const uint32x4_t mw = vmovl_u16(vget_low_u16(vmovl_u8(vcreate_u8(uint64_t(mb)))));
+            al = vmulq_f32(al, vdivq_f32(vcvtq_f32_u32(mw), k255));
+        }
+        const uint32x4_t keep = vbicq_u32(vmvnq_u32(vcleq_f32(al, minCov)), outside);
+        uint32x4_t c = fill;
+        if (!s.stencil) {
+            auto byte = [&](float32x4_t x) { return vcvtq_u32_f32(vaddq_f32(x, halff)); };
+            c = vorrq_u32(vorrq_u32(byte(ch(std::integral_constant<int, 0>{})),
+                                    vshlq_n_u32(byte(ch(std::integral_constant<int, 1>{})), 8)),
+                          vshlq_n_u32(byte(ch(std::integral_constant<int, 2>{})), 16));
+        }
+        vst1q_u32(col + i, vandq_u32(c, keep));
+        vst1q_f32(a + i, vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(al), keep)));
+    }
+    sampleRowTail(col, a, i, n, u, v, s);
+}
+
+// As gradRow: the fused lanes where the build is known to fuse as clang does, the portable row where it fuses
+// some other way.
+void sampleRow(uint32_t* col, float* a, int n, const ImageSample& s) {
+#if defined(__clang__)
+    constexpr bool kKnownFusion = true;
+#else
+    constexpr bool kKnownFusion = false;
+#endif
+    static const int mode = !fusesMulAdd() ? 0 : kKnownFusion ? 1 : -1;
+    if (mode == 0) sampleRowLanes<false>(col, a, n, s);
+    else if (mode == 1) sampleRowLanes<true>(col, a, n, s);
+    else sampleRowPortable(col, a, n, s);
+}
+constexpr auto kSampleRow = &sampleRow;
+#else
+// 32-bit ARM: no vector doubles, floor or float divide; the portable row.
+constexpr auto kSampleRow = &sampleRowPortable;
+#endif
+
+const Kernels kNeon{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, kGradRow, kSampleRow};
 
 }  // namespace
 

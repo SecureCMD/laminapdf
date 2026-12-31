@@ -176,13 +176,62 @@ if(APPLE AND _tj_narch GREATER 1)
 elseif(CMAKE_OSX_ARCHITECTURES)
   list(APPEND _tj_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
 endif()
+# Its SIMD code for x86 and x86-64 is assembled with NASM (or Yasm), found on PATH or given as
+# CMAKE_ASM_NASM_COMPILER. Without one, configuring fails unless LEYENDA_REQUIRE_JPEG_SIMD is OFF; ARM targets build
+# their SIMD code with the C compiler.
+option(LEYENDA_REQUIRE_JPEG_SIMD "Fail to configure an x86 or x86-64 build that cannot build the SIMD code of libjpeg-turbo" ON)
+function(_tj_is_x86 out arch)
+  string(TOLOWER "${arch}" arch)
+  if(arch MATCHES "^(x86_64|amd64|x64|i[3-6]86|x86)$")
+    set(${out} ON PARENT_SCOPE)
+  else()
+    set(${out} OFF PARENT_SCOPE)
+  endif()
+endfunction()
+if(_tj_narch EQUAL 1)
+  set(_tj_target_arch ${CMAKE_OSX_ARCHITECTURES})
+elseif(ANDROID_ABI)
+  set(_tj_target_arch ${ANDROID_ABI})
+elseif(CMAKE_C_COMPILER_ARCHITECTURE_ID)
+  set(_tj_target_arch ${CMAKE_C_COMPILER_ARCHITECTURE_ID})
+else()
+  set(_tj_target_arch ${CMAKE_SYSTEM_PROCESSOR})
+endif()
+_tj_is_x86(_tj_x86 "${_tj_target_arch}")
+foreach(_tj_a IN LISTS CMAKE_OSX_ARCHITECTURES)
+  _tj_is_x86(_tj_ax "${_tj_a}")
+  if(_tj_ax)
+    set(_tj_x86 ON)
+  endif()
+endforeach()
+if(CMAKE_ASM_NASM_COMPILER)
+  list(APPEND _tj_args "-DCMAKE_ASM_NASM_COMPILER=${CMAKE_ASM_NASM_COMPILER}")
+endif()
+set(_tj_require OFF)
 # A NASM assembler from the toolchain that cannot be started on this host: no SIMD code.
 if(CMAKE_CROSSCOMPILING AND CMAKE_ASM_NASM_COMPILER)
   execute_process(COMMAND ${CMAKE_ASM_NASM_COMPILER} --version RESULT_VARIABLE _tj_nasm OUTPUT_QUIET ERROR_QUIET)
   if(NOT _tj_nasm MATCHES "^[0-9]+$")
+    if(_tj_x86 AND LEYENDA_REQUIRE_JPEG_SIMD)
+      message(FATAL_ERROR "${CMAKE_ASM_NASM_COMPILER} cannot be started (${_tj_nasm}): libjpeg-turbo needs it for its "
+                          "SIMD code. Give a NASM that runs here as CMAKE_ASM_NASM_COMPILER, or build without SIMD "
+                          "with -DLEYENDA_REQUIRE_JPEG_SIMD=OFF.")
+    endif()
     message(STATUS "libjpeg-turbo without SIMD: ${CMAKE_ASM_NASM_COMPILER} cannot be started (${_tj_nasm})")
     list(APPEND _tj_args -DWITH_SIMD=OFF)
+  elseif(_tj_x86 AND LEYENDA_REQUIRE_JPEG_SIMD)
+    set(_tj_require ON)
   endif()
+elseif(_tj_x86 AND LEYENDA_REQUIRE_JPEG_SIMD)
+  set(_tj_require ON)
+endif()
+if(_tj_require AND NOT CMAKE_ASM_NASM_COMPILER AND NOT DEFINED ENV{ASM_NASM})
+  find_program(LEYENDA_NASM NAMES nasm yasm)
+  if(NOT LEYENDA_NASM)
+    message(FATAL_ERROR "No NASM or Yasm found: libjpeg-turbo needs one for its SIMD code on x86. Install NASM, give it "
+                        "as CMAKE_ASM_NASM_COMPILER, or build without SIMD with -DLEYENDA_REQUIRE_JPEG_SIMD=OFF.")
+  endif()
+  list(APPEND _tj_args "-DCMAKE_ASM_NASM_COMPILER=${LEYENDA_NASM}")
 endif()
 set(_tj_url https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.2/libjpeg-turbo-3.1.2.tar.gz)
 set(_tj_hash SHA256=8f0012234b464ce50890c490f18194f913a7b1f4e6a03d6644179fa0f867d0cf)
@@ -194,14 +243,13 @@ set(_tj_common
   -DENABLE_SHARED=OFF
   -DWITH_TURBOJPEG=ON
   -DWITH_TOOLS=OFF
-  -DWITH_TESTS=OFF
-  -DREQUIRE_SIMD=OFF)
+  -DWITH_TESTS=OFF)
 if(NOT _tj_archs)
   ExternalProject_Add(libjpeg_turbo_ext
     URL ${_tj_url}
     URL_HASH ${_tj_hash}
     DOWNLOAD_EXTRACT_TIMESTAMP ON
-    CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${_tj_prefix} ${_tj_common}
+    CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${_tj_prefix} ${_tj_common} -DREQUIRE_SIMD=${_tj_require}
     BUILD_BYPRODUCTS ${_tj_lib})
 else()
   set(_tj_parts "")
@@ -209,12 +257,18 @@ else()
   list(GET _tj_archs 0 _tj_first)
   foreach(_tj_arch IN LISTS _tj_archs)
     set(_tj_p ${_tj_prefix}-${_tj_arch})
+    _tj_is_x86(_tj_arch_x86 "${_tj_arch}")
+    if(_tj_arch_x86 AND LEYENDA_REQUIRE_JPEG_SIMD)
+      set(_tj_arch_require ON)
+    else()
+      set(_tj_arch_require OFF)
+    endif()
     ExternalProject_Add(libjpeg_turbo_ext_${_tj_arch}
       URL ${_tj_url}
       URL_HASH ${_tj_hash}
       DOWNLOAD_EXTRACT_TIMESTAMP ON
       CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${_tj_p} ${_tj_common}
-        -DCMAKE_OSX_ARCHITECTURES=${_tj_arch} -DCMAKE_SYSTEM_PROCESSOR=${_tj_arch}
+        -DCMAKE_OSX_ARCHITECTURES=${_tj_arch} -DCMAKE_SYSTEM_PROCESSOR=${_tj_arch} -DREQUIRE_SIMD=${_tj_arch_require}
       BUILD_BYPRODUCTS ${_tj_p}/lib/libturbojpeg.a)
     list(APPEND _tj_parts ${_tj_p}/lib/libturbojpeg.a)
     list(APPEND _tj_steps libjpeg_turbo_ext_${_tj_arch})

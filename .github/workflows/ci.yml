@@ -23,6 +23,15 @@ jobs:
         os: [ubuntu-24.04, macos-15, macos-15-intel, windows-2022]
     steps:
       - uses: actions/checkout@v5
+      - name: Assembler
+        if: runner.arch == 'X64'
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y nasm ;;
+            macOS) brew install nasm ;;
+            Windows) choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH" ;;
+          esac
       - name: Viewer dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev
@@ -39,6 +48,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      - name: Assembler
+        if: runner.arch == 'X64'
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y nasm ;;
+            macOS) brew install nasm ;;
+            Windows) choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH" ;;
+          esac
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DLEYENDA_SANITIZE=address,undefined
       - name: Build
@@ -63,6 +81,15 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - name: Assembler
+        if: runner.arch == 'X64'
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y nasm ;;
+            macOS) brew install nasm ;;
+            Windows) choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH" ;;
+          esac
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLEYENDA_DOTNET=ON -DLEYENDA_AI_TOOLS=OFF -DLEYENDA_TOOLS=OFF
       - name: Build
@@ -124,6 +151,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Assembler
+        if: runner.arch == 'X64'
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y nasm ;;
+            macOS) brew install nasm ;;
+            Windows) choco install nasm -y --no-progress && echo 'C:\Program Files\NASM' >> "$GITHUB_PATH" ;;
+          esac
       - name: Kotlin compiler
         shell: bash
         run: |

@@ -91,6 +91,7 @@ struct RasterStats {
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint64_t rowsDeferred = 0;  // fast path for clip chains: band rows a fill left pending
     uint64_t ringRows = 0;  // fast path for chains of star-shaped clips: band rows copied from the settled page
+    uint64_t needleFills = 0;  // fills drawn by the fast path for needles (kFastCrossingPath; per band)
     // RasterOptions::exactOverlaps: pixels given the union of the stroke pieces in them. [0]: one overlapping pair
     // of pieces; then several pairs, by the number of pieces partly covering the pixel: 3, 4, 5, more (the last
     // measured on sample lines, the others exact)

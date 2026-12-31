@@ -21,6 +21,7 @@
 #include "fastpath/fast_clip_rings.h"
 #include "fastpath/fast_dot_cloud.h"
 #include "fastpath/fast_paths.h"
+#include "fastpath/fast_needles.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "gpu/gpu.h"
@@ -440,6 +441,19 @@ struct ThinDenShare {
     static constexpr int kCell = 16;
     std::vector<float> den;
     int cols = 0, rows = 0;
+};
+
+// Needles of crossing-path fills (fast path kFastCrossingPath), cut once for all the bands of a page.
+struct NeedleShare {
+    static constexpr size_t kMax = 4;
+    struct Entry {
+        const DL* d;
+        const Cmd* c;
+        Mat m;
+        std::shared_ptr<const NeedleSet> s;  // null: the path does not fit
+    };
+    std::mutex mu;
+    std::vector<Entry> entries;
 };
 
 struct LatData {
@@ -1640,6 +1654,64 @@ private:
         return dense;
     }
 
+    // Fast path kFastCrossingPath (fast_needles.h): a nonzero fill of very many needles, drawn as their union, with
+    // its other loops drawn here by the general path. False, having drawn nothing, when it does not fit.
+    NeedleRowScratch needleScratch_;
+    std::shared_ptr<const NeedleSet> needleSet(const DL& d, const Cmd& c, const Mat& M) {
+        std::lock_guard<std::mutex> lk(needleShare_->mu);
+        for (const NeedleShare::Entry& e : needleShare_->entries)
+            if (e.d == &d && e.c == &c && std::memcmp(&e.m, &M, sizeof(Mat)) == 0) return e.s;
+        const PathData pd = pathOf(d, c, M, -1.f);  // the whole path
+        auto s = std::make_shared<NeedleSet>();
+        std::shared_ptr<const NeedleSet> r;
+        if (buildNeedles(pd.verbs, pd.nv, pd.pts, M, *s)) r = std::move(s);
+        needleShare_->entries.push_back({&d, &c, M, r});
+        if (needleShare_->entries.size() > NeedleShare::kMax) needleShare_->entries.erase(needleShare_->entries.begin());
+        return r;
+    }
+    bool needleFill(const DL& d, const Cmd& c, const Mat& M) {
+        if (!(opt_.fastPaths & kFastCrossingPath) || !needleShare_ || c.b < kDenseMinVerbs || (c.flags & kEvenOdd) ||
+            vpx_ != 1.f || pen_ || sampling_ || maskOut_ || opposite_ || forceDense_)
+            return false;
+        const std::shared_ptr<const NeedleSet> set = needleSet(d, c, M);
+        if (!set) return false;
+        if (!set->restVerbs.empty()) {
+            const uint32_t n = uint32_t(set->restVerbs.size());
+            startCapture(n);
+            emitFillRaw(set->restVerbs.data(), n, set->restPts.data(), M);
+            if (captureDense()) {
+                startCapture(n, kStoreOnly);
+                emitFillRaw(set->restVerbs.data(), n, set->restPts.data(), M);
+            }
+            densify(false);
+        }
+        settleDeep();
+        st.needleFills++;
+        needleRows(*set, Y0_, Y1_, W_, needleScratch_, [&](int y, const float* open, int x0, int x1) {
+            const int r = y - Y0_;
+            x1 = std::min(x1, W_ - 1);
+            if (x0 > x1) return;
+            float* row = &acc_[size_t(r) * S_];
+            float v = 0;
+            for (int x = 0; x < x0; ++x) v += row[x];
+            float prev = 0;
+            for (int x = x0; x <= x1; ++x) {
+                const float orig = row[x];
+                v += orig;
+                // the coverage the rest leaves (either sign: its outlines may turn either way) and the needles'
+                const float av = std::fabs(v);
+                const float dlt = av >= 1.f ? 0.f : std::copysign(1.f - open[x] * (1.f - av), v) - v;
+                row[x] = orig + (dlt - prev);
+                prev = dlt;
+            }
+            row[x1 + 1] -= prev;
+            mark(r, x0, x1 + 1);
+            rmin_ = std::min(rmin_, r);
+            rmax_ = std::max(rmax_, r);
+        });
+        return true;
+    }
+
     void path(const DL& d, const Cmd& c, const Mat& M, float sc) {
         const Paint& p = (*paints_)[c.paint];
         if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
@@ -1649,20 +1721,22 @@ private:
             combining_ = wantSamples(p.fillShade != 0) && !(loneNow_ && clips_.back().mask < 0);  // alone: the plain blend
             sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;  // outlines of thousands of pieces: costly, gain little
             opposite_ = (c.flags & kOpposite) != 0;
-            if (wholeBlock() || c.b < kDenseMinVerbs) {
+            if (needleFill(d, c, M)) {
+            } else if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
                 if (captureDense()) {
                     startCapture(c.b, kStoreOnly);
                     emitFill(d, c, M);
                 }
+                densify((c.flags & kEvenOdd) != 0);
             } else {
                 const bool dense = measure([&] { emitFill(d, c, M); });
                 startCapture(c.b, dense ? kStore : kNoCapture);
                 denseKnown_ = dense;
                 emitFill(d, c, M);
+                densify((c.flags & kEvenOdd) != 0);
             }
-            densify((c.flags & kEvenOdd) != 0);
             opposite_ = false;
             if (p.fillShade) { shade_ = prepShade(p.fillShade, M); if (!shade_) { discard(); return; } }
             composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
@@ -7871,6 +7945,7 @@ private:
 
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
+    NeedleShare* needleShare_ = nullptr;  // set by rasterize: needles of crossing-path fills (needleFill)
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
     double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
@@ -8350,6 +8425,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
+    NeedleShare needleShare;
     ThinDenShare thinDen;
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     PtShare ptShare;
@@ -8373,6 +8449,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.rings_ = ringsOn ? &rings : nullptr;
         band.latShare_ = &latShare;
+        band.needleShare_ = &needleShare;
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
         band.stackTop_ = stackHere();
@@ -8398,6 +8475,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         *st = {};
         for (auto& s : sts) {
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills;
+            st->needleFills += s.needleFills;
             st->dropped |= s.dropped;
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;

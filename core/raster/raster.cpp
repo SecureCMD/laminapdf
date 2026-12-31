@@ -20,9 +20,10 @@
 #include "fastpath/fast_clip_chain.h"
 #include "fastpath/fast_clip_rings.h"
 #include "fastpath/fast_dot_cloud.h"
-#include "fastpath/fast_paths.h"
 #include "fastpath/fast_needles.h"
+#include "fastpath/fast_paths.h"
 #include "fastpath/fast_point_quadrature.h"
+#include "fastpath/stroke_lattice.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "gpu/gpu.h"
@@ -492,6 +493,12 @@ struct DenseShare {
     };
     std::mutex mu;
     std::unordered_map<Key, std::shared_future<bool>, Hash> dense;  // the first band to ask decides, the others wait
+};
+
+// Fast path kFastStrokeLattice: the lattice of each stroked path, found once for all the bands of a page.
+struct StrokeLatShare {
+    std::mutex mu;
+    std::unordered_map<const Cmd*, std::shared_ptr<const StrokeLattice>> map;
 };
 
 // Textures of point-sampled groups (Band::pointGroup), shared by the bands of a page. Each is immutable once
@@ -1815,6 +1822,10 @@ private:
             // where a line's is a length): its disc shrinks to keep the dot's own area.
             dotScale_ = wdev > 0.f && wdev < 1.f && !thinFull_ ? std::sqrt(wdev) : 1.f;
             StrokeStyle ss{p.cap, p.join, p.miter};
+            if ((opt_.fastPaths & kFastStrokeLattice) && strokeLattice(d, c, M, p, wdev)) {
+                sampling_ = combining_ = false;
+                return;
+            }
             if (wdev >= 1.f) setPen(p, M);  // thinner lines keep the round pen: their shape does not show
             const std::vector<float>* dash = nullptr;
             float phase = 0;
@@ -8085,6 +8096,9 @@ public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
     NeedleShare* needleShare_ = nullptr;  // set by rasterize: needles of crossing-path fills (needleFill)
     DenseShare* denseShare_ = nullptr;  // set by rasterize: thin strokes' density, decided once for its bands
+    StrokeLatShare* strokeLatShare_ = nullptr;  // set by rasterize: stroke lattices shared across its bands
+    std::vector<double> cov_;                   // fast path kFastStrokeLattice: a band's coverage
+#include "raster/fast_stroke_lattice.inc"
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
     double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
@@ -8566,6 +8580,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     LatShare latShare;
     NeedleShare needleShare;
     DenseShare denseShare;
+    StrokeLatShare strokeLatShare;
     ThinDenShare thinDen;
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     PtShare ptShare;
@@ -8591,6 +8606,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.latShare_ = &latShare;
         band.needleShare_ = &needleShare;
         band.denseShare_ = &denseShare;
+        band.strokeLatShare_ = &strokeLatShare;
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
         band.stackTop_ = stackHere();

@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <numbers>
 #include <unordered_map>
 
 namespace leyenda::fastpath {
@@ -36,7 +37,7 @@ constexpr double kRingsTolerance = 1.0 / 64;  // flatness of the chords, in devi
 struct OctantSplits {
     double t[kOctant - 1];
     OctantSplits() {
-        for (int k = 1; k < kOctant; ++k) t[k - 1] = std::tan(k * M_PI / (4 * kOctant));
+        for (int k = 1; k < kOctant; ++k) t[k - 1] = std::tan(k * std::numbers::pi / (4 * kOctant));
     }
 };
 const OctantSplits kSplits;
@@ -54,7 +55,7 @@ int sectorAt(V2 v) {
     return std::clamp(int(th + half), 0, kSectors - 1);
 }
 V2 rayOf(int s) {
-    const double t = -M_PI + 2 * M_PI * (s % kSectors) / kSectors;
+    const double t = -std::numbers::pi + 2 * std::numbers::pi * (s % kSectors) / kSectors;
     return {std::cos(t), std::sin(t)};
 }
 // Whether a curve turns one way around o by less than half a turn (its control points do): then so does every

@@ -419,6 +419,18 @@ TEST_CASE("render: fast glyphs are drawn alike at one quarter-pixel phase and re
     CHECK(again == f.px);
     CHECK(st2.glyphMisses == 0);
     CHECK(st2.glyphHits >= 2);
+    // At another scale (12 and 48 px per em: doubles alike in their low bits; the same phases) the glyphs are drawn anew.
+    {
+        const Viewport half = fitViewport(c1.pd, 0, 100, 0);
+        std::vector<uint32_t> own(size_t(half.w) * size_t(half.h), 0xffffffffu), cached = own;
+        RasterOptions bare;
+        bare.glyphPhase = GlyphPhase::kQuarter;
+        rasterize(c1.pd, half, own.data(), bare, nullptr);
+        RasterStats st3;
+        rasterize(c1.pd, half, cached.data(), ro, &st3);
+        CHECK(cached == own);
+        CHECK(st3.glyphMisses >= 1);
+    }
     // Another document's font program is another glyph, though its outline is the same.
     const Rendered c2 = render(pdf, fast);
     CHECK(c2.px == f.px);

@@ -430,7 +430,8 @@ void sameHoweverCut(const std::string& pdf, const char* name, bool whole = false
     std::remove(path.c_str());
 }
 
-std::string pageOf(const std::string& contents, const std::string& resources, const std::string& extra = "") {
+std::string pageOf(const std::string& contents, const std::string& resources, const std::string& extra = "",
+                   const std::string& more = "") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
     b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
@@ -439,6 +440,7 @@ std::string pageOf(const std::string& contents, const std::string& resources, co
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>");
     if (!extra.empty()) b.add(extra);  // object 7
+    if (!more.empty()) b.add(more);    // object 8
     return b.build();
 }
 
@@ -563,4 +565,32 @@ TEST_CASE("inline images longer than the window contents are read through end wh
         sameHoweverCut(pageOf(head + std::string(window - before - head.size(), 'x') + "\nq 50 0 0 50 10 100 cm BI /W 8 /H 8 "
                               "/BPC 8 /CS /G ID " + samples(64) + end, ""), "inline-edge", true);
     }
+}
+
+TEST_CASE("parallel interpretation: a state whose soft mask was replaced comes back the same") {
+    // A mask with two clips above it (one deeper than the mask's own place takes the other's); inside q ... Q, another mask with another clip in its place. The Q brings the
+    // first ones back, a q ... Q pair follows, and then the first mask is ended under its clips.
+    std::string s;
+    for (int i = 0; i < 100; ++i) {
+        const std::string x = std::to_string((i * 37) % 120), y = std::to_string((i * 53) % 200);
+        const auto fills = [&](int n, const char* rgb) {
+            std::string f = std::string(rgb) + " rg\n";
+            for (int k = 0; k < n; ++k) f += std::to_string((i * 7 + k * 31) % 190) + " " + std::to_string((i * 11 + k * 17) % 270) + " 9 9 re f\n";
+            return f;
+        };
+        s += "q /M gs " + x + " " + y + " 90 60 re W n\n" + std::to_string((i * 37) % 120 + 30) + " " + y +
+             " 90 40 re W n\n" + fills(i % 5, "0.2 0.6 0.1");
+        s += "q /L gs " + y + " " + x + " 40 90 re W n\n" + fills(1 + i % 7, "0.7 0.1 0.5");
+        s += "0 0 200 280 re f\n" + fills(i % 11, "0.1 0.2 0.9") + "Q\n" + fills(i % 6, "0.9 0.6 0.1");
+        s += "q 1 0 0 1 3 3 cm " + fills(1 + i % 3, "0.3 0.3 0.3") + "Q\n";
+        s += "/N gs 0.5 0.8 0.9 rg 0 0 200 280 re f Q\n" + fills(i % 13, "0.4 0.9 0.4");
+    }
+    std::string mask2 = "0.3 g 0 0 200 280 re f";
+    mask2 = "<< /Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS /DeviceGray >> /Length " +
+            std::to_string(mask2.size()) + " >>\nstream\n" + mask2 + "\nendstream";
+    sameHoweverCut(pageOf(s, "/ExtGState << /M << /SMask << /S /Luminosity /G 7 0 R >> >> /L << /SMask << /S /Luminosity /G 8 0 R "
+                             ">> >> /N << /SMask /None >> >>",
+                          streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS "
+                                    "/DeviceGray >>", "0.6 g 0 0 200 280 re f"), mask2),
+                   "mask-back");
 }

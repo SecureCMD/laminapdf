@@ -3701,6 +3701,9 @@ private:
                 c.clipEO = g.op == K("W*");
                 return true;
             case K("Q"):  // the clips it pops are popped by the segment
+                // Back to a state whose soft mask was replaced: its mask and clips are pushed again, from and to
+                // copies the page's thread keeps.
+                if (!c.stack.empty() && c.stack.back().rebuild) return false;
                 if (!c.stack.empty()) {
                     c.gs = c.stack.back();
                     c.stack.pop_back();

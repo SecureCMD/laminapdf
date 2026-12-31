@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "check.h"
+#include "fastpath/fast_paths.h"
 #include "function/fast_calculator.h"
 #include "function/function.h"
 #include "pdf_builder.h"
@@ -27,7 +28,7 @@ struct Pair {
 };
 
 // Parses the function twice: once as is, once through the fast path.
-Pair build(const std::string& dict, const std::string& ps) {
+Pair build(const std::string& dict, const std::string& ps, uint32_t paths = 0xffffffffu) {
     Pair p;
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");
@@ -44,7 +45,7 @@ Pair build(const std::string& dict, const std::string& ps) {
     p.general = PdfFunction::parse(*p.doc, r);
     std::unique_ptr<PdfFunction> g = PdfFunction::parse(*p.doc, r);
     const PdfFunction* raw = g.get();
-    p.fast = fastCalculator(*p.doc, r, std::move(g));
+    p.fast = fastCalculator(*p.doc, r, std::move(g), paths);
     p.accepted = p.fast && p.fast.get() != raw;
     return p;
 }
@@ -178,4 +179,32 @@ TEST_CASE("fast calculator: rounds whose values could leave the integers are lef
 TEST_CASE("fast calculator: small functions keep the general evaluator") {
     const Pair p = build("/FunctionType 4 /Domain [0 1] /Range [0 1]", "{ dup 0.5 lt { 2 mul } { 1 exch sub } ifelse }");
     CHECK(p.fast && !p.accepted);
+}
+
+TEST_CASE("fast calculator: rounds modulo powers of two on short lanes") {
+    // Stretches modulo 4096 and 65536 (by mod and by and, mixing by add and xor, products up to 2^31), and a
+    // single such round between rounds modulo a prime, whose new x must stay its unreduced input.
+    std::string ps = "{ cvi exch cvi exch\ndup 7 mul 11 add 3 -1 roll add 4096 mod\n";  // y up to 10^5 becomes x
+    for (int i = 0; i < 1600; ++i) {
+        const int k = (i * 7919) % 4001, c = 2 + (i * 104729) % 4093;
+        const int part = i / 400;
+        const std::string mix = i % 3 ? "add" : "xor";
+        if (part == 0 || part == 2 || i == 1000)
+            ps += (i % 2 ? "dup dup mul " : "dup " + std::to_string(c) + " mul ") + std::to_string(k) + " add 3 -1 roll add 30011 mod\n";
+        else if (part == 1)
+            ps += (i % 2 ? "dup dup mul " : "dup " + std::to_string(c) + " mul ") + std::to_string(k) + " add 3 -1 roll " + mix +
+                  (i % 4 < 2 ? " 4095 and\n" : " 4096 mod\n");
+        else
+            ps += "dup " + std::to_string(2 + (i * 104729) % 29999) + " mul " + std::to_string(k) + " add 3 -1 roll " + mix +
+                  (i % 2 ? " 65535 and\n" : " 65536 mod\n");
+        if (i == 1100) ps += "dup 7 mul 11 add 3 -1 roll add 4096 mod\n";  // a lone round modulo 2^12
+    }
+    ps += "exch 65535 div exch 65535 div }";
+    const std::string dict = "/FunctionType 4 /Domain [0 100000 0 100000] /Range [0 1 0 1]";
+    const Pair on = build(dict, ps), off = build(dict, ps, ~uint32_t(kFastCalcLanes16));
+    CHECK(on.accepted && off.accepted);
+    if (!on.accepted || !off.accepted) return;
+    CHECK(differences(on, 2, 0, 100000, 0, 100000, 40) == 0);
+    CHECK(differences(off, 2, 0, 100000, 0, 100000, 40) == 0);
+    CHECK(differences(on, 2, 99990, 100000, 99990, 100000, 8) == 0);
 }

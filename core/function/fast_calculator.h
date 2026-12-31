@@ -6,6 +6,7 @@
 // rounds on two values, run in int32 once the values are proven to fit. Programs of another form, and anything
 // not proven to give the general evaluator's result, stay on the general path.
 #pragma once
+#include <cstdint>
 #include <memory>
 
 #include "function/function.h"
@@ -14,6 +15,8 @@ namespace leyenda {
 
 // The fast form of the calculator function o when its program fits (general: the same function as parsed by
 // PdfFunction::parse, which the fast form keeps for what it does not do itself); otherwise general itself.
-std::unique_ptr<PdfFunction> fastCalculator(Document& doc, const Obj& o, std::unique_ptr<PdfFunction> general);
+// paths: the FastPath bits in force (kFastCalcLanes16 among them).
+std::unique_ptr<PdfFunction> fastCalculator(Document& doc, const Obj& o, std::unique_ptr<PdfFunction> general,
+                                            uint32_t paths = 0xffffffffu);
 
 }  // namespace leyenda

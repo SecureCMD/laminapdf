@@ -574,6 +574,85 @@ TEST_CASE("render: text drawn twice is combined with itself, text alone draws as
     CHECK(a.px == b.px);
 }
 
+TEST_CASE("render: text that meets other shapes gives the same pixels whether every glyph is sampled or not") {
+    // Runs over an image's interior and edge, over the seam of two abutting fills (pixels holding regions), runs
+    // side by side, glyphs over each other within a run, runs a translucent box, a thin bar and another run are
+    // drawn over later, text in a form drawn into the page, in an isolated knockout group and under a soft mask.
+    // The same page drawn inside a clip that is not a rectangle but holds the whole page: no command inside it
+    // is known alone, so every glyph is sampled. The two give the same pixels, at band heights from 1 to 64
+    // rows and at one and three threads. (Exact glyphs: glyphs drawn from their masks are drawn so only alone,
+    // which the clip changes. A run alone and the same run sampled can round a level apart at the edge of a
+    // glyph with some compilers: a pixel or two may differ by one level, none by more.)
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    std::string rgb;
+    for (int i = 0; i < 16; ++i) rgb += std::string(1, char(40 + 13 * i)) + char(200 - 9 * i) + char(90 + 5 * (i % 4));
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    const std::string group = streamObj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /K true >> /Resources << " +
+            font + " /ExtGState << /GS1 << /ca 0.5 >> >> >>",
+        "/GS1 gs 0.9 0.1 0.1 rg 52.3 20.2 20 10 re f 0 0 1 rg BT /F1 8 Tf 50.5 22.1 Td (Grouped ink) Tj ET "
+        "BT /F1 8 Tf 51.5 26.1 Td (Grouped ink) Tj ET");
+    const std::string smask = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency "
+                                        "/CS /DeviceGray >>",
+                                        "0.3 g 0 0 100 100 re f 1 g 0 0 50 100 re f");
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << " + font + " >>",
+                                       "0 0 0 rg BT /F1 7 Tf 55.1 8.3 Td (Formed text) Tj ET 0.5 0.5 0.5 rg 70.2 7.5 10 4 re f "
+                                       "BT /F1 7 Tf 55.1 2.3 Td (Formed apart) Tj ET");
+    const std::string res = font + " /XObject << /Im0 5 0 R /Fg0 6 0 R /Fm0 8 0 R >> /ExtGState << /GS1 << /ca 0.5 >> "
+                                   "/GS2 << /SMask << /S /Luminosity /G 7 0 R >> >> >>";
+    const std::string content =
+        "1 0.9 0.8 rg 0 0 100 100 re f q 40.3 55.2 30.1 20.4 cm /Im0 Do Q "
+        "0.2 0.5 0.8 rg 10.25 10.3 20.4 15.1 re f 0.8 0.3 0.2 rg 30.65 10.3 15.3 15.1 re f 0 0 0 rg "
+        "BT /F1 9 Tf 35.3 66.4 Td (Over the image) Tj ET BT /F1 9 Tf 46.1 60.2 Td (inside) Tj ET "
+        "BT /F1 8 Tf 8.1 30.2 Td [(Kerned)400(together)300(ink)] TJ ET "
+        "BT /F1 8 Tf 12.7 18.6 Td (Abutting) Tj ET BT /F1 8 Tf 12.7 12.1 Td (seam) Tj ET "
+        "BT /F1 7 Tf 5.2 45.1 Td (Side) Tj ET BT /F1 7 Tf 19.9 45.1 Td (by side) Tj ET "
+        "BT /F1 7 Tf 4.6 88.3 Td (Struck later and apart) Tj ET BT /F1 7 Tf 4.6 80.3 Td (Under later text) Tj ET "
+        "/Fm0 Do /Fg0 Do q /GS2 gs 0.1 0.4 0.1 rg BT /F1 8 Tf 5.5 52.4 Td (Under a mask) Tj ET Q "
+        "q /GS1 gs 0 0.6 0 rg 20.3 86.1 15.2 5.4 re f Q 0 0 0 rg 40.2 87.0 0.7 4 re f "
+        "0.6 0 0.6 rg BT /F1 7 Tf 30.2 79.6 Td (over) Tj ET ";
+    const std::vector<std::string> objs{img, group, smask, form};
+    const std::string page = onePage(content, res, "", objs),
+                      sampled = onePage("q -50 -50 m 150 -50 l 160 150 l -50 150 l h W n " + content + "Q", res, "", objs);
+    for (int width : {300, 613})
+        for (int threads : {1, 3})
+            for (int bandH : {0, 1, 2, 3, 7, 16, 33, 64}) {
+                RenderSetup rs;
+                rs.width = width, rs.threads = threads, rs.bandH = bandH;
+                const Rendered a = render(page, rs), b = render(sampled, rs);
+                CHECK(a.ok);
+                CHECK(a.px.size() == b.px.size());
+                if (a.px.size() != b.px.size()) return;
+                size_t off = 0, far = 0;
+                for (size_t i = 0; i < a.px.size(); ++i) {
+                    int most = 0;
+                    for (int sh = 0; sh < 32; sh += 8)
+                        most = std::max(most, std::abs(int((a.px[i] >> sh) & 0xff) - int((b.px[i] >> sh) & 0xff)));
+                    off += most > 0;
+                    far += most > 1;
+                }
+                CHECK_MSG(far == 0 && off <= 2, std::to_string(width) + " px, " + std::to_string(threads) +
+                                                    " threads, bands of " + std::to_string(bandH) + ": " +
+                                                    std::to_string(off) + " pixels differ, " + std::to_string(far) +
+                                                    " by more than a level");
+            }
+    // Glyphs drawn from their masks: where every command is shared either way (the run struck later, the box and
+    // the bar over it), the glyphs not sampled are still drawn as their run is, not from masks.
+    for (int threads : {1, 3}) {
+        RenderSetup rs;
+        rs.width = 613, rs.threads = threads, rs.glyphPhase = GlyphPhase::kQuarter;
+        const Rendered a = render(page, rs), b = render(sampled, rs);
+        CHECK(a.ok);
+        if (a.px.size() != b.px.size()) continue;
+        size_t off = 0;
+        const double s = a.w / 100.0;
+        for (int y = int((100 - 95.5) * s); y < int((100 - 86.5) * s); ++y)
+            for (int x = int(4 * s); x < int(60 * s); ++x) off += a.at(x, y) != b.at(x, y);
+        CHECK_MSG(off <= 2, "glyphs from masks, " + std::to_string(threads) + " threads: " + std::to_string(off));
+    }
+}
+
 TEST_CASE("render: a solid straight stroke is the rectangle it fills, for text alone and text combined") {
     // Bars drawn as short thick strokes (two pieces, butt caps), text inside them, text drawn twice across their
     // edges and a translucent box: as a solid stroke the bars are known as rectangles; dashed longer than they

@@ -2365,11 +2365,17 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
             bold = scan && whole.night && p->scan_bold > 0;
         }
     }
+    // The plain way (no scan cleaning or widening) leaves the background to the bands, which paint it as they
+    // draw (separations take it as the colour under their inks); the others need it beforehand.
+    const bool plain = !clean && !bold;
+    uint32_t background = 0;
     if (p->background >> 24) {
         // 0xAARRGGBB -> RGBA bytes; drawn opaque whatever its alpha, as the page is.
         const uint32_t bg = look.map(0xff000000u | (p->background >> 16 & 0xff) | (p->background & 0xff00) |
                                      (p->background & 0xff) << 16);
-        for (int y = 0; y < h; ++y) std::fill_n(reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride), w, bg);
+        if (plain) background = bg;
+        else
+            for (int y = 0; y < h; ++y) std::fill_n(reinterpret_cast<uint32_t*>(base + size_t(y) * dst->stride), w, bg);
     } else if (bgra) {
         for (int y = 0; y < h; ++y) swapRB(base + size_t(y) * dst->stride, w);
     }
@@ -2398,6 +2404,7 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
     ro.glyphCache = &d->ctx->glyphs;
     ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;
     ro.stride = int(dst->stride / 4);
+    ro.background = background;
     ro.cancel = p->cancel ? &p->cancel->fired : nullptr;
     std::vector<uint8_t> hidden;
     if (p->layers && p->layers->doc == d && !page->pd.ocgTerms.empty()) {

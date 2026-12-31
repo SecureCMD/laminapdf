@@ -99,6 +99,15 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     RasterOptions ro = opt;
     ro.stride = w;
     ro.recolor = nullptr;
+    ro.background = 0xffffffffu;  // no ink: each plane's bands paint it as they draw
+    // The page's backdrop: with RasterOptions::background, that colour (the pixels are not read, and every one is
+    // written); else the pixels as they are.
+    const bool painted = (opt.background >> 24) != 0;
+    const int stride = opt.stride > 0 ? opt.stride : w;
+    auto backdrop = [&] {  // cancelled: the backdrop alone, as a cancelled raster leaves it
+        if (painted)
+            for (int y = 0; y < h; ++y) std::fill_n(pixels + size_t(y) * size_t(stride), w, opt.background);
+    };
     std::vector<size_t> order;
     for (size_t p = fused ? 4 : 0; p < planes; ++p) order.push_back(p);
     if (fused)
@@ -106,10 +115,8 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     for (size_t p : order) {
         uint32_t* const b = fused && p == 3 ? black.get() : buf.get();
         RasterStats ps;
-        if (!(s.cmyOnce && (p == 1 || p == 2))) {  // else: the inks drawn with plane 0, still in buf
-            parallel(n, 1 << 18, [b](size_t i0, size_t i1) { std::fill(b + i0, b + i1, 0xffffffffu); });  // no ink
+        if (!(s.cmyOnce && (p == 1 || p == 2)))  // else: the inks drawn with plane 0, still in buf
             rasterize(s.planes[p], vp, b, ro, &ps, &s.index[p]);
-        }
         if (st) {
             st->dropped |= ps.dropped;
             st->problems |= ps.problems;
@@ -119,6 +126,7 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
         }
         if (ps.cancelled) {
             if (st) st->cancelled = true;
+            backdrop();
             return;
         }
         if (fused && p < 4) continue;  // read in place below
@@ -131,7 +139,6 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
     const uint32_t* const cmy = buf.get();
     const uint32_t* const kb = black.get();
     const size_t spot0 = fused ? 0 : 4;  // first spot's copy
-    const int stride = opt.stride > 0 ? opt.stride : w;
     // Inks to the page colour, rows split across threads; runs of one ink combination (most of a page) convert
     // once.
     auto rows = [&](int y0, int y1) {
@@ -159,7 +166,7 @@ void drawSeparations(const Separations& s, const CmykGrid& toRGB, const Viewport
                     lastKey = key;
                     lastRgb = toRGB.toRGBA(c[0], c[1], c[2], c[3]);
                 }
-                const uint32_t rgb = lastRgb, bg = row[x];
+                const uint32_t rgb = lastRgb, bg = painted ? opt.background : row[x];
                 if ((rgb & 0xffffffu) == 0xffffffu) {  // no ink: the page as it is
                     row[x] = bg | 0xff000000u;
                     continue;

@@ -101,7 +101,10 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     Check(doc.Strict == StrictSpec.None);
     doc.Strict = StrictSpec.TextKnockout | StrictSpec.DeepNesting;
     Check(doc.Strict == (StrictSpec.TextKnockout | StrictSpec.DeepNesting));
-    Throws<LeyendaException>(() => doc.Strict = (StrictSpec)16);
+    Throws<LeyendaException>(() => doc.Strict = (StrictSpec)32);
+    doc.Strict = StrictSpec.PointBlend;
+    Check(doc.Strict == StrictSpec.PointBlend);
+    doc.Strict = StrictSpec.TextKnockout | StrictSpec.DeepNesting;
     Check(doc.Strict == (StrictSpec.TextKnockout | StrictSpec.DeepNesting));
     doc.Strict = StrictSpec.None;
     using (var strict = PdfDocument.Open(ctx, pdf, strict: StrictSpec.All))

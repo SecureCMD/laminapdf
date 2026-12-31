@@ -280,6 +280,7 @@ static int run(int argc, char** argv) {
     printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
            dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);
+    if (st.tinyShapes) printf("tiny shapes: %llu drawn at once\n", (unsigned long long)st.tinyShapes);
     printf("glyph cache: %llu found, %llu added\n", (unsigned long long)st.glyphHits,
            (unsigned long long)st.glyphMisses);
     if (ropt.exactOverlaps)

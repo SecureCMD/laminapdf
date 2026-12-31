@@ -14,6 +14,7 @@
 
 #include "check.h"
 #include "cpu/fork_join.h"
+#include "fastpath/fast_numbers.h"
 #include "pdf_builder.h"
 
 namespace leyenda {
@@ -321,4 +322,80 @@ TEST_CASE("fork-join: a piece's exception reaches the caller once every piece ha
     CHECK(sum.load() == 10);
     leyenda::forkJoin(0, [&](int) { sum = -1; });
     CHECK(sum.load() == 10);
+}
+
+TEST_CASE("numbers: the fast reading agrees with the general one, or leaves the token to it") {
+    uint32_t seed = 99;
+    const auto next = [&](uint32_t n) {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 9) % n;
+    };
+    const std::string chars = "00123456789.-+ex /";
+    size_t plain = 0, left = 0;
+    for (int i = 0; i < 300000; ++i) {
+        std::string t;
+        if (i % 3) {  // ordinary: a sign or none, digits, a point somewhere or none
+            if (next(3) == 0) t += '-';
+            const uint32_t digits = 1 + next(18), point = next(24);
+            for (uint32_t k = 0; k < digits; ++k) {
+                if (k == point) t += '.';
+                t += char('0' + next(10));
+            }
+            if (point == digits) t += '.';
+        } else {
+            for (uint32_t k = 0, n = 1 + next(8); k < n; ++k) t += chars[next(uint32_t(chars.size()))];
+        }
+        t += " \n[(/%x"[next(7)];
+        const size_t token = t.size();
+        t += std::string(next(4) ? 24 : next(24), ' ');
+        const uint8_t* const b = reinterpret_cast<const uint8_t*>(t.data());
+        const uint8_t* const e = b + t.size();
+        const uint8_t *p = b, *q = b;
+        double v = 0;
+        if (!leyenda::fastpath::plainNumber(p, e, v)) {
+            CHECK(p == b);
+            ++left;
+            continue;
+        }
+        ++plain;
+        bool isInt = false;
+        int64_t iv = 0;
+        const double w = leyenda::parseNumber(q, e, isInt, iv);
+        CHECK_MSG(p == q && !leyenda::malformedNumber(b, q, e) && std::memcmp(&v, &w, sizeof v) == 0, t.substr(0, token));
+    }
+    CHECK(plain > 50000);
+    CHECK(left > 50000);
+}
+
+TEST_CASE("numbers: tokens close to an ordinary number are left to the general reading") {
+    double v = 0;
+    const auto takes = [&](const std::string& t) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(t.data());
+        const uint8_t* const b = p;
+        const bool ok = leyenda::fastpath::plainNumber(p, b + t.size(), v);
+        CHECK_MSG(ok ? p > b : p == b, t);
+        return ok;
+    };
+    const std::string pad(24, ' ');
+    for (const char* t : {"1e5", "1E-3", "2.5e2", "+7", "+.5", "-.", ".", "-", "--4", "+-4", "..", "1..2", "1.2.3", "-..5", "3l",
+                          "3.l", "1-2", "1.-2", "1234567890123456", "0.1234567890123456", "123456789012345.6",
+                          "00000000000000000001", "99999999999999999999999", "1e999", "0x10", "1_0"})
+        CHECK_MSG(!takes(t + pad), t);
+    // The contents end inside the number or right after it: more might follow.
+    for (const char* t : {"1", "-", "12.", "12.5", "-0.25", "123456789012345"}) CHECK_MSG(!takes(t), t);
+    // Ordinary ones, their zero's sign and their ends.
+    const auto is = [&](const std::string& t, double want) {
+        CHECK_MSG(takes(t + pad) && std::memcmp(&v, &want, sizeof v) == 0, t);
+    };
+    is("0", 0.0);
+    is("-0", 0.0);
+    is("-0.0", -0.0);
+    is(".5", 0.5);
+    is("-.5", -0.5);
+    is("5.", 5.0);
+    is("007", 7.0);
+    is("123456789012345", 123456789012345.0);
+    is("-99999.9999999999", -99999.9999999999);
+    is("0.00000000000001", 0.00000000000001);
+    for (const char* end : {"/N", "[", "(s)", "<41>", "%c", "]", ")", "\n", "\r"}) CHECK_MSG(takes("12.5" + std::string(end) + pad) && v == 12.5, end);
 }

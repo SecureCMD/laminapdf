@@ -87,6 +87,7 @@ struct RasterStats {
     double binMs = 0, rasterMs = 0;
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, clipsReplayed = 0, glyphsDrawn = 0, imagesDrawn = 0;
     uint64_t glyphHits = 0, glyphMisses = 0;  // glyphs found in / added to the glyph cache
+    uint64_t tinyShapes = 0;  // paths drawn by the fast path for clouds of tiny shapes (per band)
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint64_t rowsDeferred = 0;  // fast path for clip chains: band rows a fill left pending
     uint64_t ringRows = 0;  // fast path for chains of star-shaped clips: band rows copied from the settled page

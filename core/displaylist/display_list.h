@@ -439,6 +439,7 @@ struct Stats {
     uint64_t paths = 0, segments = 0, curves = 0, clips = 0, glyphs = 0, images = 0, inlineImages = 0;
     uint64_t instances = 0, forms = 0, shadings = 0, ops = 0, qOps = 0, annots = 0;
     uint64_t contentBytes = 0;
+    uint64_t tinyShapes = 0;    // paths read by the fast path for clouds of tiny shapes
     uint64_t dedupPaths = 0;    // paths sharing an identical compact encoding
     uint64_t chunkedPaths = 0;  // paths split into subpath groups
     double decodeMs = 0;
@@ -606,7 +607,7 @@ struct CompactPiece {
     DL::Vec<Cmd> cmds;
 };
 bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy);
-bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out);
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out, bool shortPaths = false);
 bool appendPiece(DL& d, CompactPiece& p);
 
 }  // namespace leyenda

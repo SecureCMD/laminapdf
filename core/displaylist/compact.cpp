@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "displaylist/display_list.h"
+#include "fastpath/fast_short_paths.h"
 #include "cpu/per_thread.h"
 
 namespace leyenda {
@@ -251,6 +252,7 @@ struct CompactState {
     DL::Vec<Seen> seen;
     size_t used = 0;
     size_t dedup = 0, chunked = 0;
+    bool shortPaths = false;  // the fast path for short paths may encode those it fits
     std::vector<uint32_t> subStart, subPt;
     // The last large paths encoded, as they came in: one met again takes the same encoding without being
     // encoded again (clips pushed again many times over).
@@ -315,12 +317,14 @@ void rangeOf(const DL& d, uint32_t from, uint32_t to, float& mx, float& my, floa
 // box step. Reads and writes nothing else of the DL, so that it can run beside the interpreter.
 void encodeCmds(Cmd* cmds, uint32_t n, const uint8_t* verbs, const float* pts, float fs, CompactState& s) {
     const float q = s.q;
+    if (s.shortPaths) fastpath::ShortPaths::reserve(s, n);
     if (s.seen.empty()) s.seen.assign(1024, CompactState::Seen{0, 0, 0, 0});
     for (uint32_t ci = 0; ci < n; ++ci) {
         Cmd& c = cmds[ci];
         if (c.op != Op::Path && c.op != Op::ClipPush) continue;
         const uint8_t* v = verbs + c.a;
         const float* pt = pts + size_t(c.c) * 2;
+        if (s.shortPaths && fastpath::ShortPaths::encode(s, c, v, pt, fs)) continue;
         DL::Vec<uint8_t>& g = s.g;
         s.subStart.clear(); s.subPt.clear();
         uint32_t np = 0;
@@ -546,11 +550,12 @@ bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy) {
     return true;
 }
 
-bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out) {
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out, bool shortPaths) {
     float mx = 1e30f, my = 1e30f, ext = 0;
     rangeOf(d, 0, uint32_t(d.cmds.size()), mx, my, ext);
     if (!(ext / q <= kMaxQuanta)) return false;
     out.s = std::make_shared<CompactState>();
+    out.s->shortPaths = shortPaths;
     out.s->q = q;
     out.s->ox = ox;
     out.s->oy = oy;

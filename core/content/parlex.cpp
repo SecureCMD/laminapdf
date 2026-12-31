@@ -8,6 +8,7 @@
 #include <memory_resource>
 #include <new>
 
+#include "fastpath/fast_numbers.h"
 #include "syntax/document.h"
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
@@ -33,8 +34,8 @@ bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
 }
 
 ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,
-                             ContentProgress* progress)
-    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress),
+                             ContentProgress* progress, bool fastNumbers)
+    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress), fastNumbers_(fastNumbers),
       overlap_(std::min(kOverlap, chunkSize_)) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
@@ -172,7 +173,7 @@ void ParallelLexer::work() {
             c = chunks_[next_ - first_].get();
             ++next_;
         }
-        lex(*c, chunkSize_);
+        lex(*c, chunkSize_, fastNumbers_);
         c->lexed.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lk(mu_);  // so that a waiter cannot miss the notification
         cv_.notify_all();
@@ -182,7 +183,7 @@ void ParallelLexer::work() {
 // The interpreter's lexer (Interp::lex), producing groups instead of running them. A group is kept only when
 // every byte it reads is in the chunk's data (otherwise the token might be cut); the reading stops at an inline
 // image, which the interpreter reads itself.
-void ParallelLexer::lex(Chunk& ch, size_t) {
+void ParallelLexer::lex(Chunk& ch, size_t, bool fastNumbers) {
     const uint8_t* base = ch.data.data();
     const uint8_t* end = base + ch.data.size();
     const uint8_t* mainEnd = base + ch.mainLen;
@@ -225,6 +226,13 @@ void ParallelLexer::lex(Chunk& ch, size_t) {
             continue;
         }
         if (unsigned(c - '0') < 10 || c == '-' || c == '+' || c == '.') {
+            if (double v; fastNumbers && fastpath::plainNumber(p, end, v)) {
+                if (nops < 64) {
+                    tok(number(v), 0);
+                    ++nops;
+                }
+                continue;
+            }
             bool isInt;
             int64_t iv;
             const uint8_t* const at = p;

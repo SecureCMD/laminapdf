@@ -34,6 +34,12 @@
 #include "syntax/document.h"
 
 
+namespace leyenda {
+extern int g_parLexMode;
+extern int g_parInterpMode;
+extern uint32_t g_parInterpOps;
+}  // namespace leyenda
+
 using namespace leyenda;
 using leyenda::test::PdfBuilder;
 using leyenda::test::streamObj;
@@ -7298,4 +7304,212 @@ TEST_CASE("render: strict deep nesting draws Type 3 glyphs nested in forms past 
     CHECK(plain.at(50, 50) == 0xff0000ffu);
     CHECK(strict.pd.dropped == 0);
     CHECK(strict.at(50, 50) == 0xffff0000u);
+}
+
+namespace {
+
+// Contents read on several threads for as long as it lives, in segments of 'ops' operators.
+struct ParallelContents {
+    explicit ParallelContents(uint32_t ops) {
+        leyenda::g_parLexMode = leyenda::g_parInterpMode = 1;
+        leyenda::g_parInterpOps = ops;
+    }
+    ~ParallelContents() {
+        leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+        leyenda::g_parInterpOps = 0;
+    }
+};
+
+// n shapes scattered over a page of 100 units, more to a band than the raster's lists of lone shapes hold. 'shape'
+// writes one from its position (in tenths of a unit) and its number.
+template <class F>
+std::string cloud(int n, F&& shape) {
+    std::string s;
+    uint32_t seed = 4242;
+    for (int i = 0; i < n; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        s += shape(20 + int((seed >> 8) % 950), 20 + int((seed >> 18) % 950), i);
+    }
+    return s;
+}
+std::string at(int x, int y) { return std::to_string(x) + " " + std::to_string(y); }
+
+bool sameList(const PageDL& a, const PageDL& b) {
+    if (a.dls.size() != b.dls.size() || a.paints.size() != b.paints.size()) return false;
+    for (size_t i = 0; i < a.dls.size(); ++i) {
+        const DL &p = a.dls[i], &q = b.dls[i];
+        if (p.cmds.size() != q.cmds.size() || p.geom.size() != q.geom.size() || p.gq != q.gq || p.gox != q.gox ||
+            p.goy != q.goy || p.gExactF != q.gExactF)
+            return false;
+        for (size_t k = 0; k < p.cmds.size(); ++k) {
+            const Cmd &c = p.cmds[k], &d = q.cmds[k];
+            if (c.op != d.op || c.flags != d.flags || c.ocg != d.ocg || c.paint != d.paint || c.a != d.a ||
+                c.b != d.b || c.c != d.c || !std::equal(c.bb, c.bb + 4, d.bb))
+                return false;
+        }
+        if (!std::equal(p.geom.begin(), p.geom.end(), q.geom.begin())) return false;
+    }
+    return a.st.paths == b.st.paths && a.st.segments == b.st.segments && a.st.ops == b.st.ops &&
+           a.problems == b.problems && a.dropped == b.dropped;
+}
+
+constexpr const char* kTenth = "0.1 0 0 0.1 0 0 cm 1 J 1 j 3 w 0.2 0.4 0.7 rg 0.7 0.1 0.3 RG\n";
+
+}  // namespace
+
+TEST_CASE("render: clouds of tiny shapes draw the same with and without their fast path") {
+    const auto dot = [](int x, int y, int) { return at(x, y) + " m " + at(x, y) + " l S\n"; };
+    const auto rect = [](int x, int y, int i) { return at(x, y) + " " + at(3 + i % 9, 2 + i % 7) + " re f\n"; };
+    const auto quad = [](int x, int y, int i) {
+        return at(x, y) + " m " + at(x + 9, y + i % 5) + " l " + at(x + 7, y + 8) + " l " + at(x - i % 4, y + 6) +
+               (i % 2 ? " l f\n" : " l h f*\n");
+    };
+    const auto mixed = [&](int x, int y, int i) {
+        return i % 3 == 0 ? dot(x, y, i) : i % 3 == 1 ? rect(x, y, i) : quad(x, y, i);
+    };
+    struct Case {
+        const char* name;
+        std::string content, resources;
+    };
+    const std::vector<Case> cases = {
+        {"dots", kTenth + cloud(24000, dot), ""},
+        {"rectangles", kTenth + cloud(24000, rect), ""},
+        {"quadrilaterals", kTenth + cloud(24000, quad), ""},
+        {"mixed", kTenth + cloud(24000, mixed), ""},
+        {"mirrored axes", "q -1 0 0 1 100 0 cm " + (kTenth + cloud(24000, mixed)) + " Q", ""},
+        {"unequal axes", "q 1 0.2 0 0.7 0 5 cm " + (kTenth + cloud(24000, mixed)) + " Q", ""},
+        {"translucent", "/G gs " + (kTenth + cloud(24000, mixed)), "/ExtGState << /G << /ca 0.4 /CA 0.3 >> >>"},
+        {"in a slanted clip", "10 5 m 95 20 l 80 97 l 3 70 l h W n " + (kTenth + cloud(40000, mixed)), ""},
+        {"over a blend mode", "/M gs 1 1 0 rg 0 0 60 60 re f /N gs " + (kTenth + cloud(24000, mixed)),
+         "/ExtGState << /M << /BM /Multiply >> /N << /BM /Normal >> >>"},
+        {"partly off the page", "q 1 0 0 1 -30 60 cm " + (kTenth + cloud(40000, mixed)) + " Q", ""},
+    };
+    for (const Case& c : cases) {
+        const std::string pdf = onePage(c.content, c.resources);
+        for (const bool full : {true, false})
+            for (const uint32_t ops : {23u, 1000u}) {
+                const ParallelContents par(ops);
+                RenderSetup on, off;
+                on.width = off.width = 120;
+                on.thinFull = off.thinFull = full;
+                on.compactLive = off.compactLive = ops > 100;
+                off.fastPaths = 0;
+                const Rendered a = render(pdf, on), b = render(pdf, off);
+                const std::string where = std::string(c.name) + (full ? ", full" : ", coverage") + ", " + std::to_string(ops);
+                CHECK_MSG(a.ok && b.ok && a.px == b.px, where);
+                CHECK_MSG(sameList(a.pd, b.pd), where);
+                CHECK_MSG(a.pd.st.tinyShapes > 1000, where + ": read " + std::to_string(a.pd.st.tinyShapes));
+                CHECK_MSG(a.st.tinyShapes > 1000, where + ": drawn " + std::to_string(a.st.tinyShapes));
+                CHECK(b.pd.st.tinyShapes == 0 && b.st.tinyShapes == 0);
+            }
+    }
+}
+
+TEST_CASE("render: contents close to a cloud of tiny shapes are left to the general path") {
+    struct Case {
+        const char* name;
+        std::string content, resources;
+        bool read, drawn;  // whether each half of the fast path may take them
+    };
+    const auto shape = [](const char* before, const char* tail) {
+        return [=](int x, int y, int) { return before + at(x, y) + " m " + at(x, y) + tail; };
+    };
+    const std::string res = "/ExtGState << /M << /BM /Multiply >> >>";
+    const int n = 12000;
+    const std::vector<Case> cases = {
+        // read by the interpreter as usual
+        {"a colour between shapes", kTenth + cloud(n, shape("0.5 0 0 RG ", " l S\n")), "", false, true},
+        {"saved states", kTenth + cloud(n, shape("q ", " l S Q\n")), "", false, true},
+        {"one operand too many", kTenth + cloud(n, shape("9 ", " l S\n")), "", false, true},
+        {"stray delimiters", kTenth + cloud(n, shape("", " l ) S\n")), "", false, true},
+        {"an operand to the painting", kTenth + cloud(n, shape("", " l 1 S\n")), "", false, true},
+        {"a missing operand", kTenth + cloud(n, shape("", " l 5 l S\n")), "", false, true},
+        {"filled and stroked", kTenth + cloud(n, [](int x, int y, int) { return at(x, y) + " 4 4 re B\n"; }), "", false, false},
+        {"discarded", kTenth + cloud(n, shape("", " l n\n")), "", false, false},
+        {"two subpaths", kTenth + cloud(n, [](int x, int y, int) {
+             return at(x, y) + " 4 4 re " + at(x + 5, y) + " 4 4 re f\n"; }), "", false, false},
+        {"five corners", kTenth + cloud(n, [](int x, int y, int) {
+             return at(x, y) + " m " + at(x + 6, y) + " l " + at(x + 8, y + 4) + " l " + at(x + 3, y + 8) + " l " +
+                    at(x - 1, y + 4) + " l f\n"; }), "", false, false},
+        {"curves", kTenth + cloud(n, [](int x, int y, int) {
+             return at(x, y) + " m " + at(x + 6, y) + " " + at(x + 6, y + 6) + " " + at(x, y + 6) + " c f\n"; }), "", false, false},
+        // drawn by the raster as usual
+        {"a blend mode", "/M gs " + (kTenth + cloud(n, shape("", " l S\n"))), res, true, false},
+        {"dashes", kTenth + ("[2 1] 0 d " + cloud(n, shape("", " l S\n"))), "", true, false},
+        {"square caps", kTenth + ("2 J " + cloud(n, shape("", " l S\n"))), "", true, false},
+        {"lines wider than a pixel", kTenth + ("20 w " + cloud(n, shape("", " l S\n"))), "", true, false},
+        {"long lines", kTenth + cloud(n, [](int x, int y, int) { return at(x, y) + " m " + at(x + 60, y + 9) + " l S\n"; }),
+         "", true, false},
+        {"large rectangles", kTenth + cloud(n, [](int x, int y, int) { return at(x, y) + " 60 50 re f\n"; }), "", true, false},
+        {"triangles", kTenth + cloud(n, [](int x, int y, int) {
+             return at(x, y) + " m " + at(x + 6, y) + " l " + at(x + 3, y + 8) + " l f\n"; }), "", true, false},
+        {"a pattern", "/Pattern cs /P1 scn " + cloud(n, [](int x, int y, int) {
+             return at(x / 10, y / 10) + " 1 1 re f\n"; }),
+         "/Pattern << /P1 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
+         "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>", true, false},
+    };
+    for (const Case& c : cases) {
+        const std::string pdf = onePage(c.content, c.resources);
+        for (const bool full : {true, false}) {
+            const ParallelContents par(500);
+            RenderSetup on, off;
+            on.width = off.width = 120;
+            on.thinFull = off.thinFull = full;
+            off.fastPaths = 0;
+            const Rendered a = render(pdf, on), b = render(pdf, off);
+            const std::string where = std::string(c.name) + (full ? ", full" : ", coverage");
+            CHECK_MSG(a.ok && b.ok && a.px == b.px, where);
+            CHECK_MSG(sameList(a.pd, b.pd), where);
+            CHECK_MSG((a.pd.st.tinyShapes > 0) == c.read, where + ": read " + std::to_string(a.pd.st.tinyShapes));
+            CHECK_MSG((a.st.tinyShapes > 0) == c.drawn, where + ": drawn " + std::to_string(a.st.tinyShapes));
+        }
+    }
+}
+
+TEST_CASE("render: few tiny shapes, and shapes of a single kind of odd numbers, keep the general path's result") {
+    // Values no box holds, repeated signs, a run cut by the end of the contents.
+    const std::string odd = kTenth + cloud(9000, [](int x, int y, int i) {
+        return i % 50 == 7   ? "1e9 99999999999 m 0 0 l S\n"
+               : i % 50 == 9 ? at(x, y) + " -400000 3 re f\n"
+               : i % 50 == 11 ? "--" + at(x, y) + " m +3 .5 l S\n"
+                              : at(x, y) + " -3 4 re f\n";
+    }) + "10 10 m 20 20 l";
+    for (const std::string& content : {odd, kTenth + cloud(30, [](int x, int y, int) { return at(x, y) + " 4 4 re f\n"; })}) {
+        const std::string pdf = onePage(content);
+        const ParallelContents par(300);
+        RenderSetup on, off;
+        off.fastPaths = 0;
+        const Rendered a = render(pdf, on), b = render(pdf, off);
+        CHECK(a.ok && b.ok && a.px == b.px);
+        CHECK(sameList(a.pd, b.pd));
+    }
+}
+
+TEST_CASE("render: each fast path of large contents alone gives the general path's display list") {
+    // Paths of 1 to 12 verbs with curves, closed or not, some repeated, one with coordinates out of any range.
+    const std::string content = kTenth + cloud(6000, [](int x, int y, int i) {
+        const int k = i % 7 ? i : 7;  // every seventh is the same path again
+        if (i % 7 == 0) x = 300, y = 400;
+        std::string s = at(x, y) + " m ";
+        for (int j = 0; j < k % 11; ++j)
+            s += (j % 4 == 3) ? at(x + j, y) + " " + at(x, y + 2 * j) + " " + at(x + 5, y + j) + " c "
+                              : at(x + 3 * j, y + (j * j) % 13) + ".25 l ";
+        if (i % 1000 == 999) s += "-9999999 1e3 l 88888888888 3 l ";
+        return s + (k % 3 ? "h " : "") + (k % 2 ? "S\n" : "f\n");
+    });
+    const std::string pdf = onePage(content);
+    const ParallelContents par(400);
+    for (const bool live : {true, false}) {
+        RenderSetup off;
+        off.compactLive = live;
+        off.fastPaths = 0;
+        const Rendered b = render(pdf, off);
+        CHECK(b.ok && b.pd.st.paths > 5000);
+        for (const uint32_t bits : {uint32_t(kFastNumbers), uint32_t(kFastShortPaths), uint32_t(kFastDotCloud), uint32_t(kFastAll)}) {
+            RenderSetup on = off;
+            on.fastPaths = bits;
+            const Rendered a = render(pdf, on);
+            CHECK_MSG(a.px == b.px && sameList(a.pd, b.pd), std::to_string(bits));
+        }
+    }
 }

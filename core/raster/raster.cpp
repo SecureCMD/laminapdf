@@ -7444,7 +7444,8 @@ private:
     // always sampled; so is every command of a band where the boxes would take long to mark.
     static constexpr size_t kLoneMaxCmds = 4000;
     std::vector<uint8_t> lone_;
-    std::vector<int32_t> loneCell_;  // per band pixel: -1 no command, -2 several, else its position in the bin
+    struct LoneSpan { int x0, x1, k; };
+    std::vector<std::vector<LoneSpan>> loneRows_;  // per band row: the pixel spans of the boxes crossing it
     bool loneNow_ = false;
     std::vector<int32_t> loneSubOf_;  // per command of the bin: where its form's commands start in loneSub_, or -1
     std::vector<uint8_t> loneSub_;    // lone, per command of the forms looked into (indices from bin.size())
@@ -7591,19 +7592,39 @@ private:
             if (q.x0 < q.x1 && q.r0 < q.r1) work += double(q.x1 - q.x0) * double(q.r1 - q.r0);
         }
         if (work > 4.0 * double(W_) * double(H_)) return;
-        loneCell_.assign(size_t(W_) * size_t(H_), -1);
-        auto cells = [&](const Box& b, auto&& f) {
-            const Px q = pixels(b);
-            for (int r = q.r0; r < q.r1; ++r) {
-                int32_t* row = &loneCell_[size_t(r) * size_t(W_)];
-                for (int x = q.x0; x < q.x1; ++x) f(row[x]);
-            }
-        };
-        for (const Box& b : boxes)
-            cells(b, [&](int32_t& o) { o = (o == -1 || o == b.k) ? b.k : -2; });
+        // A command is shared where a box of another command reaches a pixel of one of its boxes: where their
+        // pixel rectangles meet. Row by row, the rectangles crossing it as spans sorted by start: a span meets one
+        // of another command when, of the spans starting before it ends, the one of another command reaching
+        // furthest reaches past its start (per prefix: the furthest end, and the furthest of any other command).
         std::vector<uint8_t> shared(total, 0);
-        for (const Box& b : boxes)
-            if (!shared[size_t(b.k)]) cells(b, [&](int32_t& o) { if (o != b.k) shared[size_t(b.k)] = 1; });
+        using Span = LoneSpan;
+        std::vector<std::vector<Span>>& rows = loneRows_;
+        rows.resize(size_t(H_));
+        for (auto& r : rows) r.clear();
+        for (const Box& b : boxes) {
+            const Px q = pixels(b);
+            if (q.x0 < q.x1 && q.r0 < q.r1)
+                for (int r = q.r0; r < q.r1; ++r) rows[size_t(r)].push_back({q.x0, q.x1, b.k});
+        }
+        std::vector<int> far1, far2, kFar1;
+        for (auto& sp : rows) {
+            if (sp.size() < 2) continue;
+            std::sort(sp.begin(), sp.end(), [](const Span& a, const Span& b) { return a.x0 < b.x0; });
+            far1.assign(sp.size() + 1, INT_MIN), far2.assign(sp.size() + 1, INT_MIN), kFar1.assign(sp.size() + 1, -1);
+            for (size_t i = 0; i < sp.size(); ++i) {
+                int f1 = far1[i], f2 = far2[i], k1 = kFar1[i];
+                const Span& s = sp[i];
+                if (s.k == k1) f1 = std::max(f1, s.x1);
+                else if (s.x1 > f1) f2 = f1, f1 = s.x1, k1 = s.k;
+                else f2 = std::max(f2, s.x1);
+                far1[i + 1] = f1, far2[i + 1] = f2, kFar1[i + 1] = k1;
+            }
+            for (const Span& s : sp) {
+                if (shared[size_t(s.k)]) continue;
+                const size_t n = size_t(std::lower_bound(sp.begin(), sp.end(), s.x1, [](const Span& a, int x) { return a.x0 < x; }) - sp.begin());
+                if ((kFar1[n] != s.k ? far1[n] : far2[n]) > s.x0) shared[size_t(s.k)] = 1;
+            }
+        }
         for (size_t k = 0; k < bin.size(); ++k) lone_[k] = cand[k] && !shared[k];
         loneSub_.resize(total - bin.size());
         for (size_t k = bin.size(); k < total; ++k) loneSub_[k - bin.size()] = cand[k] && !shared[k];

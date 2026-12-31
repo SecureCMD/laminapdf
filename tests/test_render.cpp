@@ -2615,6 +2615,80 @@ TEST_CASE("render: an image reduced while decoding keeps its edges in place when
     }
 }
 
+TEST_CASE("render: two-colour images reduced while decoding give what their samples one a byte give") {
+    // The same samples, one bit each and one byte each, through an indexed palette of two colours that differ
+    // in every channel: reduced in blocks (some short at the right and bottom edges), they average alike. Rows
+    // and columns of one colour, runs of one block repeated and runs that change every block are all there.
+    for (int wd : {203, 64, 37, 517})
+        for (int ht : {157, 96, 41}) {
+            std::string bits, bytes;
+            uint32_t seed = uint32_t(wd * 131 + ht);
+            const int rowBytes = (wd + 7) / 8;
+            for (int y = 0; y < ht; ++y) {
+                std::string row(size_t(rowBytes), '\0');
+                for (int x = 0; x < wd; ++x) {
+                    seed = seed * 1103515245u + 12345u;
+                    bool on = (seed >> 16) % 3 == 0;
+                    if (y % 17 < 5) on = false;           // runs of one colour
+                    else if (y % 17 < 8) on = x % 2;      // a change every sample
+                    else if (x > wd * 2 / 3) on = true;   // the other colour up to the edge
+                    if (on) row[size_t(x / 8)] = char(uint8_t(row[size_t(x / 8)]) | (0x80u >> (x % 8)));
+                    bytes += on ? '\1' : '\0';
+                }
+                bits += row;
+            }
+            const std::string cs = "/ColorSpace [/Indexed /DeviceRGB 1 <2050A0E0C010>] ";
+            const std::string dims = "/Width " + std::to_string(wd) + " /Height " + std::to_string(ht) + " ";
+            const std::string one = streamObj("/Type /XObject /Subtype /Image " + dims + cs + "/BitsPerComponent 1 "
+                                              "/Filter /FlateDecode", zlibCompress(bits));
+            const std::string eight = streamObj("/Type /XObject /Subtype /Image " + dims + cs + "/BitsPerComponent 8 "
+                                                "/Filter /FlateDecode", zlibCompress(bytes));
+            const std::string draw = "q 100 0 0 100 0 0 cm /I0 Do Q";
+            for (int width : {9, 23, 50, 61, 100}) {
+                RenderSetup rs;
+                rs.width = width;
+                const Rendered a = render(onePage(draw, "/XObject << /I0 5 0 R >>", "", {one}), rs);
+                const Rendered b = render(onePage(draw, "/XObject << /I0 5 0 R >>", "", {eight}), rs);
+                CHECK(a.ok);
+                CHECK(b.ok);
+                if (!a.ok || !b.ok) return;
+                size_t diff = 0;
+                for (size_t i = 0; i < a.px.size(); ++i) diff += a.px[i] != b.px[i];
+                CHECK_MSG(diff == 0, std::to_string(wd) + " x " + std::to_string(ht) + " at " + std::to_string(width) +
+                                         " px: " + std::to_string(diff));
+            }
+        }
+}
+
+TEST_CASE("render: an image of one colour reduced in blocks with a short last one keeps its colour exactly") {
+    // Each sample of the level is spread over the blocks it overlaps when the last block is short; weights that
+    // add up to one leave a single colour as it is, exactly, in every channel.
+    for (const char* rgb : {"\x20\x40\x80", "\xfe\xfe\xfe", "\x01\x02\x03", "\xff\xff\xff", "\x00\x00\x00"})
+        for (auto [wd, ht] : {std::pair{1001, 777}, std::pair{4100, 333}, std::pair{263, 2049}}) {
+            std::string data;
+            data.reserve(size_t(wd) * size_t(ht) * 3);
+            for (int i = 0; i < wd * ht; ++i) data.append(rgb, 3);
+            const std::string img = streamObj("/Type /XObject /Subtype /Image /Width " + std::to_string(wd) +
+                                                  " /Height " + std::to_string(ht) +
+                                                  " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+                                              zlibCompress(data));
+            for (int width : {37, 100}) {
+                RenderSetup rs;
+                rs.width = width;
+                const Rendered r = render(onePage("q 100 0 0 100 0 0 cm /I0 Do Q", "/XObject << /I0 5 0 R >>", "", {img}), rs);
+                CHECK(r.ok);
+                if (!r.ok) return;
+                const uint32_t want = 0xff000000u | uint32_t(uint8_t(rgb[0])) | uint32_t(uint8_t(rgb[1])) << 8 |
+                                      uint32_t(uint8_t(rgb[2])) << 16;
+                int off = 0;
+                for (int y = 1; y + 1 < r.h; ++y)
+                    for (int x = 1; x + 1 < r.w; ++x) off += r.at(x, y) != want;
+                CHECK_MSG(off == 0, std::to_string(wd) + " x " + std::to_string(ht) + " at " + std::to_string(width) +
+                                        ": " + std::to_string(off));
+            }
+        }
+}
+
 TEST_CASE("render: dots thinner than a pixel drawn by coverage carry their own area") {
     // 400 zero-length round-capped strokes 0.8 units wide, 2 units apart, each its own stroke (points as a CAD
     // plan writes them). By coverage a dot is widened to a pixel at an opacity of its width, as lines are; a dot's

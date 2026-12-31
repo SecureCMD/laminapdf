@@ -330,6 +330,70 @@ TEST_CASE("render: a form drawn again just as before is drawn once, not under a 
     CHECK(R(mTwice.at(50, 50)) + 20 < R(mOnce.at(50, 50)));
 }
 
+// Forms in `levels` levels, each drawing the next ten times (`draws`), down to `leaf`; every form carries `group`.
+std::string tenTimes(int levels, const std::string& group, const std::string& leaf,
+                     const std::string& draws = "/A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do",
+                     const std::string& page = "0.9 0.8 0.3 rg 0 0 100 100 re f /F Do") {
+    const std::string res = "/ExtGState << /M << /BM /Multiply >> /H << /ca .3 /CA .3 >> /S << /SMask << /S /Luminosity /G " +
+                            std::to_string(5 + levels) + " 0 R >> >> >>";
+    std::vector<std::string> objs;
+    for (int i = 0; i + 1 < levels; ++i)
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + group + " /Resources << /XObject << /A " +
+                                     std::to_string(6 + i) + " 0 R >> " + res + " >>",
+                                 draws));
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + group + " /Resources << " + res + " >>", leaf));
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                             "0.6 g 0 0 100 100 re f 0.2 g 0 0 50 100 re f"));
+    return onePage(page, "/XObject << /F 5 0 R >> " + res, "", objs);
+}
+
+TEST_CASE("render: forms drawn again and again as the one before come out as with no fast path") {
+    // Repeats a pass leaves unchanged are skipped: the page is the one drawn pass by pass, for groups of each kind
+    // and blends and opacities that change the page for several passes. Near misses take the general path: an
+    // operator between the repeats, a soft mask, the repeats cut by band boundaries (a tall page in bands of a few
+    // rows), forms that each draw the next at another place.
+    RenderSetup off;
+    off.fastPaths = 0;
+    const std::string leafM = "/M gs 0.8 0.6 0.9 rg 10.3 20.7 50.2 40.5 re f";
+    const std::string leafH = "/H gs 0.1 0.2 0.8 rg 20 20 m 70 25 l 45 80 l h f";
+    const std::string tri = "0 0 0.6 rg 10.3 20.7 m 90.2 30.1 l 50.5 90.9 l h f";
+    const std::string grp = "/Group << /S /Transparency >>";
+    struct Case { std::string group, leaf, draws, page; };
+    const std::string ten = "/A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do";
+    const std::string bg = "0.9 0.8 0.3 rg 0 0 100 100 re f /F Do";
+    const std::vector<Case> cases = {
+        {grp, leafM, ten, bg},
+        {grp, leafH, ten, bg},
+        {"/Group << /S /Transparency /I true >>", leafM, ten, bg},
+        {"/Group << /S /Transparency /K true >>", leafH, ten, bg},
+        {"", leafH, ten, bg},
+        {"", tri, ten, bg},
+        {grp, leafM, "/A Do /A Do 0 0 0 rg 0 0 1 1 re f /A Do /A Do /A Do", bg},
+        {grp, leafH, "/A Do q /S gs /A Do /A Do Q /A Do", bg},
+        {grp, leafH, ten, "0.9 0.8 0.3 rg 0 0 100 100 re f /S gs /F Do"},
+        {grp, leafM, "/A Do 1 0 0 1 3.3 1.7 cm /A Do 1 0 0 1 3.3 1.7 cm /A Do /A Do", bg},
+    };
+    for (const Case& k : cases)
+        for (int levels = 2; levels <= 3; ++levels) {
+            const std::string pdf = tenTimes(levels, k.group, k.leaf, k.draws, k.page);
+            Rendered a = render(pdf), b = render(pdf, off);
+            CHECK(a.ok);
+            CHECK(b.ok);
+            CHECK(a.px == b.px);
+        }
+    RenderSetup tall, tallOff;
+    tall.width = tallOff.width = 400;
+    tallOff.fastPaths = 0;
+    const std::string pdf = tenTimes(3, grp, leafH);
+    CHECK(render(pdf, tall).px == render(pdf, tallOff).px);
+    // Sixteen levels (10^15 passes drawn one by one) of a group that multiplies: a few passes per level. The
+    // rectangle multiplied over and over goes dark; the page beside it keeps its colour.
+    Rendered deep = render(tenTimes(16, grp, leafM));
+    CHECK(deep.ok);
+    CHECK(R(deep.at(30, 60)) < 60);
+    CHECK(near(deep.at(90, 10), 230, 204, 77, 2));
+}
+
 TEST_CASE("render: a shape drawn twice over itself is drawn once") {
     RenderSetup plain;
     plain.sharedEdges = false;

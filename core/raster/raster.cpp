@@ -17,6 +17,8 @@
 #include <intrin.h>
 #endif
 #include "raster/raster.h"
+#include "fastpath/fast_dot_cloud.h"
+#include "fastpath/fast_paths.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "gpu/gpu.h"
@@ -639,8 +641,17 @@ public:
         float sc = float(M.scale());
         markLone(d, bin, M, sc);
         markThinDensity();
+        // Fast path for clouds of tiny shapes, in lists so long that no command is looked at for being alone.
+        const bool clouds = (opt_.fastPaths & kFastDotCloud) && bin.size() > kLoneMaxCmds;
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
+            if (clouds && c.op == Op::Path) {
+                loneNow_ = false;
+                if (const size_t n = fastpath::DotCloud::draw(*this, d, bin, k, M, sc)) {
+                    k += n - 1;
+                    continue;
+                }
+            }
             loneNow_ = lone_[k] != 0;
             loneSubBase_ = k < loneSubOf_.size() && loneSubOf_[k] >= 0 && size_t(loneSubOf_[k]) >= bin.size()
                                ? int32_t(size_t(loneSubOf_[k]) - bin.size())
@@ -671,6 +682,10 @@ public:
     RasterStats st;
 
 private:
+    friend struct fastpath::DotCloud;
+    using Point = Pt;
+    static constexpr float kLeast = kMinCov;
+    static Pt toDevice(const Mat& m, float x, float y) { return xf(m, x, y); }
     int pageBlends_ = -1;
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
@@ -8213,6 +8228,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             st->dropped |= s.dropped;
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;
+            st->tinyShapes += s.tinyShapes;
             st->problems |= s.problems;
             st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }

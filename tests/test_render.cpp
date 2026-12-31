@@ -3516,6 +3516,50 @@ TEST_CASE("render: a turned pattern nested in a turned pattern is filtered once"
     CHECK(diff < 7.4);
 }
 
+TEST_CASE("render: a fine turned pattern nested in a turned pattern gives each pixel the mean over its area") {
+    // Cells of 10 px turned 30 degrees, filled with a pattern of cells of 1.2 px turned 25 degrees more, a fifth
+    // of each black: each pixel is compared with the share of it the black stripes cover, from 32 x 32 samples.
+    const double a1 = std::numbers::pi / 6, a2 = 25 * std::numbers::pi / 180, k2 = 0.12;
+    const double c1 = std::cos(a1), s1 = std::sin(a1), c2 = std::cos(a2), s2 = std::sin(a2);
+    char m1[96], m2[96];
+    std::snprintf(m1, sizeof m1, "%.9f %.9f %.9f %.9f 0 0", c1, s1, -s1, c1);
+    std::snprintf(m2, sizeof m2, "%.9f %.9f %.9f %.9f 0 0", k2 * c2, k2 * s2, -k2 * s2, k2 * c2);
+    for (const bool thin : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = thin;
+        Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                                    {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                               "/XStep 10 /YStep 10 /Matrix [" + std::string(m1) +
+                                                   "] /Resources << /Pattern << /Q 6 0 R >> >>",
+                                               "/Pattern cs /Q scn 0 0 10 10 re f"),
+                                     streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "
+                                               "/XStep 10 /YStep 10 /Matrix [" + std::string(m2) + "] /Resources << >>",
+                                               "1 g 0 0 10 10 re f 0 g 0 0 2 10 re f")}),
+                            rs);
+        CHECK(r.ok);
+        if (!r.ok) return;
+        double err = 0;
+        int n = 0;
+        for (int j = 10; j < 90; ++j)
+            for (int i = 10; i < 90; ++i) {
+                int black = 0;
+                for (int b = 0; b < 32; ++b)
+                    for (int a = 0; a < 32; ++a) {
+                        const double x = i + (a + 0.5) / 32, y = 100 - (j + (b + 0.5) / 32);  // user space
+                        double px = c1 * x + s1 * y, py = -s1 * x + c1 * y;  // in the outer cell (each copy
+                        px -= 10 * std::floor(px / 10), py -= 10 * std::floor(py / 10);  // starts the inner one)
+                        const double u = (c2 * px + s2 * py) / (10 * k2);                    // in inner cells
+                        black += u - std::floor(u) < 0.2;
+                    }
+                err += std::fabs(G(r.at(i, j)) - 255.0 * (1 - black / 1024.0));
+                ++n;
+            }
+        // The inner tile read at single points of the outer one's px: about 2.6. Filtered over their area: 2.5 with
+        // footprints rounded to whole tile px, 1.9 by area with the outer tile's means one tile px apart.
+        CHECK_MSG(err / n < 1.6, std::to_string(err / n));
+    }
+}
+
 TEST_CASE("render: a tiling pattern that draws itself ends") {
     Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
                                 {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] "

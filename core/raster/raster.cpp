@@ -8522,9 +8522,8 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     if (st) {
         *st = {};
         for (auto& s : sts) {
-            st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills;
-            st->needleFills += s.needleFills;
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->fastPointGroups += s.fastPointGroups;
+            st->needleFills += s.needleFills;
             st->dropped |= s.dropped;
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;

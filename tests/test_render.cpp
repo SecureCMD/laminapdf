@@ -7626,6 +7626,7 @@ TEST_CASE("render: each fast path of large contents alone gives the general path
             CHECK_MSG(a.px == b.px && sameList(a.pd, b.pd), std::to_string(bits));
         }
     }
+}
 
 TEST_CASE("render: fills of very many needles draw their union") {
     // Needles (triangles far thinner than a pixel) in one nonzero fill, written as the general path would meet

@@ -8564,36 +8564,59 @@ static int cellOf(double v, int g) {
 }
 
 void buildIndex(const PageDL& pd, PageIndex& ix) {
-    const DL& d = pd.dls[0];
     ix.x0 = pd.box[0]; ix.y0 = pd.box[1];
     ix.cw = std::max(1e-6, (pd.box[2] - pd.box[0]) / ix.g);
     ix.ch = std::max(1e-6, (pd.box[3] - pd.box[1]) / ix.g);
-    ix.cells.assign(size_t(ix.g) * ix.g, {});
-    ix.always.clear(); ix.clips.clear();
-    ix.popOf.assign(d.cmds.size(), 0);
+    ix.lazy_ = std::make_unique<PageIndex::Lazy>();
+}
+
+const PageIndex::Lists& PageIndex::lists(const PageDL& pd) const {
+    std::call_once(lazy_->once, [&] {
+        Lists l;
+        fill(pd, l);
+        lazy_->l = std::move(l);
+    });
+    return lazy_->l;
+}
+
+void PageIndex::fill(const PageDL& pd, Lists& l) const {
+    const DL& d = pd.dls[0];
+    l.from.assign(size_t(g) * g + 1, 0);
+    l.popOf.assign(d.cmds.size(), 0);
     std::vector<uint32_t> open;
+    struct Span { uint32_t cmd; uint16_t x0, x1, y0, y1; };  // the cells a command touches
+    std::vector<Span> spans;
     for (uint32_t i = 0; i < d.cmds.size(); ++i) {
         const Cmd& c = d.cmds[i];
-        if (c.op == Op::ClipPush) { ix.clips.push_back(i); open.push_back(i); continue; }
+        if (c.op == Op::ClipPush) { l.clips.push_back(i); open.push_back(i); continue; }
         if (c.op == Op::ClipPop) {
-            ix.clips.push_back(i);
-            if (!open.empty()) { ix.popOf[open.back()] = i; open.pop_back(); }
+            l.clips.push_back(i);
+            if (!open.empty()) { l.popOf[open.back()] = i; open.pop_back(); }
             continue;
         }
         if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
-        if (!validBox(d.box(c))) { ix.always.push_back(i); continue; }
+        if (!validBox(d.box(c))) { l.always.push_back(i); continue; }
         // Strokes may extend beyond the bbox by half their width.
         float pad = ((c.op == Op::Path || c.op == Op::Glyphs) && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
-        int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
-        int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
-        if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
-            ix.always.push_back(i);
+        int cx0 = cellOf((d.box(c)[0] - pad - x0) / cw, g), cx1 = cellOf((d.box(c)[2] + pad - x0) / cw, g);
+        int cy0 = cellOf((d.box(c)[1] - pad - y0) / ch, g), cy1 = cellOf((d.box(c)[3] + pad - y0) / ch, g);
+        if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(g) * size_t(g)) {  // a large part of the page
+            l.always.push_back(i);
             continue;
         }
+        spans.push_back({i, uint16_t(cx0), uint16_t(cx1), uint16_t(cy0), uint16_t(cy1)});
         for (int y = cy0; y <= cy1; ++y)
-            for (int x = cx0; x <= cx1; ++x) ix.cells[size_t(y) * ix.g + x].push_back(i);
+            for (int x = cx0; x <= cx1; ++x) ++l.from[size_t(y) * g + x];
     }
-    for (uint32_t o : open) ix.popOf[o] = uint32_t(d.cmds.size());  // unbalanced: runs to the end
+    // Counted, then placed: each count becomes where its cell ends, and filling from the last command back leaves it
+    // where the cell starts.
+    size_t total = 0;
+    for (size_t& n : l.from) n = total += n;
+    l.items.resize(total);
+    for (size_t k = spans.size(); k-- > 0;)
+        for (int y = spans[k].y0; y <= spans[k].y1; ++y)
+            for (int x = spans[k].x0; x <= spans[k].x1; ++x) l.items[--l.from[size_t(y) * g + x]] = spans[k].cmd;
+    for (uint32_t o : open) l.popOf[o] = uint32_t(d.cmds.size());  // unbalanced: runs to the end
 }
 
 // Commands possibly visible in the viewport, in painter's order; clip groups outside the view are skipped.
@@ -8610,15 +8633,16 @@ static bool queryIndex(const PageDL& pd, const PageIndex& ix, const Viewport& vp
     int cy0 = cellOf((pb.y0 - mg - ix.y0) / ix.ch, ix.g), cy1 = cellOf((pb.y1 + mg - ix.y0) / ix.ch, ix.g);
     // Mostly-visible page: a linear walk is cheaper than gathering and sorting.
     if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) * 2 > ix.g * ix.g) return false;
-    // The index is shared by every thread rendering the page: nothing in it is written here.
+    // The index is shared by every thread rendering the page: its lists, once made, are not written again.
+    const PageIndex::Lists& l = ix.lists(pd);
     out.clear();
     for (int y = cy0; y <= cy1; ++y)
         for (int x = cx0; x <= cx1; ++x) {
-            const auto& cell = ix.cells[size_t(y) * ix.g + x];
-            out.insert(out.end(), cell.begin(), cell.end());
+            const size_t k = size_t(y) * ix.g + x;
+            out.insert(out.end(), l.items.begin() + ptrdiff_t(l.from[k]), l.items.begin() + ptrdiff_t(l.from[k + 1]));
         }
-    out.insert(out.end(), ix.always.begin(), ix.always.end());
-    out.insert(out.end(), ix.clips.begin(), ix.clips.end());
+    out.insert(out.end(), l.always.begin(), l.always.end());
+    out.insert(out.end(), l.clips.begin(), l.clips.end());
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
     // Drop clip groups whose clip path is outside the viewport: nothing inside them can be visible.
@@ -8630,7 +8654,7 @@ static bool queryIndex(const PageDL& pd, const PageIndex& ix, const Viewport& vp
         if (c.op == Op::ClipPush && validBox(d.box(c))) {
             DevBox b = xfBox(m, d.box(c));
             if (b.x1 <= 0 || b.x0 >= vp.w || b.y1 <= 0 || b.y0 >= vp.h) {
-                uint32_t pop = ix.popOf[i];
+                uint32_t pop = l.popOf[i];
                 while (k + 1 < out.size() && out[k + 1] <= pop) ++k;
                 continue;
             }

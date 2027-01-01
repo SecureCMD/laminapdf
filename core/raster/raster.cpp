@@ -1825,6 +1825,7 @@ private:
             sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;  // outlines of thousands of pieces: costly, gain little
             opposite_ = (c.flags & kOpposite) != 0;
             if (needleFill(d, c, M)) {
+            } else if (!p.fillShade && coverFill(d, c, M)) {  // fast path kFastCoverRows: composite() draws the rows covered whole
             } else if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
@@ -1883,6 +1884,13 @@ private:
                 } else if (period > 0) {  // sub-2-px period: solid at the coverage of the dashes with their caps
                     alpha *= dashCoverage(dp.len, period, p.width, p.cap);
                 }
+            }
+            if (!dash && wdev >= 1.f && !pen_ && !p.strokeShade && coverStroke(d, c, M, hw, p.cap)) {
+                // fast path kFastCoverRows: one segment whose outline covers the clip's rows whole
+                composite(false, p.stroke, alpha);
+                dotScale_ = 1.f;
+                sampling_ = combining_ = false;
+                return;
             }
             const bool thin = wdev < 1.f && thinFull_ && validBox(d.box(c));
             recPieces_ = opt_.exactOverlaps && wdev >= 1.f && c.b < kDenseMinVerbs;
@@ -4251,6 +4259,127 @@ private:
         rmax_ = -1;
     }
 
+    // ---- fast path kFastCoverRows --------------------------------------------------------------------------
+    // An outline that holds every pixel of the clip's rows in this band, with no clip mask, gives the sweep the
+    // same rows every time: line() turns what lies left of the band into vertical edges at x = 0 and drops what
+    // lies right of it, so each of those rows holds one winding step in column 0 (the sum of the pieces there, an
+    // exact +-1) and nothing else. coverSweep() makes the calls sweepAll() makes for such a row, without the edges
+    // that would put it there; where the rows are not covered whole, or anything else could differ, the general
+    // path draws the shape.
+    struct Cover {
+        bool on = false;
+        int r0 = 0, r1 = 0;  // band rows [r0, r1): the clip's rows
+    } cover_;
+    static constexpr float kCoverMargin = 1.f;  // device px between a stroke's outline and the rows it must hold
+
+    // The clip's band rows, if the fast path may replace the sweep for this shape at all.
+    bool coverRowsOf(int& r0, int& r1) const {
+        const Clip& cl = clips_.back();
+        if (!(opt_.fastPaths & kFastCoverRows) || tileDepth_ != 0 || vpx_ != 1.f || cl.mask >= 0 || maskOut_ ||
+            grp_ || !simple_ || transparent_ || mode_ != kBlendNormal || W_ < 32 || opt_.exactOverlaps)
+            return false;
+        r0 = std::max(cl.y0 - Y0_, 0);
+        r1 = std::min(cl.y1 - Y0_, H_);
+        return r0 < r1 && cl.x0 < cl.x1;
+    }
+
+    // A fill of one rectangle, upright in device space, that holds [0, W] x the clip's rows: its points are the
+    // ones emitFill() draws (xf() of the same values), so the comparisons are exact.
+    bool coverFill(const DL& d, const Cmd& c, const Mat& M) {
+        int r0, r1;
+        if ((c.flags & kChunked) || c.b < 4 || c.b > 6 || !coverRowsOf(r0, r1)) return false;
+        const PathData pd = pathOf(d, c, M, 1.f);
+        if (pd.nv < 4 || pd.nv > 6 || Verb(pd.verbs[0]) != Verb::Move) return false;
+        Pt q[6];
+        int n = 0;
+        const float* pt = pd.pts;
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            const Verb v = Verb(pd.verbs[i]);
+            if (v == Verb::Close) {
+                if (i + 1 != pd.nv) return false;
+                break;
+            }
+            if (v == Verb::Cubic || (v == Verb::Move) != (i == 0)) return false;
+            q[n++] = xf(M, pt[0], pt[1]);
+            pt += 2;
+        }
+        if (n == 5 && q[4].x == q[0].x && q[4].y == q[0].y) n = 4;  // drawn back to its start
+        if (n != 4) return false;
+        for (int i = 0; i < 4; ++i) {  // each side upright or level
+            const Pt a = q[i], b = q[(i + 1) & 3];
+            if (!(a.x == b.x) == !(a.y == b.y)) return false;
+        }
+        const float x0 = std::min(q[0].x, q[2].x), x1 = std::max(q[0].x, q[2].x);
+        const float y0 = std::min(q[0].y, q[2].y), y1 = std::max(q[0].y, q[2].y);
+        if (!(x0 <= 0.f && x1 >= float(W_) && y0 <= float(Y0_ + r0) && y1 >= float(Y0_ + r1))) return false;
+        cover_ = {true, r0, r1};
+        return true;
+    }
+
+    // A stroke of one segment (no joins), hw px to each side, whose quadrilateral holds [0, W] x the clip's rows
+    // kCoverMargin px in from its sides: the caps lie beyond its ends, away from those rows (square caps lengthen
+    // it by hw at both ends, as strokePoly() draws them).
+    bool coverStroke(const DL& d, const Cmd& c, const Mat& M, float hw, uint8_t cap) {
+        int r0, r1;
+        if ((c.flags & kChunked) || c.b != 2 || !coverRowsOf(r0, r1)) return false;
+        const PathData pd = pathOf(d, c, M, 1.f);
+        if (pd.nv != 2 || Verb(pd.verbs[0]) != Verb::Move || Verb(pd.verbs[1]) != Verb::Line) return false;
+        const Pt a = xf(M, pd.pts[0], pd.pts[1]), b = xf(M, pd.pts[2], pd.pts[3]);
+        const double dx = double(b.x) - a.x, dy = double(b.y) - a.y, len = std::sqrt(dx * dx + dy * dy);
+        if (!(len > 0) || !std::isfinite(len) || !(hw > 0) || !std::isfinite(hw)) return false;
+        const double ux = dx / len, uy = dy / len;
+        const double ya = double(Y0_ + r0) - kCoverMargin, yb = double(Y0_ + r1) + kCoverMargin;
+        const double xs[2] = {-kCoverMargin, double(W_) + kCoverMargin}, ys[2] = {ya, yb};
+        const double ext = cap == 2 ? double(hw) : 0.0;  // a square cap: the rectangle carried on by hw
+        // A round cap is drawn as a fan of 'segs' pieces (capAt) whose vertices lie hw or more from the end: it
+        // holds the disc of radius hw cos(pi / 2 segs) about it, on the side away from the segment.
+        const int segs = std::clamp(int(2.5f * std::sqrt(hw)), 4, 32);
+        const double round = double(hw) * std::cos(3.14159265358979 / (2 * segs)) - kCoverMargin;
+        for (double x : xs)
+            for (double y : ys) {
+                const double along = (x - a.x) * ux + (y - a.y) * uy;  // from a towards b
+                const double across = -(x - a.x) * uy + (y - a.y) * ux;
+                if (along >= -ext && along <= len + ext && std::fabs(across) <= double(hw)) continue;
+                if (cap == 1 && (along < 0 || along > len)) {
+                    const double o = along < 0 ? along : along - len;  // past the end it is nearest to
+                    if (std::sqrt(o * o + across * across) <= round) continue;
+                }
+                return false;
+            }
+        cover_ = {true, r0, r1};
+        return true;
+    }
+
+    // What sweepAll() calls for the rows of cover_ (see above): column 0 holds the row's winding step, so block 0
+    // has the sums +-1 (the kernels and coverage() take their magnitude) and its pixels whole (no partial pixel,
+    // so no masks); the rest of the row is one span at coverage 1, over samples the step fills on all eight rows.
+    template <class SpanF, class PixF, class BlockF>
+    void coverSweep(bool eo, SpanF&& span, PixF&& pix, BlockF&& block, int lo, int hi) {
+        hi = std::min(hi, W_);
+        float sums[16];
+        std::fill(sums, sums + 16, 1.f);
+        uint64_t masks[16] = {};
+        const uint64_t all = ~0ull;
+        const float cv = coverage(1.f, eo);
+        st.coverRows += uint64_t(cover_.r1 - cover_.r0);
+        for (int r = cover_.r0; r < cover_.r1; ++r) {
+            rowPieces_[size_t(r)] = 0;
+            if (sampling_) blockMasks_ = masks;
+            if (!(16 <= W_ && block(r, 0, sums))) {
+                for (int i = std::max(0, lo), e = std::min(16, hi); i < e; ++i) {
+                    pixMask_ = sampling_ ? &masks[i] : nullptr;
+                    pix(r, i, cv);
+                }
+                pixMask_ = nullptr;
+            }
+            spanMask_ = sampling_ ? &all : nullptr;
+            span(r, 16, W_, cv);
+            spanMask_ = nullptr;
+        }
+        rmin_ = H_;
+        rmax_ = -1;
+    }
+
     void composite(bool eo, uint32_t color, float alpha) {
         const Clip& cl = clips_.back();
         alpha *= (color >> 24) / 255.f;
@@ -4267,6 +4396,7 @@ private:
                                !maskOut_ && !wideOp_;
         if (!chainFill) flushPending();
         if (shade_) {  // per-pixel colour from a shading
+            cover_.on = false;  // never set with a shading
             const ShadeSampler& sh = *shade_;
             // a pattern in a knockout group: the element's opacity per pixel, from the cell's shape (knockShape)
             const float q0 = grp_ ? grp_->q : 1.f;
@@ -4515,8 +4645,11 @@ private:
             if (k1 < x1) drawSpan(r, k1, x1, 1.f);
             return true;
         };
-        sweepAll(
-            eo,
+        auto sweep = [&](auto&& span, auto&& pix, auto&& block) {
+            if (cover_.on) coverSweep(eo, span, pix, block, cx0, cx1);
+            else sweepAll(eo, span, pix, block, cx0, cx1);
+        };
+        sweep(
             [&](int r, int x0, int x1, float cv) {
                 if (r < cy0 || r >= cy1) return;
                 x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
@@ -4560,8 +4693,8 @@ private:
                 }
                 if (mk) return k_->blockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
                 return k_->blockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
-            },
-            cx0, cx1);
+            });
+        cover_.on = false;
     }
 
     // ---- shadings --------------------------------------------------------------------------------
@@ -9126,7 +9259,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             st->exactSkipped += s.exactSkipped;
             st->tinyShapes += s.tinyShapes;
             st->problems |= s.problems;
-            st->rowsDeferred += s.rowsDeferred; st->ringRows += s.ringRows; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->rowsDeferred += s.rowsDeferred; st->coverRows += s.coverRows; st->ringRows += s.ringRows; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

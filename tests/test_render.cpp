@@ -358,6 +358,88 @@ std::string tenTimes(int levels, const std::string& group, const std::string& le
     return onePage(page, "/XObject << /F 5 0 R >> " + res, "", objs);
 }
 
+TEST_CASE("render: shapes covering the clip's rows whole come out as with no fast path") {
+    // kFastCoverRows: a rectangle or one wide stroke segment (its caps too) holding every pixel of the clip's rows in a band is
+    // drawn without its edges. The page is the one the general path draws, in bands of a few rows, with shared
+    // edges (samples) and without, over and under shapes whose edges meet, with a rectangular clip and for every
+    // cap. Where it must not apply (a clip mask, a blend other than Normal) no row is drawn that way, and soft
+    // masks, knockout and isolated groups and opacities below 1 come out the same either way.
+    const std::string under = "0.2 0.3 0.8 rg 10.3 10.3 m 50.5 80.2 l 90.1 20.7 l h f 0.8 0.2 0.1 rg 10.3 10.3 m 50.5 80.2 l 4.7 61.3 l h f ";
+    const std::string over = " 0 0.5 0 rg 30.2 30.6 m 70.4 35.1 l 52.3 77.7 l h f";
+    const std::vector<std::string> covering = {
+        "0.9 0.8 0.3 rg -10 -10 120 120 re f",
+        "0.9 0.8 0.3 rg 0 0 100 100 re f",
+        "0.9 0.8 0.3 rg 0 100 m 100 100 l 100 0 l 0 0 l h f",
+        "0.9 0.8 0.3 rg -5 -5 110 110 re f*",
+        "0.1 0.6 0.9 RG 200 w -20 50 m 120 50 l S",
+        "0.1 0.6 0.9 RG 2 J 180 w 0 50 m 100 50 l S",
+        "0.1 0.6 0.9 RG 1 J 300 w -20 -20 m 120 120 l S",
+        "0.1 0.6 0.9 RG 0 J 250 w 120 -20 m -20 120 l S",
+        "0.1 0.6 0.9 RG 1 J 400 w 50 50 m 52 51 l S",    // covered by its round caps: a short segment
+        "0.1 0.6 0.9 RG 1 J 260 w 110 50 m 130 50 l S",  // a segment off the page, its cap over it
+    };
+    for (const std::string& cover : covering)
+        for (const std::string& clip : {std::string(""), std::string("25 25 50 50 re W n ")})
+            for (bool shared : {true, false})
+                for (int bandH : {0, 7}) {
+                    RenderSetup on, off;
+                    on.width = off.width = 240;
+                    on.sharedEdges = off.sharedEdges = shared;
+                    on.bandH = off.bandH = bandH;
+                    off.fastPaths = kFastAll & ~uint32_t(kFastCoverRows);
+                    for (const std::string& content : {clip + cover, under + clip + cover + over, "q " + clip + cover + " Q" + over}) {
+                        const std::string pdf = onePage(content);
+                        Rendered a = render(pdf, on), b = render(pdf, off);
+                        CHECK(a.ok);
+                        CHECK(b.ok);
+                        CHECK(a.px == b.px);
+                        CHECK(a.st.coverRows > 0);
+                        CHECK(b.st.coverRows == 0);
+                    }
+                }
+    // Not covered whole: a rectangle short of the page's side by a fraction of a pixel, strokes too narrow, a round
+    // cap that does not reach the far corners.
+    for (const std::string& near : {std::string("0.9 0.8 0.3 rg 0.3 0 100 100 re f"), std::string("0.1 0.6 0.9 RG 5 w 0 0 m 100 100 l S"),
+                                    std::string("0.1 0.6 0.9 RG 60 w 50 -30 m 50 130 l S"), std::string("0.1 0.6 0.9 RG 100 w 0 50 m 100 50 l S"),
+                                    std::string("0.1 0.6 0.9 RG 1 J 200 w 110 50 m 130 50 l S")}) {
+        RenderSetup on;
+        on.width = 240;
+        Rendered a = render(onePage(near), on);
+        CHECK(a.ok);
+        CHECK(a.st.coverRows == 0);
+    }
+    // Where it must not apply, or may not: the same page either way, and no row drawn without its edges where
+    // the clip is a mask or the blend is not Normal.
+    const std::string mask = streamObj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 100 100 re f 1 g 0 0 50 100 re f");
+    const std::string res = "/XObject << /K 6 0 R /I 7 0 R >> /ExtGState << /M << /BM /Multiply >> /H << /ca .4 /CA .4 >> "
+                            "/S << /SMask << /S /Luminosity /G 5 0 R >> >> >>";
+    const std::string bg = "0.9 0.8 0.3 rg -10 -10 120 120 re f 0.1 0.6 0.9 RG 200 w -20 50 m 120 50 l S";
+    const std::string formRes = " /Resources << /ExtGState << /H << /ca .4 /CA .4 >> >> >>";
+    const std::string knock = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /K true >>" + formRes, under + "/H gs " + bg);
+    const std::string iso = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >>" + formRes, under + "/H gs " + bg);
+    struct Case { std::string content; bool never; };
+    const std::vector<Case> cases = {
+        {under + "50 50 m 95 50 l 50 95 l h W n " + bg, true},
+        {under + "/M gs " + bg, true},
+        {under + "/S gs " + bg, false},
+        {under + "/H gs " + bg, false},
+        {"0.3 g 0 0 100 100 re f /K Do", false},
+        {"0.3 g 0 0 100 100 re f /I Do", false},
+    };
+    for (const Case& k : cases) {
+        RenderSetup on, off;
+        on.width = off.width = 240;
+        off.fastPaths = kFastAll & ~uint32_t(kFastCoverRows);
+        const std::string pdf = onePage(k.content, res, "", {mask, knock, iso});
+        Rendered a = render(pdf, on), b = render(pdf, off);
+        CHECK(a.ok);
+        CHECK(b.ok);
+        CHECK(a.px == b.px);
+        if (k.never) CHECK(a.st.coverRows == 0);
+    }
+}
+
 TEST_CASE("render: forms drawn again and again as the one before come out as with no fast path") {
     // Repeats a pass leaves unchanged are skipped: the page is the one drawn pass by pass, for groups of each kind
     // and blends and opacities that change the page for several passes. Near misses take the general path: an

@@ -735,6 +735,7 @@ public:
             if (!inChain_) flushPending();
             if (clouds && !inChain_ && c.op == Op::Path) {
                 loneNow_ = false;
+                glyphLateNow_ = nullptr;
                 if (opt_.fastPaths & kFastMarkUnion)
                     if (const size_t n = fastpath::MarkUnion::draw(*this, d, bin, k, M, sc, marks_)) {
                         k += n - 1;
@@ -746,6 +747,7 @@ public:
                 }
             }
             loneNow_ = lone_[k] != 0;
+            glyphLateNow_ = lateOf(k);
             loneSubBase_ = k < loneSubOf_.size() && loneSubOf_[k] >= 0 && size_t(loneSubOf_[k]) >= bin.size()
                                ? int32_t(size_t(loneSubOf_[k]) - bin.size())
                                : -1;
@@ -764,6 +766,7 @@ public:
                 clips_.push_back(next);
                 ++k;
                 loneNow_ = false;
+                glyphLateNow_ = nullptr;
                 continue;
             }
             cmd(d, c, M, sc, 0, false);
@@ -771,6 +774,7 @@ public:
         flushPending();
         inChain_ = false;
         loneNow_ = false;
+        glyphLateNow_ = nullptr;
         loneSubBase_ = -1;
     }
 
@@ -844,13 +848,16 @@ private:
                 if (depth == 0 && &sub == loneSubDL_ && loneSubBase_ >= 0 &&
                     size_t(loneSubBase_) + sub.cmds.size() <= loneSub_.size()) {
                     const bool own = loneNow_;
+                    const uint8_t* ownLate = glyphLateNow_;
                     const size_t base = size_t(loneSubBase_);
                     loneSubBase_ = -1, loneSubDL_ = nullptr;  // for this form only, not for what it draws
                     for (size_t i = 0; i < sub.cmds.size(); ++i) {
                         loneNow_ = loneSub_[base + i] != 0;
+                        glyphLateNow_ = lateOf(lone_.size() + base + i);
                         cmd(sub, sub.cmds[i], M2, sc2, depth + 1, true);
                     }
                     loneNow_ = own;
+                    glyphLateNow_ = ownLate;
                 } else {
                     drawList(sub, M2, sc2, depth + 1);
                 }
@@ -2146,6 +2153,10 @@ private:
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
             if (maskOut_) sampling_ = true;  // a texture's samples (see maskOut_)
+            const bool runSampling = sampling_;
+            // Not alone, its glyphs known: only the glyphs that need them are sampled (see sampledGlyphs).
+            const bool perGlyph = sampling_ && !isStroke && !maskOut_ && glyphLateNow_ && capture_ == kNoCapture;
+            if (perGlyph) sampledGlyphs(d, c, M, RM, fp, n, gp, oneBaseline);
             float hw = 0.5f * vpx_, thinAlpha = 1.f, phase = 0;
             bool dashed = false;
             // The text's own caps, joins and miter limit, as for paths (bevels by default would cut every corner).
@@ -2197,8 +2208,9 @@ private:
                         continue;
                     }
                     const bool inside = insideWidth(gb);
+                    if (perGlyph) sampling_ = glyphSampled_[i] != 0;
                     if (!glyphCell(g, gb, G, chords) &&
-                        !(quarter && inside && !sampling_ && capture_ == kNoCapture &&
+                        !(quarter && inside && !runSampling && capture_ == kNoCapture &&
                           localGlyph(g, fp, d.glyphs[c.a + i], RM, o, chords)))
                         emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, inside, chords);
                 } else {
@@ -2228,6 +2240,7 @@ private:
                 }
                 st.glyphsDrawn++;
             }
+            sampling_ = runSampling;
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
             composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
@@ -2236,6 +2249,45 @@ private:
         };
         if (fill) pass(false);
         if (stroke) pass(true);
+    }
+
+    // The glyphs of a run that is not alone which need their samples (glyphSampled_). Samples matter at a pixel
+    // only through regions: where it holds none when the run is drawn, the run's composite gives the plain blend
+    // there with or without masks, and the regions it leaves are read only by a command drawn later that reaches
+    // it. So a glyph is sampled when its pixel rectangle holds regions, or meets the box of a command drawn
+    // later (glyphLateNow_); every glyph over a pixel where samples matter is then sampled, and the windings
+    // of a glyph that is not add up to nothing past its rectangle, so the masks of those pixels are the same.
+    std::vector<uint8_t> glyphSampled_;
+    struct GlyphRect { int x0, r0, x1, r1; };
+    void sampledGlyphs(const DL& d, const Cmd& c, const Mat& M, const Mat& RM, const FontProgram& fp, uint32_t n,
+                       const float* gp, bool oneBaseline) {
+        glyphSampled_.assign(n, 0);
+        auto regionsIn = [&](const GlyphRect& q) {
+            if (!shared_) return false;
+            for (int r = q.r0; r < q.r1; ++r) {
+                if (rowRegions_[size_t(r)] == 0) continue;
+                const int32_t* br = &blockRegions_[size_t(r) * size_t(cellBlocks_)];
+                for (int b = q.x0 >> 4; b <= (q.x1 - 1) >> 4; ++b)
+                    if (br[b] != 0) return true;
+            }
+            return false;
+        };
+        for (uint32_t i = 0; i < n; ++i) {
+            const float x = oneBaseline ? gp[1 + i] : gp[2 * i], y = oneBaseline ? gp[0] : gp[2 * i + 1];
+            const Pt o = xf(M, x, y);
+            const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
+            if (g.verbs.empty()) continue;
+            const DevBox gb = xfBox(Mat{RM.a, RM.b, RM.c, RM.d, o.x, o.y}, g.bbox);
+            if (!(gb.x0 == gb.x0 && gb.x1 == gb.x1 && gb.y0 == gb.y0 && gb.y1 == gb.y1) ||
+                !(gb.x0 > -1e8f && gb.x1 < 1e8f && gb.y0 > -1e8f && gb.y1 < 1e8f)) {
+                glyphSampled_[i] = 1;  // nowhere known: sampled
+                continue;
+            }
+            const int fx = int(std::floor(gb.x0)), fy = int(std::floor(gb.y0));
+            GlyphRect q{std::max(0, fx), std::max(0, fy - Y0_), std::min(W_, std::max(int(std::ceil(gb.x1)), fx + 1)),
+                        std::min(H_, std::max(int(std::ceil(gb.y1)), fy + 1) - Y0_)};
+            if (q.x0 < q.x1 && q.r0 < q.r1) glyphSampled_[i] = glyphLateNow_[i] || regionsIn(q);  // else no pixel here
+        }
     }
 
     // With GlyphPhase::kQuarter: a filled glyph worked out around its own whole-pixel origin, its phase rounded
@@ -7488,10 +7540,20 @@ private:
     std::vector<uint8_t> loneSub_;    // lone, per command of the forms looked into (indices from bin.size())
     int32_t loneSubBase_ = -1;        // the form being drawn at the top: its commands' place in loneSub_
     const DL* loneSubDL_ = nullptr;   // and its list
+    // A run of glyphs that is not alone: per glyph, whether a command drawn after it has a box reaching a pixel
+    // of its ink box (1), indexed from glyphLateOf_ per tested command (-1: not known, every glyph sampled).
+    std::vector<int32_t> glyphLateOf_;
+    std::vector<uint8_t> glyphLate_;
+    const uint8_t* glyphLateNow_ = nullptr;  // the run being drawn: its glyphs' flags
+    const uint8_t* lateOf(size_t k) const {
+        return k < glyphLateOf_.size() && glyphLateOf_[k] >= 0 ? &glyphLate_[size_t(glyphLateOf_[k])] : nullptr;
+    }
     void markLone(const DL& top, const std::vector<uint32_t>& bin, const Mat& Mtop, float scTop) {
         lone_.assign(bin.size(), 0);
         loneSubOf_.assign(bin.size(), -1);
         loneSub_.clear();
+        glyphLateOf_.clear();
+        glyphLate_.clear();
         if (!sharedOpt_ || tileDepth_ != 0 || bin.size() > kLoneMaxCmds) return;
         // A form drawn straight into the page (no group) is looked into: its commands are tested one by one.
         size_t total = bin.size();
@@ -7503,7 +7565,7 @@ private:
             loneSubOf_[k] = int32_t(total);
             total += n;
         }
-        struct Box { int k; float x0, y0, x1, y1; bool exact; };
+        struct Box { int k; float x0, y0, x1, y1; bool exact; int g = -1; };  // g: the glyph of a run's box
         std::vector<Box> boxes;
         std::vector<uint8_t> cand(total, 0);
         std::vector<uint8_t> clipRect;  // per open clip: rectangular
@@ -7553,7 +7615,7 @@ private:
                 // Glyph by glyph: runs side by side whose boxes overlap seldom share a pixel of ink.
                 float b[4];
                 const size_t before = boxes.size();
-                if (glyphInkBox(d, c, M, b, [&](const float* e) { add({ki, e[0], e[1], e[2], e[3], true}); })) {
+                if (glyphInkBox(d, c, M, b, [&](const float* e, uint32_t i) { add({ki, e[0], e[1], e[2], e[3], true, int(i)}); })) {
                     cand[k] = 1;
                     return true;
                 }
@@ -7665,6 +7727,61 @@ private:
         for (size_t k = 0; k < bin.size(); ++k) lone_[k] = cand[k] && !shared[k];
         loneSub_.resize(total - bin.size());
         for (size_t k = bin.size(); k < total; ++k) loneSub_[k - bin.size()] = cand[k] && !shared[k];
+        lateGlyphs(top, bin, boxes, cand, shared, total, pixels);
+    }
+    // For the runs of glyphs that are not alone: which of their glyphs a command drawn after the run reaches (its
+    // box meets the glyph's pixel rectangle; see glyphLate_). Commands go in drawing order: the bin's, with a
+    // form's commands looked into in its place.
+    template <class Boxes, class Pixels>
+    void lateGlyphs(const DL& top, const std::vector<uint32_t>& bin, const Boxes& boxes, const std::vector<uint8_t>& cand,
+                    const std::vector<uint8_t>& shared, size_t total, const Pixels& pixels) {
+        bool any = false;
+        for (const auto& b : boxes)
+            if (b.g >= 0 && cand[size_t(b.k)] && shared[size_t(b.k)]) { any = true; break; }
+        if (!any) return;
+        std::vector<int64_t> rank(total);
+        std::vector<const Cmd*> cmdOf(total, nullptr);
+        for (size_t k = 0; k < bin.size(); ++k) {
+            rank[k] = int64_t(k) << 21;
+            cmdOf[k] = &top.cmds[bin[k]];
+            if (loneSubOf_[k] >= 0) {
+                const DL& sub = pd_.dls[top.cmds[bin[k]].b];
+                for (size_t i = 0; i < sub.cmds.size(); ++i) {
+                    rank[size_t(loneSubOf_[k]) + i] = (int64_t(k) << 21) + 1 + int64_t(i);
+                    cmdOf[size_t(loneSubOf_[k]) + i] = &sub.cmds[i];
+                }
+            }
+        }
+        glyphLateOf_.assign(total, -1);
+        auto flags = [&](size_t k) -> uint8_t* {
+            if (glyphLateOf_[k] < 0) {
+                glyphLateOf_[k] = int32_t(glyphLate_.size());
+                glyphLate_.resize(glyphLate_.size() + (cmdOf[k]->b & 0xffff), 0);
+            }
+            return &glyphLate_[size_t(glyphLateOf_[k])];
+        };
+        // Per row, the widest span: spans starting further left than that cannot reach a given column.
+        std::vector<int> widest(loneRows_.size(), 0);
+        for (size_t r = 0; r < loneRows_.size(); ++r)
+            for (const LoneSpan& sp : loneRows_[r]) widest[r] = std::max(widest[r], sp.x1 - sp.x0);
+        for (const auto& b : boxes) {
+            if (b.g < 0 || !cand[size_t(b.k)] || !shared[size_t(b.k)]) continue;
+            uint8_t* f = flags(size_t(b.k));
+            const auto q = pixels(b);
+            if (!(q.x0 < q.x1 && q.r0 < q.r1)) continue;
+            const int64_t mine = rank[size_t(b.k)];
+            bool late = false;
+            for (int r = q.r0; r < q.r1 && !late; ++r) {
+                const std::vector<LoneSpan>& sp = loneRows_[size_t(r)];
+                // sorted by start when the row holds two spans or more
+                const auto from = sp.size() < 2 ? sp.begin()
+                                                : std::lower_bound(sp.begin(), sp.end(), q.x0 - widest[size_t(r)],
+                                                                   [](const LoneSpan& a, int x) { return a.x0 < x; });
+                for (auto it = from; it != sp.end() && it->x0 < q.x1; ++it)
+                    if (it->x1 > q.x0 && rank[size_t(it->k)] > mine) { late = true; break; }
+            }
+            if (late) f[b.g] = 1;
+        }
     }
     // The box, in its own space, of what a display list draws: the union of its drawing commands' boxes (empty:
     // x0 > x1; everywhere when one of them has none). Kept per list.
@@ -7731,7 +7848,7 @@ private:
             b[0] = std::min(b[0], e[0]); b[1] = std::min(b[1], e[1]);
             b[2] = std::max(b[2], e[2]); b[3] = std::max(b[3], e[3]);
             if constexpr (!std::is_same_v<std::decay_t<Each>, std::nullptr_t>)
-                if (e[3] + 2 > float(Y0_) && e[1] - 2 < float(Y1_)) each(e);
+                if (e[3] + 2 > float(Y0_) && e[1] - 2 < float(Y1_)) each(e, i);
         }
         return true;
     }

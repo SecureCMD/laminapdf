@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "cpu/big_stack.h"
 #include "syntax/object.h"
 
 namespace leyenda {
@@ -93,7 +94,20 @@ struct Parser {
     const uint8_t* end;
     std::pmr::memory_resource* mr;
 
-    static constexpr int kMaxDepth = 64;
+    // Containers nest up to kMaxDepth levels while the thread's stack keeps kStackReserve, looked at from
+    // kStackCheckDepth levels on (the parser may run below deeply nested content, on a small thread); where
+    // the system does not tell how much stack is left, up to kBlindDepth levels.
+    static constexpr int kStackCheckDepth = 16;
+    static constexpr int kBlindDepth = 64;
+    static constexpr int kMaxDepth = 256;
+    static constexpr size_t kStackReserve = size_t(32) * 1024 * kFrameGrowth;
+    // Whether a container may open at 'depth'.
+    static bool roomAt(int depth) {
+        if (depth <= kStackCheckDepth) return true;
+        if (depth > kMaxDepth) return false;
+        const size_t left = stackLeft();
+        return left ? left >= kStackReserve : depth <= kBlindDepth;
+    }
 
     void skipWs();
     Obj parse(int depth = 0);

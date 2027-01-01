@@ -481,10 +481,7 @@ struct PageDL {
     // Whether content under 'term' is visible, given which groups are on.
     template <class IsOn>
     static bool ocVisible(const OcTerm& t, IsOn&& on) {
-        if (!t.ve.empty()) {
-            size_t at = 0;
-            return veValue(t.ve, at, on);
-        }
+        if (!t.ve.empty()) return veValue(t.ve, on);
         if (t.groups.empty()) return true;
         bool any = false, all = true;
         for (uint32_t g : t.groups) {
@@ -497,17 +494,37 @@ struct PageDL {
                : t.policy == OcTerm::AllOff ? !any
                                             : any;
     }
+    // The value of a visibility expression in prefix order, nested to any depth. Every group is asked once per
+    // appearance, in order.
     template <class IsOn>
-    static bool veValue(const std::vector<OcTerm::Ve>& v, size_t& at, IsOn& on) {
-        const OcTerm::Ve& x = v[at++];
-        if (x.op == OcTerm::Ve::Group) return on(x.group);
-        if (x.op == OcTerm::Ve::Not) return !veValue(v, at, on);
-        bool r = x.op == OcTerm::Ve::And;
-        for (uint16_t k = 0; k < x.n; ++k) {  // every operand is read, to move past it
-            const bool b = veValue(v, at, on);
-            r = x.op == OcTerm::Ve::And ? r && b : r || b;
+    static bool veValue(const std::vector<OcTerm::Ve>& v, IsOn& on) {
+        struct Open {
+            OcTerm::Ve::Op op;
+            uint32_t left;  // operands still to come
+            bool r;         // And/Or: the value so far
+        };
+        std::vector<Open> open;
+        for (size_t at = 0; at < v.size();) {
+            const OcTerm::Ve& x = v[at++];
+            if (x.op != OcTerm::Ve::Group) {
+                open.push_back({x.op, x.op == OcTerm::Ve::Not ? 1u : x.n, x.op == OcTerm::Ve::And});
+                continue;
+            }
+            bool b = on(x.group);
+            for (;;) {  // hand the value up to the operators it completes
+                if (open.empty()) return b;
+                Open& o = open.back();
+                if (o.op == OcTerm::Ve::Not) {
+                    b = !b;
+                } else {
+                    o.r = o.op == OcTerm::Ve::And ? o.r && b : o.r || b;
+                    if (--o.left) break;
+                    b = o.r;
+                }
+                open.pop_back();
+            }
         }
-        return r;
+        return true;  // not reached: a well-formed expression ends on its last group
     }
     std::vector<std::vector<OcTerm>> ocgTerms;
     // Overprint (11.7.4): whether it can change the page, that is whether some paint with overprint on (OP or op

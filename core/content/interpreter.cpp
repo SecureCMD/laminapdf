@@ -324,24 +324,6 @@ inline const char* interpStackHere() { return static_cast<const char*>(_AddressO
 inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
 #endif
 
-// How many times the stack of an optimized build the interpreter's frames may take in this one, at most.
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
-#define LEYENDA_SANITIZED_FRAMES 1
-#endif
-#endif
-#if defined(LEYENDA_SANITIZED_FRAMES) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#ifdef __APPLE__
-constexpr int kFrameGrowth = 7;  // the threads that draw have 512 KB here, which hold about 50 levels in such a build
-#else
-constexpr int kFrameGrowth = 16;
-#endif
-#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__OPTIMIZE__)
-constexpr int kFrameGrowth = 4;
-#else
-constexpr int kFrameGrowth = 1;
-#endif
-
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
     for (int i = 0; i < 3 && s[i]; ++i) k |= uint32_t(uint8_t(s[i])) << (8 * i);
@@ -3395,29 +3377,36 @@ private:
     }
 
     // A visibility expression (/VE): [/And|/Or operands...] or [/Not operand], each operand a group or a nested
-    // expression. Appends it in prefix order; false when it is not a valid one (then it is ignored).
-    bool visibilityExpr(const Obj& e, int depth, std::vector<PageDL::OcTerm::Ve>& out) {
+    // expression, nested to any depth. Appends it in prefix order; false when it is not a valid one or has more
+    // than kMaxVeNodes terms (then it is ignored).
+    bool visibilityExpr(const Obj& root, std::vector<PageDL::OcTerm::Ve>& out) {
         using Ve = PageDL::OcTerm::Ve;
-        if (depth > 32 || out.size() >= 4096) return false;
-        const Obj v = doc_.resolve(e);
-        if (v.t == ObjType::Dct) {
-            if (e.t != ObjType::Ref) return false;
-            out.push_back({Ve::Group, 0, uint32_t(e.ref.num)});
-            return true;
+        constexpr size_t kMaxVeNodes = 4096;
+        std::vector<Obj> todo{root};  // operands still to read, the next one last
+        while (!todo.empty()) {
+            const Obj e = todo.back();
+            todo.pop_back();
+            const Obj v = doc_.resolve(e);
+            if (v.t == ObjType::Dct) {
+                if (e.t != ObjType::Ref) return false;
+                out.push_back({Ve::Group, 0, uint32_t(e.ref.num)});
+                continue;
+            }
+            if (v.t != ObjType::Arr || v.a->v.empty()) return false;
+            const Obj op = doc_.resolve(v.a->v[0]);
+            const size_t n = v.a->v.size() - 1;
+            Ve node;
+            if (op.isName("And")) node.op = Ve::And;
+            else if (op.isName("Or")) node.op = Ve::Or;
+            else if (op.isName("Not")) node.op = Ve::Not;
+            else return false;
+            if (n == 0 || (node.op == Ve::Not && n != 1) || n > 0xffff) return false;
+            // Every pending operand adds at least one term.
+            if (out.size() + 1 + todo.size() + n > kMaxVeNodes) return false;
+            node.n = uint16_t(n);
+            out.push_back(node);
+            for (size_t i = n; i >= 1; --i) todo.push_back(v.a->v[i]);
         }
-        if (v.t != ObjType::Arr || v.a->v.empty()) return false;
-        const Obj op = doc_.resolve(v.a->v[0]);
-        const size_t n = v.a->v.size() - 1;
-        Ve node;
-        if (op.isName("And")) node.op = Ve::And;
-        else if (op.isName("Or")) node.op = Ve::Or;
-        else if (op.isName("Not")) node.op = Ve::Not;
-        else return false;
-        if (n == 0 || (node.op == Ve::Not && n != 1) || n > 0xffff) return false;
-        node.n = uint16_t(n);
-        out.push_back(node);
-        for (size_t i = 1; i <= n; ++i)
-            if (!visibilityExpr(v.a->v[i], depth + 1, out)) return false;
         return true;
     }
 
@@ -3476,7 +3465,7 @@ private:
                 // A visibility expression, when valid, decides instead of /OCGs and /P.
                 if (const Obj* ve = o.d->get("VE")) {
                     std::vector<PageDL::OcTerm::Ve> expr;
-                    if (visibilityExpr(*ve, 0, expr)) {
+                    if (visibilityExpr(*ve, expr)) {
                         term.ve = std::move(expr);
                         for (const PageDL::OcTerm::Ve& x : term.ve)
                             if (x.op == PageDL::OcTerm::Ve::Group && term.groups.size() < 64 &&

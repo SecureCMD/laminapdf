@@ -74,7 +74,7 @@ bool Parser::readInt(int64_t& out) {
 Obj Parser::parse(int depth) {
     Obj o;
     skipWs();
-    if (p >= end || depth > kMaxDepth) return o;
+    if (p >= end || !roomAt(depth)) return o;
     uint8_t c = *p;
     if (unsigned(c - '0') < 10 || c == '-' || c == '+' || c == '.') {
         bool isInt;

@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "content/interpreter.h"
 #include "content/far_path.h"
@@ -540,6 +541,35 @@ private:
             problem(kProblemMissingContent);
             return;
         }
+        // A stream named more than once in the contents that holds only white space adds nothing but the space
+        // between streams, which is there anyway: it is left out, decoded once to see. (Two million references to
+        // one such stream would otherwise be decoded and read two million times.)
+        std::pmr::vector<Obj> kept;
+        const std::pmr::vector<Obj>* items = co.t == ObjType::Arr ? &co.a->v : nullptr;
+        if (items && items->size() > 1) {
+            std::unordered_map<const Stream*, int> seen;
+            for (const Obj& o : *items) {
+                Obj so = doc_.resolve(o);
+                if (so.t == ObjType::Strm && seen[so.s] < 2) seen[so.s]++;
+            }
+            std::unordered_set<const Stream*> blank;
+            std::vector<uint8_t> buf;
+            for (const auto& [st, n] : seen) {
+                if (n < 2) continue;
+                bool dmg = false;
+                buf.clear();
+                doc_.decode(st, buf, true, &dmg);
+                if (!dmg && std::all_of(buf.begin(), buf.end(), [](uint8_t b) { return isWs(b); })) blank.insert(st);
+            }
+            if (!blank.empty()) {
+                for (const Obj& o : *items) {
+                    Obj so = doc_.resolve(o);
+                    if (!(so.t == ObjType::Strm && blank.count(so.s))) kept.push_back(o);
+                }
+                if (kept.empty()) return;
+                items = &kept;
+            }
+        }
         // Very large contents: read ahead and split into tokens on other threads.
         {
             std::vector<const Stream*> streams;
@@ -547,7 +577,7 @@ private:
             if (co.t == ObjType::Strm) {
                 streams.push_back(co.s);
             } else {
-                for (const Obj& o : co.a->v) {
+                for (const Obj& o : *items) {
                     Obj so = doc_.resolve(o);
                     streams.push_back(so.t == ObjType::Strm ? so.s : nullptr);
                 }
@@ -568,7 +598,7 @@ private:
             }
         }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
-        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
+        ContentChain chain(doc_, items, co.t == ObjType::Strm ? co.s : nullptr);
         if (opt_.progress) chain.track(&contentProgress_);
         const uint8_t* p = nullptr;
         size_t n = 0;

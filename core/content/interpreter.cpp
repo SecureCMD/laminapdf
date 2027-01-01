@@ -1962,7 +1962,7 @@ private:
             V va{}, vb{}, vc{};
             int have = 0;
             while (B.has(bpf + vbits)) {
-                int f = int(B.raw(bpf));
+                int f = int(B.raw(bpf) & 3);  // only the two low bits count
                 V nv{};
                 readV(nv);
                 B.align();
@@ -2079,7 +2079,7 @@ private:
                 for (int i = 0; i < nc; ++i) o[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
             };
             while (B.has(bpf)) {
-                int f = int(B.raw(bpf));
+                int f = int(B.raw(bpf) & 3);  // only the two low bits count
                 int npts = (f == 0 ? 12 : 8) + (tensor ? 4 : 0), ncol = f == 0 ? 4 : 2;
                 if (!B.has(npts * 2 * bpc + ncol * nc * bpcomp)) break;
                 if (f != 0 && !havePrev) break;
@@ -2090,7 +2090,6 @@ private:
                                                    {{3, 3}, {3, 2}, {3, 1}, {3, 0}},
                                                    {{3, 0}, {2, 0}, {1, 0}, {0, 0}}};
                     static const int ec[4][2] = {{0, 0}, {1, 2}, {2, 3}, {3, 0}};
-                    if (f > 3) break;
                     for (int k = 0; k < 4; ++k) pt[0][k] = prevP[e[f][k][0]][e[f][k][1]];
                     std::copy(prevC[ec[f][0]], prevC[ec[f][0]] + 8, col[0]);
                     std::copy(prevC[ec[f][1]], prevC[ec[f][1]] + 8, col[1]);

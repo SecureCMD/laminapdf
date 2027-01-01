@@ -2676,6 +2676,35 @@ TEST_CASE("render: shapes inside a curved clip combine alike whatever draws firs
     }
 }
 
+TEST_CASE("render: only the two low bits of a mesh's edge flag count") {
+    // Triangles and patches whose flags also have the other six bits set draw as without them.
+    const std::string dict = " /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1]";
+    auto meshes = [](int high) {
+        auto v = [&](int flag, int x, int y, int r, int g, int b) {
+            return std::string{char(high | flag), char(x), char(y), char(r), char(g), char(b)};
+        };
+        const std::string tri = v(0, 0, 0, 255, 0, 0) + v(0, 255, 0, 0, 255, 0) + v(0, 0, 255, 0, 0, 255) + v(1, 255, 255, 255, 255, 0);
+        std::string patch(1, char(high));
+        for (int p : {0, 0, 0, 40, 0, 80, 0, 120, 85, 120, 170, 120, 255, 120, 255, 80, 255, 40, 255, 0, 170, 0, 85, 0}) patch += char(p);
+        for (int c : {255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0}) patch += char(c);
+        patch += char(high | 1);  // from the edge at the top of the first
+        for (int p : {255, 160, 255, 200, 255, 255, 170, 255, 85, 255, 0, 255, 0, 200, 0, 160}) patch += char(p);
+        for (int c : {255, 0, 255, 0, 255, 255}) patch += char(c);
+        return std::pair(tri, patch);
+    };
+    const auto plain = meshes(0), marked = meshes(0xfc);
+    auto draw = [&](const char* type, const std::string& data) {
+        return render(onePage("/S sh", "/Shading << /S 5 0 R >>", "", {streamObj(type + dict, data)}));
+    };
+    for (const auto& [type, a, b] : {std::tuple("/ShadingType 4", plain.first, marked.first), std::tuple("/ShadingType 6", plain.second, marked.second)}) {
+        const Rendered r = draw(type, a), q = draw(type, b);
+        CHECK(r.ok && q.ok);
+        CHECK(r.px == q.px);
+        CHECK(!near(r.at(80, 20), 255, 255, 255, 3));  // the second piece is there
+        CHECK(!near(r.at(20, 20), 255, 255, 255, 3));
+    }
+}
+
 TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
     // A G x G lattice over the page, left half red, right half blue. At 100 px the raster uses a coarse level;
     // the page must still be covered with no gaps, and the colours stay where they are.

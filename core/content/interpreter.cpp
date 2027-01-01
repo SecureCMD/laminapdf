@@ -3179,7 +3179,8 @@ private:
         const uint8_t* eod = asciiDataEnd(p, end, ascii);
         Parser ps{p, end, &tmp_};
         int64_t w = 0, h = 0, bpc = 8, comps = 1, len = -1;
-        bool filtered = false, mask = false, flate = false;
+        bool filtered = false, mask = false, flate = false, lzw = false;
+        int early = 1;  // LZW /EarlyChange
         for (;;) {
             ps.skipWs();
             if (ps.p >= end) break;
@@ -3203,6 +3204,12 @@ private:
                 filtered = !v.isNull();
                 const Obj first = v.t == ObjType::Arr && !v.a->v.empty() ? v.a->v[0] : v;
                 flate = first.t == ObjType::Name && (first.str() == "Fl" || first.str() == "FlateDecode");
+                lzw = first.t == ObjType::Name && (first.str() == "LZW" || first.str() == "LZWDecode");
+            } else if (kn == "DP" || kn == "DecodeParms") {
+                const Obj first = v.t == ObjType::Arr && !v.a->v.empty() ? v.a->v[0] : v;
+                if (first.t == ObjType::Dct)
+                    if (const Obj* e = first.d->get("EarlyChange"))
+                        early = toInt(e->num(1));  // as the decoder reads it
             } else if (kn == "L" || kn == "Length") len = v.isNum() ? whole(v.num()) : -1;
             else if (kn == "IM" || kn == "ImageMask") mask = v.t == ObjType::Bool && v.b;
             else if (kn == "CS" || kn == "ColorSpace") {
@@ -3255,6 +3262,15 @@ private:
         if (flate && !stop && q < end) {
             bool cut = false;
             const size_t n = zlibStreamLength(q, size_t(end - q), kMaxDecoded, &cut);
+            if (more && (cut || (n && cutAfter(q + n)))) {
+                r.cut = true;
+                return r;
+            }
+            if (n) endsAt(q + n);
+        }
+        if (lzw && !stop && q < end) {  // the end of LZW data: its end-of-data code
+            bool cut = false;
+            const size_t n = lzwStreamLength(q, size_t(end - q), early, kMaxDecoded, &cut);
             if (more && (cut || (n && cutAfter(q + n)))) {
                 r.cut = true;
                 return r;

@@ -256,6 +256,53 @@ void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early
     }
 }
 
+size_t lzwStreamLength(const uint8_t* in, size_t n, int early, size_t limit, bool* cut) {
+    if (cut) *cut = false;
+    // The codes are read as lzwDecode reads them; only the length of each table entry is kept.
+    std::vector<uint32_t> len(258, 1);
+    int bits = 9, prev = -1;
+    uint32_t buf = 0;
+    int nb = 0;
+    size_t i = 0, made = 0;
+    auto reset = [&] {
+        len.resize(258);
+        bits = 9;
+        prev = -1;
+    };
+    for (;;) {
+        while (nb < bits && i < n) {
+            buf = (buf << 8) | in[i++];
+            nb += 8;
+        }
+        if (nb < bits) {
+            if (cut) *cut = true;
+            return 0;
+        }
+        const int code = int((buf >> (nb - bits)) & ((1u << bits) - 1));
+        nb -= bits;
+        if (code == 256) {
+            reset();
+            continue;
+        }
+        if (code == 257) return i;
+        const int size = int(len.size());
+        if (prev < 0) {
+            if (code >= size) return 0;  // damaged
+            made += len[size_t(code)];
+        } else {
+            if (code > size) return 0;  // damaged
+            const uint32_t l = code < size ? len[size_t(code)] : len[size_t(prev)] + 1;
+            made += l;
+            if (size < 4096) len.push_back(len[size_t(prev)] + 1);
+        }
+        if (made > limit) return 0;
+        prev = code;
+        int sz = int(len.size()) + early;
+        if (sz >= 4096) sz = 4095;
+        bits = sz >= 2048 ? 12 : sz >= 1024 ? 11 : sz >= 512 ? 10 : 9;
+    }
+}
+
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
     // White space is skipped; any other character that is not a hex digit ends the data, as '>' does (7.4.2).
     int hi = -1;

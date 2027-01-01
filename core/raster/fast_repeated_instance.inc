@@ -50,6 +50,7 @@
                 cmd(sub, c, M, sc, depth, true);
                 continue;
             }
+            flushTiny();  // before the pixels are kept to compare
             // the rows and columns the form may change: its box and a margin, or the whole band
             int x0 = 0, x1 = W_, y0 = Y0_, y1 = Y1_;
             if (validBox(sub.box(c))) {

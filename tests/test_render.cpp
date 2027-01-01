@@ -4859,6 +4859,83 @@ TEST_CASE("fonts: a TrueType subset whose glyph 0 is its space draws the space t
     CHECK_EQ(inkOf("<0101>"), 0);   // the spaces are not
 }
 
+TEST_CASE("fonts: glyphs far smaller than a pixel add up their ink") {
+    // Squares of 1 x 0.9 em, 1/100 unit wide or less, one every 1.4 em in both directions, a run (Tj) to a row:
+    // they cover 0.9/1.96 of the six units they fill, at any size. Black on white, each pixel inside is
+    // 255 * (1 - 0.9/1.96) grey, though one run alone adds far less than 1/255 of a pixel.
+    const std::string ttf = spaceFirstTrueType();
+    const std::string font = "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Sans /FirstChar 1 /LastChar 2 /Widths [500 1000] "
+                             "/Encoding << /Type /Encoding /Differences [1 /space /percent] >> /FontDescriptor 6 0 R >>";
+    const std::string desc = "<< /Type /FontDescriptor /FontName /AAAAAA+Sans /Flags 32 /FontBBox [0 0 1000 900] /ItalicAngle 0 "
+                             "/Ascent 900 /Descent 0 /CapHeight 900 /StemV 80 /FontFile2 7 0 R >>";
+    const std::string fontFile = streamObj("/Length1 " + std::to_string(ttf.size()), ttf);
+    // 'between': drawn between two rows now and then, out of the way.
+    auto page = [&](double size, const std::string& between) {
+        const double step = 1.4 * size;
+        const int n = int(6 / step);
+        char head[800], next[400];  // room for any double in %f
+        std::snprintf(head, sizeof head, "BT /F1 %g Tf %.6f Tc 40 40 Td ", size, step - size);
+        std::snprintf(next, sizeof next, ") Tj 0 %.6f Td ", step);
+        std::string content = head;
+        const std::string row(size_t(n), '\x02');
+        for (int i = 0; i < n; ++i) {
+            content += "(" + row + next;
+            if (!between.empty() && i % 97 == 50) content += "ET " + between + " " + head + "0 " + std::to_string(step * (i + 1)) + " Td ";
+        }
+        content += "ET";
+        return onePage(content, "/Font << /F1 5 0 R >>", "", {font, desc, fontFile});
+    };
+    const double want = 255 * (1 - 0.9 / 1.96);
+    for (double size : {0.1, 0.01, 0.005}) {
+        const Rendered r = render(page(size, ""));
+        CHECK(r.ok);
+        for (int y = 55; y < 59; ++y)
+            for (int x = 41; x < 45; ++x)
+                CHECK_MSG(std::abs(R(r.at(x, y)) - want) <= 4,
+                          std::to_string(size) + " at " + std::to_string(x) + "," + std::to_string(y) + ": " +
+                              std::to_string(R(r.at(x, y))));
+        CHECK(R(r.at(30, 30)) == 255);
+    }
+    // The same pixels whatever the bands and threads, with a fill between rows that only some bands meet.
+    const std::string pdf = page(0.01, "1 0 0 rg 5 5 2 2 re f 0 g");
+    RenderSetup one;
+    one.threads = 1;
+    one.bandH = 4096;
+    const Rendered ref = render(pdf, one);
+    // where the fill cuts the rows, their two parts blend one over the other: less than their areas' sum
+    CHECK(R(ref.at(42, 57)) >= want - 4);
+    CHECK(R(ref.at(42, 57)) <= want + 16);
+    for (int bandH : {1, 16, 64})
+        for (int threads : {1, 4}) {
+            RenderSetup rs;
+            rs.bandH = bandH;
+            rs.threads = threads;
+            CHECK_MSG(render(pdf, rs).px == ref.px, std::to_string(bandH) + "/" + std::to_string(threads));
+        }
+}
+
+TEST_CASE("fonts: tiny glyph runs drawn over one another cover a pixel at most once") {
+    // 300 runs of one square of 0.8 x 0.72 pixel on the same spot: their summed areas come to far more than
+    // the pixel, which is then the fill colour exactly, not beyond it.
+    const std::string ttf = spaceFirstTrueType();
+    const std::string font = "<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Sans /FirstChar 1 /LastChar 2 /Widths [500 1000] "
+                             "/Encoding << /Type /Encoding /Differences [1 /space /percent] >> /FontDescriptor 6 0 R >>";
+    const std::string desc = "<< /Type /FontDescriptor /FontName /AAAAAA+Sans /Flags 32 /FontBBox [0 0 1000 900] /ItalicAngle 0 "
+                             "/Ascent 900 /Descent 0 /CapHeight 900 /StemV 80 /FontFile2 7 0 R >>";
+    const std::string fontFile = streamObj("/Length1 " + std::to_string(ttf.size()), ttf);
+    std::string content = "0 0 1 rg BT /F1 0.8 Tf 40.1 40.1 Td ";
+    for (int i = 0; i < 300; ++i) content += "(\x02) Tj 0 0 Td ";  // back to the same spot
+    content += "ET";
+    for (bool full : {true, false}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        const Rendered r = render(onePage(content, "/Font << /F1 5 0 R >>", "", {font, desc, fontFile}), rs);
+        CHECK(r.ok);
+        CHECK_MSG(r.at(40, 59) == 0xffff0000u, std::to_string(r.at(40, 59)));  // opaque blue, as the other tests read it
+        CHECK(r.at(42, 59) == 0xffffffffu);
+    }
+}
+
 TEST_CASE("fonts: Cyrillic and Greek glyph names of the Adobe Glyph List find their glyphs") {
     // A TrueType whose (3,1) cmap maps U+041F (Pe) and U+03B1 (alpha) to the square; the encoding names them
     // afii10033 and alpha. Read by code instead, 0xCF and 0xE1 are in no table: nothing is drawn.

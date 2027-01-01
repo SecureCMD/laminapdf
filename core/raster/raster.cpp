@@ -4823,7 +4823,7 @@ private:
             st.dropped |= kDropPatternDepth;
             return nullptr;
         }
-        if (std::max(ax * kx, ay * ky) > kDirectAbove) return directTile(S, ref, dev);
+        if (std::max(ax * kx, ay * ky) > kDirectAbove && directFits(S, dev)) return directTile(S, ref, dev);
         Band& owner = cacheOwner();
         auto key = std::make_tuple(cacheRef(ref), dev.a, dev.b, dev.c, dev.d);
         if (auto it = owner.tiles_.find(key); it != owner.tiles_.end()) return it->second.tw ? &it->second : nullptr;
@@ -5045,6 +5045,27 @@ private:
 
     // A pattern whose cells are far larger than the view (a deep zoom) cannot be drawn one period at a time:
     // the copies that meet the part of the band being painted are drawn there, in device space.
+    // Whether the copies of the cell that the view (the clip's part of the band) can meet are few enough to draw
+    // there, at most kDirectCopies along each axis, as directTile counts them. A cell large one way only and
+    // repeated many times the other is drawn one period at a time instead.
+    static constexpr double kDirectCopies = 64;
+    bool directFits(const Shading& S, const Mat& dev) const {
+        const Clip& cl = clips_.back();
+        const int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
+        Mat inv;
+        if (x0 >= x1 || y0 >= y1 || !invert(dev.mul(Mat{1, 0, 0, 1, double(-x0), double(-y0)}), inv)) return true;
+        double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;
+        for (int i = 0; i < 4; ++i) {
+            const double X = (i & 1) ? x1 - x0 : 0, Y = (i & 2) ? y1 - y0 : 0;
+            const double u = inv.a * X + inv.c * Y + inv.e, v = inv.b * X + inv.d * Y + inv.f;
+            u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
+        }
+        const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
+        const double ka = std::floor((u0 - S.bbox[2]) / ax), kb = std::ceil((u1 - S.bbox[0]) / ax);
+        const double la = std::floor((v0 - S.bbox[3]) / ay), lb = std::ceil((v1 - S.bbox[1]) / ay);
+        return kb - ka <= kDirectCopies && lb - la <= kDirectCopies;
+    }
+
     const Tile* directTile(const Shading& S, uint16_t ref, const Mat& dev) {
         const Clip& cl = clips_.back();
         const int x0 = std::max(0, cl.x0), x1 = std::min(W_, cl.x1), y0 = std::max(Y0_, cl.y0), y1 = std::min(Y1_, cl.y1);
@@ -5070,7 +5091,7 @@ private:
         const double bx0 = S.bbox[0], by0 = S.bbox[1], bx1 = S.bbox[2], by1 = S.bbox[3];
         const double ka = std::floor((u0 - bx1) / ax), kb = std::ceil((u1 - bx0) / ax);
         const double la = std::floor((v0 - by1) / ay), lb = std::ceil((v1 - by0) / ay);
-        if (!(kb - ka <= 64 && lb - la <= 64)) return nullptr;
+        if (!(kb - ka <= kDirectCopies && lb - la <= kDirectCopies)) return nullptr;
         if (!nestedRoom(int64_t(tw) * th)) return nullptr;
         t.tw = tw; t.th = th;
         t.px.assign(size_t(tw) * th, 0);

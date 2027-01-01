@@ -955,6 +955,9 @@ private:
         bool inText = false;
         // Text render modes 4-7: the outlines of the glyphs shown, in DL space, added to the clip at ET.
         bool clipText = false;
+        // Text knockout: a later glyph of this text object may be painted with transparency (see textKnocksAhead),
+        // so its group starts at its first glyph.
+        bool knockAhead = false;
         decltype(verbs) clipTextVerbs;
         decltype(pts) clipTextPts;
         Mat tm, tlm;
@@ -2973,7 +2976,7 @@ private:
         const int tr = g.tr & 3;
         const bool fill = tr == 0 || tr == 2, stroke = tr == 1 || tr == 2;
         if (!((fill && g.fillAlpha < 1) || (stroke && g.strokeAlpha < 1) || g.paint.blend != kBlendNormal ||
-              g.smaskDepth > 0))
+              g.smaskDepth > 0 || c.knockAhead))
             return;
         if (mode_ == Mode::Worker) {
             abort_ = true;
@@ -3010,6 +3013,10 @@ private:
     }
     // Operators that leave a text object's group open.
     bool keepsTextGroup(const Ctx& c, uint32_t k) {
+        if (k == K("gs")) return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
+        return textGroupOperator(k);
+    }
+    static bool textGroupOperator(uint32_t k) {
         switch (k) {
             case K("Tj"): case K("TJ"): case K("'"): case K("\""): case K("Tc"): case K("Tw"): case K("Tz"):
             case K("TL"): case K("Ts"): case K("Tr"): case K("Tf"): case K("Td"): case K("TD"): case K("Tm"):
@@ -3019,7 +3026,6 @@ private:
             case K("w"): case K("J"): case K("j"): case K("M"): case K("d"): case K("ri"): case K("i"):
             case K("BMC"): case K("BDC"): case K("EMC"): case K("MP"): case K("DP"): case K("BX"): case K("EX"):
                 return true;
-            case K("gs"): return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
             default: return false;
         }
     }
@@ -3727,6 +3733,22 @@ private:
                     p = im.after;
                     inlineImage(c, im);
                 } else if (!g_lexOnly) {
+                    if (k == K("BT")) {
+                        // whether a later glyph of this text object may be painted with transparency: up to its ET
+                        // or kKnockAhead bytes, whatever the window
+                        c.knockAhead = false;
+                        if (c.gs.tk && mode_ != Mode::Scan && knockoutDepth_ == 0 && transparentGsIn(c.res)) {
+                            int ahead = textKnocksAhead(c, p, end, kWindow && win);
+                            while (kWindow && ahead < 0) {
+                                const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
+                                asciiScan_ = {};
+                                tok = w.from, p = w.p, end = w.end;
+                                win = chain->partial();
+                                ahead = textKnocksAhead(c, p, end, win);
+                            }
+                            c.knockAhead = ahead > 0;
+                        }
+                    }
                     exec(c, k);
                 }
                 if ((++cancelTick_ & 1023) == 0 && poll(chain ? chain->at(p) : kNoPosition)) {
@@ -3778,6 +3800,105 @@ private:
         const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
         const Dict* d = egd && egd->get(name) ? doc_.resourceDictOf(*egd->get(name)) : nullptr;
         return d && d->get("SMask");
+    }
+
+    // Whether a graphics state parameter dictionary brings transparency to what is painted after it: an opacity
+    // below 1 or a blend mode other than Normal.
+    bool gsTransparent(const Dict* d) {
+        if (!d) return false;
+        for (const char* key : {"ca", "CA"})
+            if (const Obj* o = d->get(key)) {
+                const Obj v = doc_.resolve(*o);
+                if (v.isNum() && v.num() < 1) return true;
+            }
+        if (const Obj* o = d->get("BM")) {
+            Obj v = doc_.resolve(*o);
+            if (v.t == ObjType::Arr) v = v.a->v.empty() ? Obj() : doc_.resolve(v.a->v[0]);
+            if (v.t == ObjType::Name && !v.isName("Normal") && !v.isName("Compatible")) return true;
+        }
+        return false;
+    }
+    // Whether some graphics state in the resources brings transparency (cached per resource dictionary).
+    std::unordered_map<const Dict*, bool> transparentGsIn_;
+    bool transparentGsIn(const Dict* res) {
+        if (!res) return false;
+        auto it = transparentGsIn_.find(res);
+        if (it != transparentGsIn_.end()) return it->second;
+        bool any = false;
+        const Obj* eg = res->get("ExtGState");
+        if (const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr)
+            for (const auto& e : egd->v)
+                if ((any = gsTransparent(doc_.resourceDictOf(e.second)))) break;
+        transparentGsIn_.emplace(res, any);
+        return any;
+    }
+    // From just after a BT: whether a gs bringing transparency comes before its ET, with no operator on the way
+    // that ends the text object's group (keepsTextGroup). 1 yes, 0 no, -1 not known yet: the content goes on
+    // after 'end' ('more') and more of it is needed. Looks at kKnockAhead bytes at most.
+    static constexpr size_t kKnockAhead = 256 * 1024;
+    int textKnocksAhead(const Ctx& c, const uint8_t* p, const uint8_t* end, bool more) {
+        const uint8_t* const stop = size_t(end - p) > kKnockAhead ? p + kKnockAhead : end;
+        const int atEnd = stop < end || !more ? 0 : -1;  // what running out of bytes means
+        std::string_view name;  // the last name operand
+        while (p < stop) {
+            const uint8_t ch = *p;
+            if (isWs(ch)) {
+                ++p;
+            } else if (ch == '%') {
+                while (p < stop && *p != '\n' && *p != '\r') ++p;
+            } else if (ch == '(') {  // as the lexer reads strings
+                int d = 1;
+                for (++p; p < stop; ++p) {
+                    if (*p == '\\') {
+                        if (++p >= stop) break;
+                    } else if (*p == '(') {
+                        ++d;
+                    } else if (*p == ')' && --d == 0) {
+                        break;
+                    }
+                }
+                if (p >= stop) return atEnd;
+                ++p;
+            } else if (ch == '<' && !(p + 1 < stop && p[1] == '<')) {
+                while (p < stop && *p != '>') ++p;
+                if (p >= stop) return atEnd;
+                ++p;
+            } else if (ch == '[' || ch == '<') {  // an array (TJ) or a dictionary (BDC): whole, or not known
+                Parser ps{p, stop, &tmp_};
+                ps.parse();
+                if (ps.p >= stop) return atEnd;
+                p = ps.p;
+            } else if (ch == '/') {
+                const uint8_t* s = ++p;
+                while (p < stop && isRegular(*p)) ++p;
+                if (p >= stop) return atEnd;
+                name = std::string_view(reinterpret_cast<const char*>(s), size_t(p - s));
+            } else if (!isRegular(ch)) {
+                ++p;  // a stray delimiter
+            } else {
+                const uint8_t* s = p;
+                while (p < stop && isRegular(*p)) ++p;
+                if (p >= stop) return atEnd;
+                const bool number = unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.';
+                if (number) continue;
+                const size_t len = size_t(p - s);
+                uint32_t k = 0;
+                if (len <= 3)
+                    for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
+                if (len > 3 || k == K("ET")) return 0;
+                if (k == K("gs")) {
+                    const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
+                    const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
+                    const Obj* e = egd ? egd->get(name) : nullptr;
+                    const Dict* d = e ? doc_.resourceDictOf(*e) : nullptr;
+                    if (d && d->get("SMask")) return 0;  // ends the group
+                    if (gsTransparent(d)) return 1;
+                    continue;
+                }
+                if (!textGroupOperator(k)) return 0;
+            }
+        }
+        return atEnd;
     }
 
     // Worker: whether a segment's thread runs operator k here. Others (forms, images, shadings, patterns, colour
@@ -4459,10 +4580,36 @@ private:
         return n;
     }
 
+    // In the parallel reading: textKnocksAhead on the contents from 'at' (just after a BT), read as far as needed.
+    ParallelLexer* parLex_ = nullptr;
+    uint64_t knockAt_ = ~uint64_t(0);  // the last position asked about, and the answer
+    bool knockWas_ = false;
+    bool knocksAheadAt(const Ctx& c, uint64_t at) {
+        if (at == knockAt_) return knockWas_;
+        std::vector<uint8_t> b;
+        for (size_t want = 4096;; want = std::min(want * 2, kKnockAhead + 1)) {
+            b.clear();
+            parLex_->copy(at, want, b);
+            const uint8_t* p = b.data();
+            const int r = textKnocksAhead(c, p, p + b.size(), parLex_->more(at + b.size()));
+            if (r >= 0 || want > kKnockAhead) {
+                knockAt_ = at;
+                return knockWas_ = r > 0;
+            }
+        }
+    }
+    // Whether the text object of a BT ending at 'at' has its group start at its first glyph: it is run by the page's
+    // thread then, not scanned into a segment.
+    bool knockBTAt(const Ctx& c, uint64_t at) { return parLex_ && transparentGsIn(c.res) && knocksAheadAt(c, at); }
+
     // One group of the contents, in order: scanned into the open segment, or run here.
     void step(Ctx& c, const ParallelLexer::Chunk& ch, size_t i) {
         const ParallelLexer::Group& g = ch.groups[i];
-        if (seg_) {
+        // A text object whose group starts at its first glyph (see textKnocksAhead) is run here: the segments'
+        // threads do not look ahead.
+        bool knockBT = false;
+        if (g.op == K("BT") && !g_lexOnly) knockBT = knockBTAt(c, ch.endOf(g));
+        if (seg_ && !knockBT) {
             mode_ = Mode::Scan;
             const bool scanned = scanGroup(c, ch, g);
             mode_ = Mode::Normal;
@@ -4488,8 +4635,9 @@ private:
                 }
                 return;
             }
-            settleSegments(c);
         }
+        if (seg_) settleSegments(c);
+        if (g.op == K("BT")) c.knockAhead = knockBT;
         replay(c, ch, g);
         if (parInterp_ && ++serialRun_ >= std::max(1u, segOps_ / 32) && canCut(c) && !cancelled_) {
             serialRun_ = 0;
@@ -4501,6 +4649,7 @@ private:
         ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr,
                          (opt_.fastPaths & kFastNumbers) != 0, (opt_.fastPaths & kFastFlateBytes) != 0);
         ParWindow win(pl);
+        parLex_ = &pl;
         Ctx c;
         c.uncolored = false;
         c.dl = 0;
@@ -4583,6 +4732,8 @@ private:
         nops_ = 0;
         arr_.clear();
         pl.finish();
+        parLex_ = nullptr;
+        knockAt_ = ~uint64_t(0);
         out_.st.decodeMs += pl.ms;
         out_.st.contentBytes += pl.bytes;
         if (pl.missing) problem(kProblemMissingContent);
@@ -5054,6 +5205,7 @@ private:
                 break;
             case K("ET"):
                 c.inText = false;
+                c.knockAhead = false;
                 if (knockCtx_ == &c) endTextGroup(c);
                 if (c.clipText) clipToText(c);
                 break;

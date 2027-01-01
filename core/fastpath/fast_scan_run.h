@@ -96,7 +96,10 @@ public:
                     ok = in.scanDevice(c) && fill() != kOther && numbers(ch, q, fill());
                     if (ok) colour = &q;
                     break;
-                case op('B', 'T'): inText = true; break;
+                case op('B', 'T'):  // not one whose text object the page's thread runs (see Interp::step)
+                    ok = !in.knockBTAt(c, ch.endOf(q));
+                    if (ok) inText = true;
+                    break;
                 case op('E', 'T'): inText = false; break;
                 case op('T', 'd'): case op('T', 'm'): case op('T', '*'): break;
                 case op('T', 'j'): case op('T', 'J'): case op('\''):

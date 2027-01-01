@@ -5,6 +5,7 @@
 #include "image/jpx.h"
 #include "color/cmyk.h"
 #include "color/color.h"
+#include "fastpath/fast_reduce.h"
 
 #include <turbojpeg.h>
 #include <jpeglib.h>
@@ -13,10 +14,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <string>
+#include <thread>
+#include <tuple>
 
 namespace leyenda {
 
@@ -93,6 +98,129 @@ size_t sofHeightAt(const uint8_t* d, size_t n) {
     return 0;
 }
 
+// Whether the headers before the first scan hold Adobe's APP14 marker (at least its 12 bytes of data, as libjpeg
+// reads it). Its transform flag then decides the colour transform, and /ColorTransform is not read.
+bool hasAdobeMarker(const uint8_t* d, size_t n) {
+    for (size_t i = 2; i + 3 < n && d[i] == 0xFF;) {
+        const uint8_t m = d[i + 1];
+        if (m == 0xFF) { ++i; continue; }  // fill byte
+        if (m == 0xDA || m == 0xD9) break;
+        const size_t len = size_t(d[i + 2]) << 8 | d[i + 3];
+        if (m == 0xEE && len >= 14 && i + 9 <= n && std::memcmp(d + i + 4, "Adobe", 5) == 0) return true;
+        i += 2 + len;
+    }
+    return false;
+}
+
+// A baseline JPEG whose restart interval spans whole MCU rows is decoded in horizontal pieces on several threads:
+// every restart resets the decoder's state, so each piece, written as a JPEG of its own (the same headers, its
+// height, its segments with their markers renumbered), decodes to the same samples as the whole image (also at a
+// scale of 1/2, 1/4 or 1/8: a piece starts on a multiple of 8 rows). Pieces of
+// an image with subsampled components also decode a row of MCUs above and below that is then dropped: the
+// upsampling of a row reads the chroma rows next to it. False when the image does not qualify or any piece
+// decodes with a warning; the caller then decodes the image whole.
+constexpr int64_t kJpegParallelMin = int64_t(1) << 21;  // pixels from which an image is decoded in pieces
+bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* dst, int w, int h) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw < 2 || int64_t(w) * h < kJpegParallelMin || n < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
+    size_t sofH = 0, sos = 0;
+    int ri = 0, nf = 0, hmax = 1, vmax = 1;
+    bool sub = false;
+    size_t i = 2;
+    while (i + 4 <= n) {
+        if (d[i] != 0xFF) return false;
+        const uint8_t m = d[i + 1];
+        if (m == 0xFF) { ++i; continue; }
+        if (m == 0xD8 || m == 0xD9 || (m >= 0xD0 && m <= 0xD7) || m == 0x01) return false;
+        const size_t len = size_t(d[i + 2]) << 8 | d[i + 3];
+        if (len < 2 || i + 2 + len > n) return false;
+        const uint8_t* q = d + i + 4;
+        if (m == 0xC0 || m == 0xC1) {
+            if (sofH || len < 8) return false;
+            sofH = i + 5;
+            nf = q[5];
+            if (nf < 1 || nf > 4 || len < size_t(8 + 3 * nf)) return false;
+            int h0 = 0, v0 = 0;
+            for (int k = 0; k < nf; ++k) {
+                const int hs = q[7 + 3 * k] >> 4, vs = q[7 + 3 * k] & 15;
+                if (hs < 1 || hs > 4 || vs < 1 || vs > 4) return false;
+                hmax = std::max(hmax, hs), vmax = std::max(vmax, vs);
+                if (k == 0) h0 = hs, v0 = vs;
+                else if (hs != h0 || vs != v0) sub = true;
+            }
+        } else if (m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+            return false;  // progressive, lossless, hierarchical or arithmetic
+        } else if (m == 0xDD) {
+            if (len != 4) return false;
+            ri = int(q[0]) << 8 | q[1];
+        } else if (m == 0xDA) {
+            if (!sofH || len < 6 || q[0] != nf) return false;  // one scan of every component
+            sos = i + 2 + len;
+            break;
+        }
+        i += 2 + len;
+    }
+    if (!sos || ri <= 0) return false;
+    if ((int(d[sofH]) << 8 | d[sofH + 1]) != h || (int(d[sofH + 2]) << 8 | d[sofH + 3]) != w) return false;
+    if (nf == 1) hmax = vmax = 1, sub = false;  // a single component: one block per MCU
+    const int mcuW = 8 * hmax, mcuH = 8 * vmax;
+    const int perRow = (w + mcuW - 1) / mcuW, rows = (h + mcuH - 1) / mcuH;
+    if (ri % perRow) return false;
+    const int k = ri / perRow;  // MCU rows per segment
+    const int nseg = (rows + k - 1) / k;
+    if (nseg < 2) return false;
+    // Segment j: entropy bytes [start[j], end[j]); after the last, the end of image.
+    std::vector<size_t> start{sos}, end;
+    for (size_t j = sos; j + 1 < n; ++j) {
+        if (d[j] != 0xFF) continue;
+        const uint8_t m = d[j + 1];
+        if (m == 0x00 || m == 0xFF) { if (m == 0x00) ++j; continue; }
+        if (m >= 0xD0 && m <= 0xD7) {
+            end.push_back(j);
+            start.push_back(j + 2);
+            ++j;
+            continue;
+        }
+        if (m == 0xD9) { end.push_back(j); break; }
+        return false;  // another scan, DNL or anything else
+    }
+    if (int(end.size()) != nseg || int(start.size()) != nseg) return false;
+    const int threads = int(std::min<unsigned>({hw, 8u, unsigned(nseg)}));
+    if (denom != 1 && denom != 2 && denom != 4 && denom != 8) return false;
+    const tjscalingfactor sf{1, denom};
+    const int ps = tjPixelSize[pf];
+    const size_t rowBytes = size_t(TJSCALED(w, sf)) * size_t(ps);
+    std::atomic<bool> good{true};
+    auto piece = [&](int t) {
+        const int s0 = int(int64_t(nseg) * t / threads), s1 = int(int64_t(nseg) * (t + 1) / threads);
+        if (s0 >= s1) return;
+        const int a = sub && s0 > 0 ? s0 - 1 : s0, b = sub && s1 < nseg ? s1 + 1 : s1;  // segments decoded
+        const int y0 = a * k * mcuH, y1 = std::min(h, b * k * mcuH);  // their rows
+        const int keep0 = s0 * k * mcuH, keep1 = std::min(h, s1 * k * mcuH);
+        std::vector<uint8_t> j(d, d + sos);
+        j[sofH] = uint8_t((y1 - y0) >> 8), j[sofH + 1] = uint8_t(y1 - y0);
+        for (int s = a; s < b; ++s) {
+            if (s > a) j.push_back(0xFF), j.push_back(uint8_t(0xD0 + ((s - a - 1) & 7)));
+            j.insert(j.end(), d + start[size_t(s)], d + end[size_t(s)]);
+        }
+        j.push_back(0xFF), j.push_back(0xD9);
+        tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
+        const int sy0 = y0 / denom, sk0 = keep0 / denom, sk1 = TJSCALED(keep1, sf);  // scaled rows (y0, keep0: x 8)
+        std::vector<uint8_t> buf(rowBytes * size_t(TJSCALED(y1 - y0, sf)));
+        const bool ok = tj && tj3DecompressHeader(tj, j.data(), j.size()) == 0 &&
+                        tj3Get(tj, TJPARAM_JPEGWIDTH) == w && tj3Get(tj, TJPARAM_JPEGHEIGHT) == y1 - y0 &&
+                        tj3SetScalingFactor(tj, sf) == 0 && tj3Decompress8(tj, j.data(), j.size(), buf.data(), 0, pf) == 0;
+        if (tj) tj3Destroy(tj);
+        if (!ok) { good = false; return; }
+        memcpy(dst + rowBytes * size_t(sk0), buf.data() + rowBytes * size_t(sk0 - sy0), rowBytes * size_t(sk1 - sk0));
+    };
+    std::vector<std::thread> ts;
+    for (int t = 1; t < threads; ++t) ts.emplace_back(piece, t);
+    piece(0);
+    for (auto& t : ts) t.join();
+    return good;
+}
+
 // libjpeg's own interface, for what turbojpeg's cannot do: a colour transform the PDF sets against the
 // markers (/ColorTransform) and component counts other than 1, 3 and 4. Errors jump back here.
 struct JpegErr {
@@ -102,7 +230,8 @@ struct JpegErr {
 [[noreturn]] void jpegErrExit(j_common_ptr c) { std::longjmp(reinterpret_cast<JpegErr*>(c->err)->jb, 1); }
 void jpegNoMessage(j_common_ptr, int) {}
 
-// buf gets nc samples per pixel, w x h at 1/denom; transform: 0 none, 1 YCbCr/YCCK, -1 as the markers say.
+// buf gets nc samples per pixel, w x h at 1/denom; transform: 0 none, 1 YCbCr/YCCK, -1 as the markers say (also
+// when the data holds Adobe's marker).
 // No object with a destructor lives in this frame (buf is the caller's), so the error longjmp skips none.
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -123,6 +252,7 @@ bool jpegLibDecode(const uint8_t* p, size_t n, int denom, int transform, std::ve
     jpeg_mem_src(&ci, p, static_cast<unsigned long>(n));
     jpeg_read_header(&ci, TRUE);
     nc = ci.num_components;
+    if (ci.saw_Adobe_marker) transform = -1;
     if (nc == 3) {
         if (transform >= 0) ci.jpeg_color_space = transform ? JCS_YCbCr : JCS_RGB;
         ci.out_color_space = JCS_RGB;
@@ -184,8 +314,10 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
     int jw = tj3Get(tj, TJPARAM_JPEGWIDTH), jh = tj3Get(tj, TJPARAM_JPEGHEIGHT);
     int jcs = tj3Get(tj, TJPARAM_COLORSPACE);
     // /ColorTransform against what the markers say, or a component count turbojpeg does not take: libjpeg.
-    const bool against = (colorTransform_ == 0 && (jcs == TJCS_YCbCr || jcs == TJCS_YCCK)) ||
-                         (colorTransform_ == 1 && (jcs == TJCS_RGB || jcs == TJCS_CMYK));
+    // Adobe's marker, when there, says it and /ColorTransform is not read.
+    const int transform = hasAdobeMarker(raw.data(), raw.size()) ? -1 : colorTransform_;
+    const bool against = (transform == 0 && (jcs == TJCS_YCbCr || jcs == TJCS_YCCK)) ||
+                         (transform == 1 && (jcs == TJCS_RGB || jcs == TJCS_CMYK));
     if (!ok || jcs < 0 || against) {
         tj3Destroy(tj);
         return decodeJpegLib(raw.data(), raw.size(), denom, cx, cy, cw, ch, out);
@@ -208,9 +340,23 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             return t;
         }();
         const DecodeMap& map = decodeMap_ && decodeMap_->size() >= 4 ? *decodeMap_ : kIdentity;
+        // The image in pieces on several threads when it qualifies (no crop), else at once.
+        const bool full = cw <= 0;
+        auto samples = [&](uint8_t* to, int pf) {
+            return (full && decodeJpegPieces(raw.data(), raw.size(), pf, denom, to, jw, jh)) ||
+                   tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), to, 0, pf));
+        };
+        // Colour key (8.9.6.4) on the decoded samples, before /Decode: masked pixels lose their alpha.
+        const std::vector<int>& ckey = jpegKey_;
+        auto keyed = [&](const uint8_t* v, int n) {
+            if (int(ckey.size()) != 2 * n) return false;
+            for (int k = 0; k < n; ++k)
+                if (v[k] < ckey[size_t(2 * k)] || v[k] > ckey[size_t(2 * k + 1)]) return false;
+            return true;
+        };
         if (jcs == TJCS_CMYK || jcs == TJCS_YCCK) {
             std::vector<uint8_t> buf(size_t(ow) * oh * 4);
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_CMYK));
+            ok = samples(buf.data(), TJPF_CMYK);
             // In PDF the samples are ink amounts as decoded, whatever the Adobe marker says; Photoshop-style
             // inverted data comes with /Decode [1 0 1 0 1 0 1 0].
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
@@ -223,7 +369,7 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     if (key != lastIn)
                         lastIn = key, lastOut = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]],
                                                          map[3][buf[i * 4 + 3]]);
-                    out.px[i] = lastOut;
+                    out.px[i] = keyed(&buf[i * 4], 4) ? lastOut & 0x00ffffffu : lastOut;
                 }
             } else {  // DeviceN / other 4-component spaces: per pixel, memoized
                 uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
@@ -236,21 +382,21 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                         for (int k = 0; k < 4; ++k) v[k] = float(map[size_t(k)][buf[i * 4 + size_t(k)]]) / 255.f;
                         lastIn = key; lastOut = color_->toRGBA(cs, v);
                     }
-                    out.px[i] = lastOut;
+                    out.px[i] = keyed(&buf[i * 4], 4) ? lastOut & 0x00ffffffu : lastOut;
                 }
             }
         } else if (jcs == TJCS_GRAY && cs && cs->comps == 1 && (cs->kind != CSKind::Gray || color_->grayAsInk())) {
             // Separation, ICC gray, ...: one table over the 256 codes.
             std::vector<uint8_t> buf(size_t(ow) * oh);
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_GRAY));
+            ok = samples(buf.data(), TJPF_GRAY);
             uint32_t lut[256];
             const float unit = cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;  // an index, else a fraction
             for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) * unit; lut[v] = color_->toRGBA(cs, &f); }
-            for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = lut[buf[i]];
+            for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = keyed(&buf[i], 1) ? lut[buf[i]] & 0x00ffffffu : lut[buf[i]];
         } else if (jcs != TJCS_GRAY && cs && cs->comps == 3 && cs->kind == CSKind::N) {
             // Three colourants (DeviceN): the decoded samples through the tint function, per pixel, memoized.
             std::vector<uint8_t> buf(size_t(ow) * oh * 3);
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), buf.data(), 0, TJPF_RGB));
+            ok = samples(buf.data(), TJPF_RGB);
             uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
             uint32_t lastOut = 0;
             for (size_t i = 0; ok && i < out.px.size(); ++i) {
@@ -260,10 +406,17 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
                     for (int k = 0; k < 3; ++k) v[k] = float(map[size_t(k)][buf[i * 3 + size_t(k)]]) / 255.f;
                     lastIn = key, lastOut = color_->toRGBA(cs, v);
                 }
-                out.px[i] = lastOut;
+                out.px[i] = keyed(&buf[i * 3], 3) ? lastOut & 0x00ffffffu : lastOut;
             }
         } else {
-            ok = tjOk(tj, tj3Decompress8(tj, raw.data(), raw.size(), reinterpret_cast<uint8_t*>(out.px.data()), 0, TJPF_RGBA));
+            ok = samples(reinterpret_cast<uint8_t*>(out.px.data()), TJPF_RGBA);
+            if (ok && !ckey.empty()) {
+                const int n = jcs == TJCS_GRAY ? 1 : 3;
+                for (uint32_t& q : out.px) {
+                    const uint8_t v[3] = {uint8_t(q), uint8_t(q >> 8), uint8_t(q >> 16)};
+                    if (keyed(v, n)) q &= 0x00ffffffu;
+                }
+            }
             if (ok && decodeMap_) {  // gray: the one component's map on all three
                 const auto& m0 = map[0];
                 const auto& m1 = jcs == TJCS_GRAY ? map[0] : map[1];
@@ -402,8 +555,27 @@ size_t ImageEntry::bytes() const {
     size_t b = 0;
     for (auto& l : levels_) b += l->px.size() * 4;
     for (auto& [k, t] : tiles_) b += t->px.size() * 4;
+    for (auto& [g, l] : boxes_) b += l->px.size() * 4;
     if (strict_) b += strict_->bytes();
     return b;
+}
+
+bool ImageEntry::boxable() const {
+    if (unsupported || stencil || colour_ || jpeg_ || jpx_ || noMask_ || !s_ || !s_->dict || w <= 0 || h <= 0) return false;
+    const Dict* d = s_->dict;
+    return !d->get("SMask") && !d->get("Mask") && !d->get("ImageMask");
+}
+
+const ImageLevel* ImageEntry::boxLevel(const BoxGrid& g, uint32_t fast) {
+    if (g.nx <= 0 || g.ny <= 0 || !boxable()) return nullptr;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& [k, l] : boxes_)
+        if (k == g) return touch(l.get());
+    auto lv = std::make_unique<ImageLevel>();
+    if (!decodeAt(1, *lv, 0, fast, &g)) return nullptr;
+    if (boxes_.size() >= 2) boxes_.erase(boxes_.begin());
+    boxes_.emplace_back(g, std::move(lv));
+    return touch(boxes_.back().second.get());
 }
 
 namespace {
@@ -432,6 +604,93 @@ BoxTaps boxTaps(int n, int m) {
     }
     return t;
 }
+
+// A level reduced in blocks of f samples while decoding, n = ceil(len / f) of them, where the last block holds
+// fewer than f when len is not a multiple of f. The sampler spreads a level evenly over the image, so each of
+// the n samples is redistributed to cover len / n source samples: from the blocks it overlaps, each taken as
+// uniform over its own extent. Along 'stride'-apart runs of n samples, 'count' of them 'step' apart: no run reads
+// another's samples, so they are shared out over 'threads'.
+void respanBlocks(std::vector<uint32_t>& px, int n, int len, int f, size_t step, size_t stride, size_t count,
+                  int threads) {
+    if (n <= 1 || len % f == 0) return;
+    struct Tap { int j; float w; };
+    std::vector<std::vector<Tap>> taps(static_cast<size_t>(n));
+    const double r = double(len) / n;
+    for (int i = 0; i < n; ++i) {
+        const double a = i * r, b = (i + 1) * r;
+        for (int j = std::max(0, int(a / f) - 1); j < n; ++j) {
+            const double s = double(j) * f, e = std::min(double(j + 1) * f, double(len));
+            if (s >= b) break;
+            const double ov = std::min(b, e) - std::max(a, s);
+            if (ov > 0) taps[size_t(i)].push_back({j, float(ov / r)});
+        }
+    }
+    // A sample whose taps all read one value is that value. The sums below end in int(acc + 0.5) on acc >= 0,
+    // rounding to the nearest, half up, straight into the sample's 8 bits (nothing truncates on the way): a sum
+    // within 0.5 of the value gives the value back. Its weights add up to 1 within a few float steps (about 1e-7),
+    // so a channel's sum is within 255 * (|sum of weights - 1| + 1e-6) of the value. Kept for the samples whose
+    // weights add up to 1 within 1e-4, all of them (the blocks cover the image): under 0.03 from the value.
+    std::vector<uint8_t> whole(static_cast<size_t>(n), 0);
+    for (int i = 0; i < n; ++i) {
+        double sw = 0;
+        for (const Tap& t : taps[size_t(i)]) sw += t.w;
+        whole[size_t(i)] = !taps[size_t(i)].empty() && std::fabs(sw - 1) < 1e-4;
+    }
+    auto uniform = [](const std::vector<Tap>& ti, const uint32_t* base, size_t pitch, uint32_t& q) {
+        q = base[size_t(ti[0].j) * pitch];
+        for (size_t k = 1; k < ti.size(); ++k)
+            if (base[size_t(ti[k].j) * pitch] != q) return false;
+        return true;
+    };
+    if (step == 1 && count == stride) {
+        // Runs down the columns: a row at a time, in place from the last row up. Row i takes rows j <= i only
+        // (a block is at least as long as a sample's span), so the rows it reads are still the original ones.
+        // The same sums per sample, in the same order.
+        FastReduce::split(int(count), threads, [&](int, int x0, int x1) {
+            for (int i = n - 1; i >= 0; --i) {
+                const std::vector<Tap>& ti = taps[size_t(i)];
+                uint32_t* p = px.data() + size_t(i) * stride;
+                const bool w1 = whole[size_t(i)] != 0;
+                for (size_t x = size_t(x0); x < size_t(x1); ++x) {
+                    uint32_t q1;
+                    if (w1 && uniform(ti, px.data() + x, stride, q1)) {
+                        p[x] = q1;
+                        continue;
+                    }
+                    float acc[4] = {0, 0, 0, 0};
+                    for (const Tap& t : ti) {
+                        const uint32_t q = px[size_t(t.j) * stride + x];
+                        for (int ch = 0; ch < 4; ++ch) acc[ch] += float(q >> (8 * ch) & 0xff) * t.w;
+                    }
+                    uint32_t v = 0;
+                    for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
+                    p[x] = v;
+                }
+            }
+        });
+        return;
+    }
+    FastReduce::split(int(count), threads, [&](int, int k0, int k1) {
+        std::vector<uint32_t> run(static_cast<size_t>(n));
+        for (size_t k = size_t(k0); k < size_t(k1); ++k) {
+            uint32_t* p = px.data() + k * step;
+            for (int i = 0; i < n; ++i) run[size_t(i)] = p[size_t(i) * stride];
+            for (int i = 0; i < n; ++i) {
+                uint32_t q1;
+                if (whole[size_t(i)] && uniform(taps[size_t(i)], run.data(), 1, q1)) {
+                    p[size_t(i) * stride] = q1;
+                    continue;
+                }
+                float acc[4] = {0, 0, 0, 0};
+                for (const Tap& t : taps[size_t(i)])
+                    for (int ch = 0; ch < 4; ++ch) acc[ch] += float(run[size_t(t.j)] >> (8 * ch) & 0xff) * t.w;
+                uint32_t v = 0;
+                for (int ch = 0; ch < 4; ++ch) v |= uint32_t(std::clamp(int(acc[ch] + 0.5f), 0, 255)) << (8 * ch);
+                p[size_t(i) * stride] = v;
+            }
+        }
+    });
+}
 }  // namespace
 
 void ImageEntry::addMips(size_t base) {
@@ -442,7 +701,7 @@ void ImageEntry::addMips(size_t base) {
     const ImageLevel* src = levels_[base].get();
     while (src->w > 1 || src->h > 1) {
         auto m = std::make_unique<ImageLevel>();
-        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->mip = true; m->opaque = src->opaque;
+        m->w = (src->w + 1) / 2; m->h = (src->h + 1) / 2; m->scale = src->scale * 0.5f; m->from = src->from; m->fromY = src->fromY; m->mip = true; m->opaque = src->opaque;
         const BoxTaps tx = boxTaps(src->w, m->w), ty = boxTaps(src->h, m->h);
         // Columns first, into float rows of the new width; then rows.
         std::vector<float> mid(size_t(m->w) * src->h * 4);
@@ -481,35 +740,53 @@ void ImageEntry::addMips(size_t base) {
     std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
 }
 
-const ImageLevel* ImageEntry::level(float need) {
+const ImageLevel* ImageEntry::level(float need, float needU, float needV, uint32_t fast) {
     if (unsupported) return nullptr;
     need = std::min(need, 1.f);
     std::lock_guard<std::mutex> lk(mu_);
-    int denom = denomFor(need);
+    int denom = denomFor(need), denomY = 0;
     while (denom < 8 && tiledAt(denom)) denom *= 2;  // whole levels stay within budget; finer = tiles
+    // Drawn at least four times finer one way than the other (images squashed into a line): each way reduced to
+    // what it needs, so that the fine way does not keep the other at full resolution.
+    if (needU >= 0 && needV >= 0 && !jpeg_ && !jpx_ && !colour_) {
+        auto factor = [](float n, int side) {
+            int f = 1;
+            while (f < (1 << 20) && 1.f / float(f * 2) >= std::min(n, 1.f)) f *= 2;
+            while (f > 1 && (side + f / 2 - 1) / (f / 2) <= 64) f /= 2;  // no coarser than the mip chain goes
+            return f;
+        };
+        int fx = factor(needU, w), fy = factor(needV, h);
+        while (int64_t(scaledW(fx)) * ((h + fy - 1) / fy) > kStreamMaxPx) (scaledW(fx) >= (h + fy - 1) / fy ? fx : fy) *= 2;
+        while (int64_t(fx) * fy > (int64_t(1) << 22)) (fx > fy ? fx : fy) /= 2;  // the box sums stay in 32 bits
+        if (fx >= 4 * fy || fy >= 4 * fx) {
+            denom = fx;
+            denomY = fy;
+        }
+    }
     // Only that decode and its halvings: another level of the same size would give other pixels (a scaled
     // DCT decode is not a halved full one), and which is cached depends on what was drawn first.
     auto pick = [&]() -> const ImageLevel* {
         const ImageLevel* best = nullptr;
         for (auto& l : levels_)  // the decode first (levels are sorted by scale), then its halvings
-            if (l->from == denom && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
+            if (l->from == denom && l->fromY == denomY && (best ? l->scale >= need * 0.999f : !l->mip)) best = l.get();
         return best;
     };
     const ImageLevel* l = pick();
     if (!l) {
         auto lv = std::make_unique<ImageLevel>();
-        if (!decodeAt(denom, *lv)) {
+        if (!decodeAt(denom, *lv, denomY, fast)) {
             unsupported = true;
             return nullptr;
         }
         lv->from = denom;
+        lv->fromY = denomY;
         levels_.push_back(std::move(lv));
         std::sort(levels_.begin(), levels_.end(), [](auto& a, auto& b) { return a->scale > b->scale; });
         l = pick();
     }
     // The halvings once the image is drawn at half the decode or smaller: drawn at its size or larger (zoomed
     // in), a large scan never needs them.
-    if (l && !l->mip && !l->halved && need * 0.999f <= l->scale * 0.5f)
+    if (l && !l->mip && !l->halved && !denomY && need * 0.999f <= l->scale * 0.5f)
         for (size_t i = 0; i < levels_.size(); ++i)
             if (levels_[i].get() == l) {
                 levels_[i]->halved = true;
@@ -526,6 +803,25 @@ const ImageLevel* ImageEntry::level(float need) {
 // BitsPerComponent does not apply; SMaskInData selects the embedded alpha channel. Decode, which 7.4.9 says
 // does not apply either, is applied when the dictionary gives the colour space, as other readers do
 // (strictJpx() reads it to the letter).
+struct JpxShare {
+    int sharers = 1;
+    struct Item {
+        std::once_flag once;
+        bool ok = false;
+        JpxImage img;
+        int taken = 0;
+    };
+    using Key = std::tuple<const Stream*, int, int, int, int, int, bool>;
+    std::mutex mu;
+    std::map<Key, std::shared_ptr<Item>> items;
+};
+
+std::shared_ptr<JpxShare> ImageStore::makeJpxShare(int sharers) {
+    auto s = std::make_shared<JpxShare>();
+    s->sharers = std::max(1, sharers);
+    return s;
+}
+
 bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
@@ -536,8 +832,34 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
     const bool indexed = csGiven && cs->kind == CSKind::Indexed;
     int reduce = 0;
     while ((1 << reduce) < denom) ++reduce;
-    JpxImage ji;
-    if (!jpxDecode(raw.data(), raw.size(), reduce, area, indexed, ji)) return false;
+    JpxImage own;
+    const JpxImage* decoded = &own;
+    std::shared_ptr<JpxShare::Item> item;
+    JpxShare::Key shareKey{};
+    if (jpxShare_) {  // decoded once for all the stores sharing it, each converting the samples itself
+        shareKey = JpxShare::Key{s_, reduce, area ? area[0] : -1, area ? area[1] : -1, area ? area[2] : -1,
+                            area ? area[3] : -1, indexed};
+        {
+            std::lock_guard<std::mutex> lk(jpxShare_->mu);
+            auto& it = jpxShare_->items[shareKey];
+            if (!it) it = std::make_shared<JpxShare::Item>();
+            item = it;
+        }
+        std::call_once(item->once, [&] { item->ok = jpxDecode(raw.data(), raw.size(), reduce, area, indexed, item->img); });
+        decoded = &item->img;
+    }
+    struct Taken {  // the share's entry goes when every sharer has taken it
+        JpxShare* share;
+        const JpxShare::Key& key;
+        ~Taken() {
+            if (!share) return;
+            std::lock_guard<std::mutex> lk(share->mu);
+            auto it = share->items.find(key);
+            if (it != share->items.end() && ++it->second->taken >= share->sharers) share->items.erase(it);
+        }
+    } taken{item ? jpxShare_.get() : nullptr, shareKey};
+    if (item ? !item->ok : !jpxDecode(raw.data(), raw.size(), reduce, area, indexed, own)) return false;
+    const JpxImage& ji = *decoded;
     std::vector<int> chans;
     for (int c = 0; c < ji.comps; ++c)
         if (c != ji.info.alpha) chans.push_back(c);
@@ -613,12 +935,29 @@ bool ImageEntry::decodeRegion(int denom, int cx, int cy, int cw, int ch, ImageLe
 }
 
 
-bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
+namespace {
+// Every sample's alpha 255: their alphas ANDed together are 255. In blocks, with no exit per sample, so that the
+// loop vectorises; a block with a translucent sample ends it.
+bool allOpaque(const std::vector<uint32_t>& px) {
+    constexpr size_t kBlock = 64;
+    uint32_t all = 0xffffffffu;
+    size_t i = 0;
+    for (; i + kBlock <= px.size() && (all >> 24) == 255; i += kBlock) {
+        uint32_t b = all;
+        for (size_t k = 0; k < kBlock; ++k) b &= px[i + k];
+        all = b;
+    }
+    for (; i < px.size(); ++i) all &= px[i];
+    return (all >> 24) == 255;
+}
+}  // namespace
+
+bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast, const BoxGrid* box) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
     auto num = [&](const char* k, double def) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(def) : def; };
     auto boolean = [&](const char* k) { const Obj* o = d->get(k); if (!o) return false; Obj r = doc.resolve(*o); return r.t == ObjType::Bool && r.b; };
-    int bpc = int(num("BitsPerComponent", 8));
+    int bpc = toInt(num("BitsPerComponent", 8));
     const CSInfo* cs = &g_gray;
     if (stencil) bpc = 1;
     else if (const Obj* c = d->get("ColorSpace")) cs = color_->resolve(*c);
@@ -626,22 +965,33 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
     if (!jpeg_ && !jpx_ && bpc != 1 && bpc != 2 && bpc != 4 && bpc != 8 && bpc != 16) return false;
     std::vector<uint8_t> raw;
     // Other images are box-filtered to 1/denom while decoding; large ones row by row (never held whole).
-    const bool reduce = !colour_ && !jpeg_ && !jpx_ && denom > 1;
+    if (colour_ || jpeg_ || jpx_) denomY = 0;
+    if (box && (colour_ || jpeg_ || jpx_)) return false;
+    const bool reduce = !colour_ && !jpeg_ && !jpx_ && (denom > 1 || denomY > 1 || box);
     const bool streamed = reduce && int64_t(w) * h * cs->comps * bpc / 8 > kStreamBytes;
     if (!colour_ && !streamed && !doc.decode(s_, raw, true)) return false;
     std::vector<uint32_t>& px = out.px;
+    int rowFactor = 0;  // the box filter's factor down the rows where it differs from the one across
     if (colour_) {
         if (!decodeUpscaled(denom, out)) return false;
     } else if (jpeg_) {
         jpegCS_ = d->get("ColorSpace") ? cs : nullptr;
+        jpegKey_.clear();
+        if (const Obj* mk = stencil || d->get("SMask") ? nullptr : d->get("Mask")) {  // colour key, as for other images
+            const Obj ma = doc.resolve(*mk);
+            if (ma.t == ObjType::Arr && ma.a->v.size() >= size_t(2 * cs->comps))
+                for (int k = 0; k < 2 * cs->comps; ++k) jpegKey_.push_back(int(doc.resolve(ma.a->v[size_t(k)]).num()));
+        }
         if (!decodeJpeg(raw, denom, 0, 0, 0, 0, out)) return false;
         out.scale = float(out.w) / float(std::max(1, w));
     } else if (jpx_) {
         if (!decodeJpx(raw, denom, nullptr, out)) return false;
     } else {
         int comps = cs->comps;
-        const int f = reduce ? denom : 1;
-        out.w = (w + f - 1) / f; out.h = (h + f - 1) / f; out.scale = 1.f / float(f);
+        const int f = reduce ? denom : 1, fv = reduce && denomY > 0 ? denomY : f;  // across, and down the rows
+        out.w = (w + f - 1) / f; out.h = (h + fv - 1) / fv; out.scale = 1.f / float(f);
+        if (box) out.w = box->nx, out.h = box->ny, out.scale = float(box->nx) / float(w);
+        if (fv != f) rowFactor = fv;
         size_t rowBytes = (size_t(w) * comps * bpc + 7) / 8;
         if (w <= 0 || h <= 0 || (!streamed && raw.size() < rowBytes)) {
             return false;
@@ -687,7 +1037,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         // Colour-key masking (8.9.6.4): /Mask [min0 max0 ...] in raw sample values.
         bool keyed = false;
         int lo[32], hi[32];
-        if (const Obj* mk = stencil ? nullptr : d->get("Mask")) {
+        if (const Obj* mk = stencil || d->get("SMask") ? nullptr : d->get("Mask")) {  // a soft mask overrides it
             Obj ma = doc.resolve(*mk);
             if (ma.t == ObjType::Arr && ma.a->v.size() >= size_t(2 * comps)) {
                 keyed = true;
@@ -738,44 +1088,206 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             }
         };
         px.assign(size_t(out.w) * out.h, 0);
-        if (!reduce) {
+        if (box) {
+            // Each device pixel the exact mean of the samples it covers: per source row, the sums over each device
+            // column's samples (those cut by its edges weighted by the part inside), added to the one or two device
+            // rows the source row falls in, by the part of it in each. Memory: the output, one row, a few sums.
+            const BoxGrid& g = *box;
+            const int nx = g.nx, ny = g.ny;
+            auto span = [](double a, double b, double lim, double& from, double& to) {
+                if (a > b) std::swap(a, b);
+                from = std::clamp(a, 0.0, lim), to = std::clamp(b, 0.0, lim);
+            };
+            const size_t unx = size_t(nx), uny = size_t(ny);
+            std::vector<int> cFirst(unx), cLast(unx);
+            std::vector<double> cHead(unx), cTail(unx), cLen(unx);
+            for (int i = 0; i < nx; ++i) {
+                double a, b;
+                span(g.ua * (g.x0 + i) + g.ue, g.ua * (g.x0 + i + 1) + g.ue, double(w), a, b);
+                cLen[size_t(i)] = b - a;
+                int s0 = std::min(int(std::floor(a)), w - 1), s1 = std::min(std::max(s0, int(std::ceil(b)) - 1), w - 1);
+                cFirst[size_t(i)] = s0, cLast[size_t(i)] = s1;
+                if (s0 == s1) cHead[size_t(i)] = b - a, cTail[size_t(i)] = 0;
+                else cHead[size_t(i)] = double(s0 + 1) - a, cTail[size_t(i)] = b - double(s1);
+            }
+            std::vector<int> order(uny);
+            std::vector<double> rLo(uny), rHi(uny);
+            for (int j = 0; j < ny; ++j) {
+                span(g.va * (g.y0 + j) + g.ve, g.va * (g.y0 + j + 1) + g.ve, double(h), rLo[size_t(j)], rHi[size_t(j)]);
+                order[size_t(j)] = j;
+            }
+            std::sort(order.begin(), order.end(), [&](int a, int b) { return rLo[size_t(a)] < rLo[size_t(b)]; });
+            constexpr int kRing = 4;  // device rows open at once: at most two, each over a sample row or more
+            std::vector<double> acc(size_t(kRing) * unx * 3, 0.0), rowSum(unx * 3);
+            std::vector<uint32_t> line(static_cast<size_t>(w));
+            size_t first = 0;  // in 'order': the first device row not yet written
+            int y = 0;
+            auto addRow = [&](const uint8_t* r) {
+                const double y0 = y, y1 = y + 1.0;
+                if (first >= order.size() || rLo[size_t(order[first])] >= y1) return;
+                const uint8_t* q = r;  // 8-bit RGB: the samples themselves; else converted
+                const bool direct = rgb8 && !keyed;
+                if (!direct) convert(r, line.data());
+                auto ch = [&](int x, int c) -> double {
+                    return direct ? double(q[3 * x + c]) : double((line[size_t(x)] >> (8 * c)) & 0xff);
+                };
+                for (int i = 0; i < nx; ++i) {
+                    const int s0 = cFirst[size_t(i)], s1 = cLast[size_t(i)];
+                    uint32_t m0 = 0, m1 = 0, m2 = 0;  // the samples between the two cut ones, whole
+                    if (direct)
+                        for (const uint8_t* p = q + 3 * (s0 + 1), *e = q + 3 * s1; p < e; p += 3) m0 += p[0], m1 += p[1], m2 += p[2];
+                    else
+                        for (int x = s0 + 1; x < s1; ++x) {
+                            const uint32_t v = line[size_t(x)];
+                            m0 += v & 0xff, m1 += (v >> 8) & 0xff, m2 += (v >> 16) & 0xff;
+                        }
+                    const uint32_t mid[3] = {m0, m1, m2};
+                    for (int c = 0; c < 3; ++c) {
+                        double t = cHead[size_t(i)] * ch(s0, c);
+                        if (s1 > s0) t += double(mid[c]) + cTail[size_t(i)] * ch(s1, c);
+                        rowSum[size_t(i) * 3 + size_t(c)] = t;
+                    }
+                }
+                for (size_t k = first; k < order.size() && rLo[size_t(order[k])] < y1; ++k) {
+                    const int j = order[k];
+                    const double wgt = std::min(y1, rHi[size_t(j)]) - std::max(y0, rLo[size_t(j)]);
+                    if (wgt <= 0) continue;
+                    double* a = &acc[(k % kRing) * size_t(nx) * 3];
+                    for (size_t n = 0; n < size_t(nx) * 3; ++n) a[n] += wgt * rowSum[n];
+                }
+            };
+            auto finish = [&](double upTo) {  // writes the device rows whose samples all came
+                while (first < order.size() && rHi[size_t(order[first])] <= upTo) {
+                    const int j = order[first];
+                    double* a = &acc[(first % kRing) * size_t(nx) * 3];
+                    const double rl = rHi[size_t(j)] - rLo[size_t(j)];
+                    uint32_t* o = &px[size_t(j) * size_t(nx)];
+                    for (int i = 0; i < nx; ++i) {
+                        const double area = rl * cLen[size_t(i)];
+                        uint32_t v = 0xff000000u;
+                        for (int c = 0; c < 3; ++c)
+                            v |= uint32_t(std::clamp(area > 0 ? a[size_t(i) * 3 + size_t(c)] / area + 0.5 : 0.0, 0.0, 255.0)) << (8 * c);
+                        o[i] = v;
+                    }
+                    std::fill(a, a + size_t(nx) * 3, 0.0);
+                    ++first;
+                }
+            };
+            size_t got = 0;
+            bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
+                addRow(r);
+                ++y;
+                finish(double(y));
+                return y < h && first < order.size();
+            }, got, fast);
+            if (!ok) {
+                if (raw.empty() && !doc.decode(s_, raw, true)) return false;
+                if (raw.size() < rowBytes) return false;
+                const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
+                for (int r = 0; r < rows && first < order.size(); ++r) {
+                    addRow(raw.data() + size_t(r) * rowBytes);
+                    ++y;
+                    finish(double(y));
+                }
+                std::vector<uint8_t>().swap(raw);
+            } else if (got == 0) {
+                return false;
+            }
+            finish(1e300);  // rows past the data (a short stream): what came
+            out.opaque = true;
+            return true;
+        } else if (!reduce) {
             int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
             for (int y = 0; y < rows; ++y) convert(raw.data() + size_t(y) * rowBytes, &px[size_t(y) * w]);
         } else {
-            // Box filter f x f while the rows arrive: memory is the output plus one row.
-            std::vector<uint32_t> line(static_cast<size_t>(w));
-            std::vector<uint32_t> sum(size_t(out.w) * 4, 0);
-            std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
-            std::vector<uint64_t> lut64;     // (8-bit table path: the table split two channels a word)
+            // Box filter f x fv while the rows arrive: memory is the output plus one row (a few MB when split over
+            // threads).
+            struct Sums {  // the blocks being summed, one set per thread
+                std::vector<uint32_t> line, sum, ones, means;
+                std::vector<uint16_t> pairSum;  // (halving: one row's block sums)
+                std::vector<uint64_t> lut64;    // (8-bit table path: the table split two channels a word)
+            };
+            const bool quick = (fast & kFastReduce) != 0;
             int y = 0;
-            auto emit = [&](int oy, int ny) {
+            // Two colours: the set bits of each block, counted row by row; a block's sums are its counts of
+            // each colour times that colour, as adding the colours sample by sample would give them.
+            const bool twoColours = lutPath && bpc == 1 && !keyed;
+            uint32_t c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
+            if (twoColours)
+                for (int ch = 0; ch < 4; ++ch) {
+                    c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
+                    c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
+                }
+            auto start = [&](Sums& st) {
+                st.line.resize(size_t(w));
+                st.sum.assign(size_t(out.w) * 4, 0);
+                st.ones.assign(twoColours ? size_t(out.w) : 0, 0);
+            };
+            auto emit = [&](Sums& st, int oy, int ny) {
+                std::vector<uint32_t>&sum = st.sum, &ones = st.ones;
+                int x0 = 0;  // blocks done
+                if (const uint32_t n = uint32_t(f) * uint32_t(ny); quick && n <= FastReduce::kMaxN) {
+                    uint32_t* o = &px[size_t(oy) * out.w];
+                    x0 = w / f;
+                    if (twoColours) {
+                        FastReduce::twoColourMeans(st.means, n, c0, c1);
+                        for (int ox = 0; ox < x0; ++ox) o[ox] = st.means[ones[size_t(ox)]];
+                        std::fill(ones.begin(), ones.begin() + x0, 0u);
+                    } else {
+                        FastReduce::means(o, sum.data(), x0, n);
+                    }
+                }
+                if (twoColours)
+                    for (int ox = x0; ox < out.w; ++ox) {
+                        const uint32_t k = ones[size_t(ox)], n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
+                        for (int ch = 0; ch < 4; ++ch) sum[size_t(ox) * 4 + ch] = k * c1[ch] + (n - k) * c0[ch];
+                        ones[size_t(ox)] = 0;
+                    }
                 uint32_t* o = &px[size_t(oy) * out.w];
-                for (int ox = 0; ox < out.w; ++ox) {
+                uint32_t lastN = 0, lastV = 0;  // a block summing as the one before it averages as it did
+                const uint32_t* lastS = nullptr;
+                for (int ox = x0; ox < out.w; ++ox) {
                     const uint32_t n = uint32_t(std::min(f, w - ox * f)) * uint32_t(ny);
+                    const uint32_t* sv = &sum[size_t(ox) * 4];
+                    if (lastS && n == lastN && sv[0] == lastS[0] && sv[1] == lastS[1] && sv[2] == lastS[2] &&
+                        sv[3] == lastS[3]) {
+                        o[ox] = lastV;
+                        continue;
+                    }
                     uint32_t v = 0;
-                    for (int ch = 0; ch < 4; ++ch) v |= ((sum[size_t(ox) * 4 + ch] + n / 2) / n) << (8 * ch);
+                    for (int ch = 0; ch < 4; ++ch) v |= ((sv[ch] + n / 2) / n) << (8 * ch);
                     o[ox] = v;
+                    lastN = n, lastV = v, lastS = sv;
                 }
                 std::fill(sum.begin(), sum.end(), 0u);
             };
             // One source row into the sums of its blocks. 8-bit RGB is summed from the samples directly.
-            auto accumulate = [&](const uint8_t* r) {
-                if (lutPath && bpc == 1 && !keyed) {  // two colours: count the set bits of each block
-                    uint32_t c0[4], c1[4];
-                    for (int ch = 0; ch < 4; ++ch) {
-                        c0[ch] = (lut[0] >> (8 * ch)) & 0xff;
-                        c1[ch] = (lut[1] >> (8 * ch)) & 0xff;
+            auto accumulate = [&](Sums& st, const uint8_t* r) {
+                std::vector<uint32_t>&line = st.line, &sum = st.sum, &ones = st.ones;
+                std::vector<uint16_t>& pairSum = st.pairSum;
+                std::vector<uint64_t>& lut64 = st.lut64;
+                if (twoColours) {  // two colours: count the set bits of each block
+                    int x0 = 0;
+                    // Only the set bits of each block are counted here; emit() makes the sums from them.
+                    uint32_t* o1 = ones.data();
+                    if (8 % f == 0) {  // blocks inside bytes: each byte's f-bit groups in turn
+                        const int per = 8 / f, whole = w / 8;
+                        const unsigned groupMask = (1u << f) - 1;
+                        for (int b8 = 0; b8 < whole; ++b8) {
+                            const unsigned byte = r[b8];
+                            for (int g = 0; g < per; ++g)
+                                *o1++ += uint32_t(std::popcount((byte >> (8 - f * (g + 1))) & groupMask));
+                        }
+                        x0 = whole * 8;
                     }
-                    uint32_t* a = sum.data();
-                    for (int x0 = 0; x0 < w; x0 += f, a += 4) {
+                    for (; x0 < w; x0 += f, ++o1) {
                         const int x1 = std::min(w, x0 + f);
-                        uint32_t ones = 0;
+                        uint32_t one = 0;
                         int x = x0;
-                        for (; x < x1 && (x & 7); ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
-                        for (; x + 8 <= x1; x += 8) ones += uint32_t(std::popcount(unsigned(r[x >> 3])));
-                        for (; x < x1; ++x) ones += (r[x >> 3] >> (7 - (x & 7))) & 1;
-                        const uint32_t zeros = uint32_t(x1 - x0) - ones;
-                        for (int ch = 0; ch < 4; ++ch) a[ch] += ones * c1[ch] + zeros * c0[ch];
+                        for (; x < x1 && (x & 7); ++x) one += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        for (; x + 8 <= x1; x += 8) one += uint32_t(std::popcount(unsigned(r[x >> 3])));
+                        for (; x < x1; ++x) one += (r[x >> 3] >> (7 - (x & 7))) & 1;
+                        *o1 += one;
                     }
                     return;
                 }
@@ -848,27 +1360,93 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
                     a[0] += p & 0xff; a[1] += (p >> 8) & 0xff; a[2] += (p >> 16) & 0xff; a[3] += p >> 24;
                 }
             };
+            // Rows y .. y + n - 1, one after another; or, for the formats summed without convert() (its buffers and
+            // colour caches are one thread's), rows of blocks on several threads. y is at the start of a block then.
+            const int nt = quick && (twoColours || (lutPath && bpc == 8) || (rgb8 && !keyed)) ? FastReduce::threads(int64_t(w) * h) : 1;
+            std::vector<Sums> sums(static_cast<size_t>(nt));
+            for (Sums& st : sums) start(st);
+            auto rowsIn = [&](const uint8_t* r0, int n, size_t pitch) {
+                const int y0 = y;
+                FastReduce::split((n + fv - 1) / fv, nt, [&](int t, int b0, int b1) {
+                    Sums& st = sums[size_t(t)];
+                    for (int b = b0; b < b1; ++b) {
+                        const int from = b * fv, to = std::min(n, from + fv);
+                        for (int k = from; k < to; ++k) accumulate(st, r0 + size_t(k) * pitch);
+                        emit(st, y0 / fv + b, to - from);
+                    }
+                });
+                y += n;
+            };
+            const int batch = nt > 1 ? std::max(1, int(FastReduce::kBatchBytes / rowBytes) / fv) * fv : 0;
+            // PNG-filtered rows come as they are coded: each thread undoes the ones it sums, where they need no row of
+            // another thread's; else the batch is undone first.
+            Document::CodedRows coded;
+            std::unique_ptr<PngRows> undo;
+            std::vector<uint8_t> last;
+            if (batch) {
+                coded.count = size_t(std::max(1, int(FastReduce::kCodedBytes / rowBytes) / fv) * fv);
+                coded.onRows = [&](uint8_t* rows, size_t count, const uint8_t* above, size_t bpp) {
+                    const size_t unit = rowBytes + 1;
+                    const int n = int(std::min<size_t>(count, size_t(h - y))), blocks = (n + fv - 1) / fv;
+                    const int parts = std::min(nt, blocks);
+                    bool apart = true;  // each thread's first row is undone without the one above
+                    for (int t = 1; t < parts; ++t)
+                        apart = apart && pngRowStandsAlone(rows[size_t(FastReduce::cut(blocks, parts, t)) * size_t(fv) * unit]);
+                    if (!apart) {
+                        if (!undo) undo = std::make_unique<PngRows>(rowBytes, bpp);
+                        last.assign(above, above + rowBytes);
+                        undo->run(rows, size_t(n), last.data());
+                        rowsIn(rows + 1, n, unit);
+                        return y < h;
+                    }
+                    const int y0 = y;
+                    FastReduce::split(blocks, parts, [&](int t, int b0, int b1) {
+                        Sums& st = sums[size_t(t)];
+                        for (int b = b0; b < b1; ++b) {
+                            const int from = b * fv, to = std::min(n, from + fv);
+                            for (int k = from; k < to; ++k) {
+                                uint8_t* r = rows + size_t(k) * unit;
+                                // (a thread's first row past the batch's own takes nothing from 'above')
+                                unpredictPngRowFrom(r, k == b0 * fv ? above : r - unit + 1, rowBytes, bpp);
+                                accumulate(st, r + 1);
+                            }
+                            emit(st, y0 / fv + b, to - from);
+                        }
+                    });
+                    y += n;
+                    return y < h;
+                };
+            }
+            std::vector<uint8_t> held;
+            int nHeld = 0;
             size_t got = 0;
             bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
-                accumulate(r);
+                if (batch) {
+                    if (held.empty()) held.resize(size_t(batch) * rowBytes);
+                    std::memcpy(held.data() + size_t(nHeld) * rowBytes, r, rowBytes);
+                    if (++nHeld == batch) rowsIn(held.data(), batch, rowBytes), nHeld = 0;
+                    return y + nHeld < h;
+                }
+                accumulate(sums[0], r);
                 ++y;
-                if (y % f == 0) emit(y / f - 1, f);
+                if (y % fv == 0) emit(sums[0], y / fv - 1, fv);
                 return y < h;
-            }, got);
+            }, got, fast, batch ? &coded : nullptr);
+            if (nHeld) rowsIn(held.data(), nHeld, rowBytes);
             if (!ok) {  // small, or a filter chain that cannot stream: decode whole, then the same box filter
                 if (raw.empty() && !doc.decode(s_, raw, true)) return false;
                 if (raw.size() < rowBytes) return false;
                 const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
-                for (int r = 0; r < rows; ++r) {
-                    accumulate(raw.data() + size_t(r) * rowBytes);
-                    ++y;
-                    if (y % f == 0) emit(y / f - 1, f);
-                }
+                rowsIn(raw.data(), rows, rowBytes);
                 std::vector<uint8_t>().swap(raw);
             } else if (got == 0) {
                 return false;
             }
-            if (y % f != 0 && y / f < out.h) emit(y / f, y % f);  // last partial row of blocks
+            if (!batch && ok && y % fv != 0 && y / fv < out.h) emit(sums[0], y / fv, y % fv);  // last partial row of blocks
+            // the short last column and row of blocks: the level spans exactly the image, as the sampler assumes
+            const int rt = quick && int64_t(out.w) * out.h >= FastReduce::kRespanMin ? FastReduce::threads(int64_t(w) * h) : 1;
+            respanBlocks(px, out.w, w, f, size_t(out.w), 1, size_t(out.h), rt);
+            respanBlocks(px, out.h, h, fv, 1, size_t(out.w), size_t(out.w), rt);
         }
     }
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).
@@ -886,10 +1464,14 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         // JPEG 2000) are decoded whole.
         const bool coded = me.jpeg_ || me.jpx_;
         int mf = 1;
-        if (me.w == w && me.h == h && !coded) mf = std::max(1, int(std::lround(1.f / out.scale)));
+        int mfy = 0;
+        if (me.w == w && me.h == h && !coded) {
+            mf = std::max(1, int(std::lround(1.f / out.scale)));
+            mfy = rowFactor;  // reduced more down the rows
+        }
         else if (!coded)
             while (me.w / (mf * 2) >= out.w && me.h / (mf * 2) >= out.h) mf *= 2;
-        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml)) return;
+        if (me.w <= 0 || me.h <= 0 || !me.decodeAt(mf, ml, mfy)) return;
         // /Matte: the colours were premultiplied by the mask against this colour (ISO 32000-1 11.6.5.3),
         // c' = m + a (c - m); taken back out once the alpha is known.
         bool matte = false;
@@ -923,13 +1505,14 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
             return explicitMask ? (m >> 24) : (m & 0xff);  // stencil: alpha; SMask: gray value
         };
         const int f = std::max(1, int(std::lround(1.f / out.scale)));
-        if (f > 1 && (ml.w != out.w || ml.h != out.h)) {
+        const int fv = rowFactor ? rowFactor : f;
+        if ((f > 1 || fv > 1) && (ml.w != out.w || ml.h != out.h)) {
             // A reduced level under a mask of another size: average the mask as sampled at each native sample
             // of the f x f block, as if it had been applied at full resolution and then box-filtered.
             std::vector<int> col(static_cast<size_t>(w));
             for (int sx = 0; sx < w; ++sx) col[size_t(sx)] = std::min(ml.w - 1, int((sx + 0.5f) * ml.w / w));
             for (int y = 0; y < out.h; ++y) {
-                const int sy0 = y * f, sy1 = std::min(h, sy0 + f);
+                const int sy0 = y * fv, sy1 = std::min(h, sy0 + fv);
                 for (int x = 0; x < out.w; ++x) {
                     const int sx0 = x * f, sx1 = std::min(w, sx0 + f);
                     uint32_t sum = 0;
@@ -970,7 +1553,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out) {
         }
     }
     (void)boolean;
-    out.opaque = std::all_of(px.begin(), px.end(), [](uint32_t v) { return (v >> 24) == 255; });
+    out.opaque = allOpaque(px);
     return true;
 }
 
@@ -1020,6 +1603,12 @@ bool ImageEntry::decodeUpscaled(int denom, ImageLevel& out) {
 
 size_t ImageEntry::evict(const ImageLevel* l) {
     std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = boxes_.begin(); it != boxes_.end(); ++it)
+        if (it->second.get() == l) {
+            const size_t b = l->px.size() * 4;
+            boxes_.erase(it);
+            return b;
+        }
     for (auto it = levels_.begin(); it != levels_.end(); ++it)
         if (it->get() == l) {
             size_t b = 0;
@@ -1076,6 +1665,10 @@ size_t ImageStore::trimOwn(size_t budget) {
             v.push_back({t->used.load(std::memory_order_relaxed), e, t.get()});
             total += t->px.size() * 4;
         }
+        for (auto& [g, b] : e->boxes_) {
+            v.push_back({b->used.load(std::memory_order_relaxed), e, b.get()});
+            total += b->px.size() * 4;
+        }
         return e->strict_.get();
     };
     for (auto& [k, e] : images_)
@@ -1115,7 +1708,7 @@ ImageEntry* ImageEntry::strictJpx() {
     std::lock_guard<std::mutex> lk(mu_);
     if (!strict_) {
         auto e = std::make_unique<ImageEntry>();
-        e->doc_ = doc_; e->s_ = s_; e->color_ = color_;
+        e->doc_ = doc_; e->s_ = s_; e->color_ = color_; e->jpxShare_ = jpxShare_;
         e->w = w; e->h = h; e->nativeW = nativeW; e->nativeH = nativeH;
         e->stencil = stencil; e->unsupported = unsupported;
         e->jpx_ = true; e->noMask_ = noMask_;
@@ -1145,6 +1738,7 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
     e->doc_ = &doc; e->s_ = s;
     if (!color && !ownColor_) ownColor_ = std::make_unique<ColorStore>(doc);
     e->color_ = color ? color : ownColor_.get();
+    e->jpxShare_ = jpxShare;
     const Dict* d = s->dict;
     auto num = [&](const char* k) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(0) : 0.0; };
     auto dim = [&](const char* k) { double v = num(k); return v >= 1 && v <= double(1 << 24) ? int(v) : 0; };
@@ -1183,6 +1777,15 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
                     e->decodeMap_ = decodeMapOf(doc, doc.resolve(*dec), size_t(cs->comps));
             }
     e->unsupported = e->w <= 0 || e->h <= 0;
+    // A colour space named by anything but a device space: an image XObject cannot name a resource (an inline
+    // image's is looked up as it is interned), and other readers draw nothing rather than guess one.
+    if (!e->stencil)
+        if (const Obj* c = d->get("ColorSpace"); c && doc.resolve(*c).t == ObjType::Name) {
+            const std::string_view n = doc.resolve(*c).str();
+            if (n != "DeviceGray" && n != "DeviceRGB" && n != "DeviceCMYK" && n != "CalGray" && n != "CalRGB" &&
+                n != "G" && n != "RGB" && n != "CMYK")
+                e->unsupported = true;
+        }
     e->nativeW = e->w;
     e->nativeH = e->h;
     // A mask finer than the image (a scan in layers: coarse colour, sharp letter shapes): levels are made on the
@@ -1196,7 +1799,7 @@ ImageEntry* ImageStore::get(Document& doc, const Stream* s) {
             const double mw = mnum("Width"), mh = mnum("Height");
             if (mw >= e->w && mh >= e->h && (mw > e->w || mh > e->h) && mw <= double(1 << 24) && mh <= double(1 << 24)) {
                 auto c = std::make_unique<ImageEntry>();
-                c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_;
+                c->doc_ = e->doc_; c->s_ = s; c->color_ = e->color_; c->jpxShare_ = e->jpxShare_;
                 c->w = c->nativeW = e->w; c->h = c->nativeH = e->h;
                 c->jpeg_ = e->jpeg_; c->jpx_ = e->jpx_; c->decodeMap_ = e->decodeMap_;
                 c->noMask_ = true;

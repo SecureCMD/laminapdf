@@ -412,6 +412,9 @@ public sealed class PdfPage : IDisposable
     private unsafe RenderedImage Draw(ref RenderParams p, int width, int height, uint background, CancelToken? cancel,
                                       RenderOptions? options)
     {
+        // The limit is checked before the bitmap is allocated, as the library checks it before drawing.
+        if (options is { MaxPixels: > 0 } && (ulong)width * (ulong)height > options.MaxPixels)
+            throw new LeyendaException(Status.Memory, "bitmap larger than max_pixels");
         byte[] px = new byte[checked(width * height * 4)];
         Render(px, width, height, width * 4, ref p, background, cancel, options, PixelFormat.Rgba8);
         return new RenderedImage(width, height, px);
@@ -446,7 +449,7 @@ public sealed class PdfPage : IDisposable
         if (options is not null)
         {
             p.threads = options.Threads;
-            p.thin_lines = options.ThinLines ? 1 : 0;
+            p.thin_lines = (int)options.ThinLines;
             p.look = (uint)options.Look;
             p.paper = options.Paper;
             p.text_darken = options.TextDarken;
@@ -459,6 +462,7 @@ public sealed class PdfPage : IDisposable
             p.scan_bold = options.ScanBold;
             p.overprint = (int)options.Overprint;
             p.glyphs = (int)options.Glyphs;
+            p.max_pixels = options.MaxPixels;
         }
         fixed (byte* px = rgba)
         {

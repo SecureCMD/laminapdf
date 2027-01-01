@@ -366,6 +366,8 @@ public sealed class ValidationData : IDisposable
 
     internal ValidationData(ValidationHandle h) => handle = h;
 
+    internal ValidationHandle Handle => handle;
+
     /// <summary>Certificates known: from the signatures, their time-stamps, the store already in the file and what was
     /// added.</summary>
     public unsafe IReadOnlyList<byte[]> Certificates

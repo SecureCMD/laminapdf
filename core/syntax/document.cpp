@@ -859,7 +859,6 @@ Obj Document::objectAt(uint32_t num, size_t rev, bool streamObj) {
 
 bool Document::loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec) {
     std::vector<uint8_t> data;
-    if (!decode(s, data)) return false;
     const Obj* w = s->dict->get("W");
     if (!w || w->t != ObjType::Arr || w->a->v.size() < 3) return false;
     int ws[3];
@@ -878,6 +877,15 @@ bool Document::loadXrefStream(const Stream* s, std::vector<RevisionEntry>* rec) 
     } else {
         index = {0, size};
     }
+    // No more is read than the entries kept can use (a row with a predictor's type byte each): a stream claiming
+    // billions of entries inflates no further than the file could number its objects.
+    uint64_t entries = 0;
+    for (size_t g = 0; g + 1 < index.size(); g += 2)
+        if (index[g + 1] > 0) entries += uint64_t(index[g + 1]);
+    entries = std::min<uint64_t>(entries, objectLimit(size_));
+    if (!decodeWith(s, data, true, nullptr, security_.get(), security_ ? int(security_->streamMethod()) : 0,
+                    size_t(entries * (recLen + 1) + 4096)))
+        return false;
     size_t pos = 0;
     auto field = [&](int width, uint64_t def) {
         if (width == 0) return def;
@@ -1204,6 +1212,9 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
     return so;
 }
 
+// How far past the last object's offset an object stream is inflated at first (objects are rarely longer).
+constexpr size_t kObjStmTail = size_t(1) << 20;
+
 Document::ObjStm* Document::objStm(uint32_t num) {
     if (objstmIndex_.size() <= num) objstmIndex_.resize(size_t(num) + 1, -1);
     if (objstmIndex_[num] >= 0 && objstms_[size_t(objstmIndex_[num])]) return objstms_[size_t(objstmIndex_[num])].get();
@@ -1213,18 +1224,32 @@ Document::ObjStm* Document::objStm(uint32_t num) {
         if (misses_ == m0) noteRepair(Repair::ObjectStream, num);
         return nullptr;
     }
-    std::vector<uint8_t> raw;
-    bool damaged = false;
-    decode(o.s, raw, true, &damaged);
-    if (damaged) noteRepair(Repair::ObjectStream, num);
     const bool pool = walking_ && walkPool_;
     auto os = std::make_unique<ObjStm>(pool ? walkPool_.get() : std::pmr::get_default_resource());
     os->walkPool = pool;
-    os->data.assign(raw.begin(), raw.end());  // exact size: decoders grow by doubling
     int64_t n = 0, first = 0;
     if (const Obj* v = o.s->dict->get("N")) n = toInt64(v->num());
     if (const Obj* v = o.s->dict->get("First")) first = toInt64(v->num());
     os->first = first > 0 ? size_t(first) : 0;
+    bool damaged = false;
+    // Flate: first the offsets (they come before /First), then the objects as far as the last offset reaches.
+    const size_t head = std::min<size_t>(os->first, kMaxDecoded - kObjStmTail) + kObjStmTail;
+    if (objStmPrefix(*os, o.s, head, &damaged)) {
+        Parser ps{os->data.data(), os->data.data() + std::min(os->data.size(), os->first), &arena_};
+        uint64_t top = 0;
+        for (int64_t k = 0; k < n; ++k) {
+            int64_t on, of;
+            if (!ps.readInt(on) || !ps.readInt(of) || on < 0 || of < 0) break;
+            top = std::max<uint64_t>(top, uint64_t(of));
+        }
+        const uint64_t want = std::min<uint64_t>(uint64_t(os->first) + top + kObjStmTail, kMaxDecoded);
+        if (os->stream && want > os->data.size()) objStmPrefix(*os, o.s, size_t(want), &damaged);
+    } else {
+        std::vector<uint8_t> raw;
+        decode(o.s, raw, true, &damaged);
+        os->data.assign(raw.begin(), raw.end());  // exact size: decoders grow by doubling
+    }
+    if (damaged) noteRepair(Repair::ObjectStream, num);
     Parser ps{os->data.data(), os->data.data() + os->data.size(), &arena_};
     for (int64_t k = 0; k < n; ++k) {
         int64_t on, of;
@@ -1241,6 +1266,22 @@ Document::ObjStm* Document::objStm(uint32_t num) {
     objstmIndex_[num] = int32_t(objstms_.size());
     objstms_.push_back(std::move(os));
     return objstms_.back().get();
+}
+
+bool Document::objStmPrefix(ObjStm& os, const Stream* src, size_t limit, bool* damaged) {
+    std::vector<uint8_t> decrypted, raw;
+    const uint8_t* data;
+    size_t len;
+    if (!flateSource(src, decrypted, data, len)) return false;
+    bool cut = false;
+    flateDecode(data, len, raw, &cut, limit);
+    // At the limit: more may follow (inflating stopped there, which counts as damage only if the rest is).
+    const bool more = raw.size() >= limit;
+    if (cut && !more && damaged) *damaged = true;
+    if (!os.data.empty()) os.retired.push_back(std::move(os.data));
+    os.data = std::pmr::vector<uint8_t>(raw.begin(), raw.end(), os.data.get_allocator());
+    os.stream = more ? src : nullptr;
+    return true;
 }
 
 Obj Document::loadObject(uint32_t num) {
@@ -1262,25 +1303,36 @@ Obj Document::loadObject(uint32_t num) {
         ObjStm* os = objStm(uint32_t(e.off));
         if (!os) return Obj();
         uint32_t off = 0;
-        bool found = false;
-        if (e.idx < os->offs.size() && os->offs[e.idx].first == num) {
-            off = os->offs[e.idx].second;
-            found = true;
-        } else {
-            for (auto& pr : os->offs)
-                if (pr.first == num) {
-                    off = pr.second;
-                    found = true;
-                    break;
-                }
-        }
+        const bool found = objStmOffset(*os, num, e.idx, off);
+        // Inflated at least a margin past the object's start; an object that runs to the end of that is read
+        // again once, from kMaxStreamObject past its start: a long object is parsed twice at most, the first time
+        // from a margin, and one still longer is kept as far as it was read.
+        auto further = [&](size_t want) {
+            want = std::min(want, kMaxDecoded);
+            if (!os->stream || want <= os->data.size()) return false;
+            bool damaged = false;
+            objStmPrefix(*os, os->stream, want, &damaged);
+            if (damaged) noteRepair(Repair::ObjectStream, e.off);
+            return true;
+        };
+        if (found && os->first + off < kMaxDecoded - kObjStmTail) further(os->first + off + kObjStmTail);
         if (!found || os->first + off >= os->data.size()) {
             noteRepair(Repair::ObjectStream, e.off);
             return Obj();
         }
         if (parse_ == &arena_) os->pinned = true;
-        Parser ps{os->data.data() + os->first + off, os->data.data() + os->data.size(), parse_};
-        return ps.parse();  // objects in object streams are never encrypted individually
+        // Parsed only up to 'cap', whatever other objects had inflated before: the result depends on the stream alone.
+        const size_t at = os->first + off;
+        const size_t cap = at + std::min(kMaxStreamObject, kMaxDecoded - std::min(at, kMaxDecoded));
+        for (bool again = true;; again = false) {
+            const size_t stop = std::min(os->data.size(), cap);
+            Parser ps{os->data.data() + at, os->data.data() + stop, parse_};
+            Obj r = ps.parse();  // objects in object streams are never encrypted individually
+            if (ps.p < ps.end) return r;
+            if (again && further(cap)) continue;
+            if (os->stream || os->data.size() > cap) noteRepair(Repair::ObjectStream, e.off);  // longer than the cap
+            return r;
+        }
     }
     noteRepair(Repair::ObjectMissing, num);
     return Obj();
@@ -1324,6 +1376,47 @@ Obj Document::resolve(const Obj& o) {
     return cur.t == ObjType::Ref ? Obj() : cur;
 }
 
+bool Document::objStmOffset(const ObjStm& os, uint32_t num, uint32_t idx, uint32_t& off) {
+    if (idx < os.offs.size() && os.offs[idx].first == num) {
+        off = os.offs[idx].second;
+        return true;
+    }
+    for (auto& pr : os.offs)
+        if (pr.first == num) {
+            off = pr.second;
+            return true;
+        }
+    return false;
+}
+
+bool Document::opensArray(uint32_t num) {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    if (num < cached_.size() && cached_[num] == 1) return cacheSlot(num).t == ObjType::Arr;
+    if (num >= xref_.size()) return false;
+    const XEntry& e = xref_[num];
+    if (e.type == 1) {
+        if (incomplete() || e.off >= size_) return false;
+        Parser ps{data_ + e.off, data_ + size_, parse_};
+        int64_t n, g;
+        if (!ps.readInt(n) || !ps.readInt(g) || !ps.keyword("obj") || n != int64_t(num)) return false;
+        ps.skipWs();
+        return ps.p < ps.end && *ps.p == '[';
+    }
+    if (e.type != 2 || e.off > kMaxObjects) return false;
+    const uint64_t m0 = misses_;
+    ObjStm* os = objStm(uint32_t(e.off));
+    uint32_t off = 0;
+    if (misses_ != m0 || !os || !objStmOffset(*os, num, e.idx, off)) return false;
+    Parser ps{os->data.data() + std::min(os->data.size(), os->first + off), os->data.data() + os->data.size(), parse_};
+    ps.skipWs();
+    return ps.p < ps.end && *ps.p == '[';
+}
+
+const Dict* Document::resourceDictOf(const Obj& o) {
+    if (o.t == ObjType::Ref && opensArray(o.ref.num)) return nullptr;
+    return dictOf(o);
+}
+
 const Dict* Document::dictOf(const Obj& o) {
     Obj r = resolve(o);
     if (r.t == ObjType::Dct) return r.d;
@@ -1345,7 +1438,12 @@ const Stream* Document::internSynthetic(std::string_view dictText, std::string_v
     mix(dictText);
     mix(data);
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    for (auto [it, e] = inline_.equal_range(h); it != e; ++it) {
+        const Interned& m = it->second;
+        if (m.synthetic && m.dictLen == dictText.size() && m.s->len == data.size() &&
+            std::equal(dictText.begin(), dictText.end(), m.dict) && std::equal(data.begin(), data.end(), m.s->data))
+            return m.s;
+    }
     auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dictText.size() + 1, 1));
     memcpy(dcopy, dictText.data(), dictText.size());
     Parser ps{dcopy, dcopy + dictText.size(), &arena_};
@@ -1354,7 +1452,31 @@ const Stream* Document::internSynthetic(std::string_view dictText, std::string_v
     auto* bytes = static_cast<uint8_t*>(arena_.allocate(data.size() ? data.size() : 1, 1));
     if (!data.empty()) memcpy(bytes, data.data(), data.size());
     auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{o.d, bytes, data.size()};
-    inline_.emplace(h, st);
+    inline_.emplace(h, Interned{st, dcopy, dictText.size(), nullptr, true});
+    return st;
+}
+
+const Stream* Document::withEntry(const Stream* s, std::string_view key, const Obj* value) {
+    if (!s || !s->dict || !value) return s;
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    auto k = std::make_tuple(s, std::string(key), value);
+    if (auto it = withEntry_.find(k); it != withEntry_.end()) return it->second;
+    auto* kcopy = static_cast<char*>(arena_.allocate(key.size() ? key.size() : 1, 1));
+    if (!key.empty()) memcpy(kcopy, key.data(), key.size());
+    const std::string_view kv(kcopy, key.size());
+    auto* d = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
+    bool set = false;
+    for (const auto& e : s->dict->v) {
+        if (e.first == key) {
+            if (!set) d->v.emplace_back(kv, *value);
+            set = true;
+        } else {
+            d->v.push_back(e);
+        }
+    }
+    if (!set) d->v.emplace_back(kv, *value);
+    auto* st = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{d, s->data, s->len, s->num, s->gen};
+    withEntry_.emplace(std::move(k), st);
     return st;
 }
 
@@ -1371,15 +1493,20 @@ const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dict
     mix(data, len);
     uintptr_t rp = reinterpret_cast<uintptr_t>(res);
     mix(reinterpret_cast<const uint8_t*>(&rp), sizeof rp);
+    const size_t dn = size_t(dictEnd - dictBeg);
     std::lock_guard<std::recursive_mutex> lk(mu_);
-    if (auto it = inline_.find(h); it != inline_.end()) return it->second;
+    for (auto [it, e] = inline_.equal_range(h); it != e; ++it) {
+        const Interned& m = it->second;
+        if (!m.synthetic && m.res == res && m.dictLen == dn && m.s->len == len &&
+            (!dn || memcmp(m.dict, dictBeg, dn) == 0) && (!len || memcmp(m.s->data, data, len) == 0))
+            return m.s;
+    }
     static const std::pair<std::string_view, std::string_view> kKeys[] = {
         {"W", "Width"},   {"H", "Height"},      {"BPC", "BitsPerComponent"}, {"CS", "ColorSpace"},
         {"F", "Filter"},  {"DP", "DecodeParms"}, {"IM", "ImageMask"},        {"D", "Decode"},
         {"I", "Interpolate"}, {"L", "Length"}};
     auto* d = new (arena_.allocate(sizeof(Dict), alignof(Dict))) Dict(&arena_);
     // Parsed names and strings point into their input: parse a document-lifetime copy.
-    const size_t dn = size_t(dictEnd - dictBeg);
     auto* dcopy = static_cast<uint8_t*>(arena_.allocate(dn ? dn : 1, 1));
     if (dn) memcpy(dcopy, dictBeg, dn);
     Parser ps{dcopy, dcopy + dn, &arena_};
@@ -1411,7 +1538,7 @@ const Stream* Document::internInline(const uint8_t* dictBeg, const uint8_t* dict
     auto* bytes = static_cast<uint8_t*>(arena_.allocate(len ? len : 1, 1));
     if (len) memcpy(bytes, data, len);
     auto* s = new (arena_.allocate(sizeof(Stream), alignof(Stream))) Stream{d, bytes, len};
-    inline_.emplace(h, s);
+    inline_.emplace(h, Interned{s, dcopy, dn, res, false});
     return s;
 }
 
@@ -1713,10 +1840,21 @@ void Document::decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth) {
 bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, const uint8_t*& data, size_t& len) {
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
+    // ASCII filters before the Flate one: undone here (they make less than they read).
+    std::vector<bool> hex;
     if (filt.t == ObjType::Arr) {
-        if (filt.a->v.size() != 1) return false;
-        filt = resolve(filt.a->v[0]);
-        parms = parms.t == ObjType::Arr && !parms.a->v.empty() ? resolve(parms.a->v[0]) : Obj();
+        const size_t n = filt.a->v.size();
+        if (n == 0 || n > 4) return false;
+        for (size_t i = 0; i + 1 < n; ++i) {
+            const Obj f = resolve(filt.a->v[i]);
+            if (f.isName("ASCIIHexDecode") || f.isName("AHx")) hex.push_back(true);
+            else if (f.isName("ASCII85Decode") || f.isName("A85")) hex.push_back(false);
+            else return false;
+        }
+        parms = parms.t == ObjType::Arr && parms.a->v.size() >= n ? resolve(parms.a->v[n - 1])
+                : parms.t == ObjType::Arr                         ? Obj()
+                                                                  : (n == 1 ? parms : Obj());
+        filt = resolve(filt.a->v[n - 1]);
     }
     if (!filt.isName("FlateDecode") && !filt.isName("Fl")) return false;
     if (parms.t == ObjType::Dct)
@@ -1729,11 +1867,19 @@ bool Document::flateSource(const Stream* s, std::vector<uint8_t>& decrypted, con
         data = decrypted.data();
         len = decrypted.size();
     }
+    for (bool h : hex) {
+        std::vector<uint8_t> next;
+        if (h) asciiHexDecode(data, len, next);
+        else ascii85Decode(data, len, next);
+        decrypted.swap(next);
+        data = decrypted.data();
+        len = decrypted.size();
+    }
     return true;
 }
 
 bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
-                          size_t& rows) {
+                          size_t& rows, uint32_t fast, const CodedRows* coded) {
     rows = 0;
     if (rowBytes == 0) return false;
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
@@ -1835,6 +1981,40 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
         }
         return true;
     }
+    // Rows handed over as they are coded, for the reader's threads to undo.
+    if (coded && pp.predictor >= 10 && pp.colors >= 1 && pp.colors <= 32) {
+        const size_t bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
+        const size_t unit = rowBytes + 1;
+        std::vector<uint8_t> buf(coded->count * unit), above(rowBytes, 0);
+        auto hand = [&](size_t n) {
+            rows += n;
+            const bool more = coded->onRows(buf.data(), n, above.data(), bpp);
+            memcpy(above.data(), buf.data() + (n - 1) * unit + 1, rowBytes);
+            return more;
+        };
+        if (len >= kRowPipeMin) {  // large: inflated on helper threads
+            InflatePipe pipe(data, len, std::move(dec), true, source_.get(), (fast & kFastFlateBytes) != 0);
+            for (bool more = true; more;) {
+                const size_t n = pipe.read(buf.data(), buf.size()) / unit;  // a partial last row is dropped
+                more = n == coded->count;
+                if (n && !hand(n)) break;
+            }
+            return true;
+        }
+        size_t have = 0;
+        bool more = true;
+        flateChunks(data, len, size_t(1) << 18, [&](const uint8_t* p, size_t n) {
+            while (n && more) {
+                const size_t k = std::min(n, buf.size() - have);
+                memcpy(buf.data() + have, p, k);
+                have += k, p += k, n -= k;
+                if (have == buf.size()) more = hand(coded->count), have = 0;
+            }
+            return more;
+        });
+        if (more && have >= unit) hand(have / unit);
+        return true;
+    }
     if (len < kRowPipeMin) {
         rows = flateRows(data, len, rowBytes, pp, onRow);
         return true;
@@ -1847,16 +2027,27 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
         bpp = std::max<size_t>(1, (size_t(pp.colors) * size_t(std::max(pp.bitsPerComponent, 1)) + 7) / 8);
     }
     const size_t unit = rowBytes + (png ? 1 : 0);
-    std::vector<uint8_t> cur(unit), prev(png ? rowBytes : 0, 0);
-    InflatePipe pipe(data, len, std::move(dec), true, source_.get());
-    while (pipe.read(cur.data(), unit) == unit) {
-        uint8_t* row = cur.data();
-        if (png) {
-            unpredictPngRow(row, prev.data(), rowBytes, bpp);
-            ++row;
+    InflatePipe pipe(data, len, std::move(dec), true, source_.get(), (fast & kFastFlateBytes) != 0);
+    if (!png) {
+        std::vector<uint8_t> cur(unit);
+        while (pipe.read(cur.data(), unit) == unit) {
+            ++rows;
+            if (!onRow(cur.data())) break;
         }
-        ++rows;
-        if (!onRow(row)) break;
+        return true;
+    }
+    // Predicted rows are undone in batches of a few MB, on several threads where the rows allow it.
+    const size_t batch = std::max<size_t>(16, (size_t(4) << 20) / unit);
+    std::vector<uint8_t> buf(batch * unit), prev(rowBytes, 0);
+    PngRows undo(rowBytes, bpp);
+    for (bool more = true; more;) {
+        const size_t got = pipe.read(buf.data(), buf.size()) / unit;  // a partial last row is dropped, as before
+        more = got == batch;
+        undo.run(buf.data(), got, prev.data());
+        for (size_t r = 0; r < got; ++r) {
+            ++rows;
+            if (!onRow(buf.data() + r * unit + 1)) return true;
+        }
     }
     return true;
 }
@@ -1900,7 +2091,7 @@ bool Document::decodeEmbedded(const Stream* s, std::vector<uint8_t>& out) {
 }
 
 bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
-                          const StandardSecurity* sec, int method) {
+                          const StandardSecurity* sec, int method, size_t limit) {
     out.clear();
     Obj filt = s->dict->get("Filter") ? resolve(*s->dict->get("Filter")) : Obj();
     Obj parms = s->dict->get("DecodeParms") ? resolve(*s->dict->get("DecodeParms")) : Obj();
@@ -1947,7 +2138,7 @@ bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopA
         next.clear();
         if (name == "FlateDecode" || name == "Fl") {
             bool bad = false;
-            flateDecode(cur.data(), cur.size(), next, &bad);
+            flateDecode(cur.data(), cur.size(), next, &bad, limit);
             if (bad) {
                 noteRepair(Repair::StreamData, uint64_t(reinterpret_cast<uintptr_t>(s->data)));
                 if (damaged) *damaged = true;
@@ -1955,21 +2146,21 @@ bool Document::decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopA
             applyPredictor(next, predictor(pd));
         } else if (name == "BrotliDecode" || name == "Br") {
             bool bad = false;
-            brotliDecode(cur.data(), cur.size(), next, &bad);
+            brotliDecode(cur.data(), cur.size(), next, &bad, limit);
             if (bad) {
                 noteRepair(Repair::StreamData, uint64_t(reinterpret_cast<uintptr_t>(s->data)));
                 if (damaged) *damaged = true;
             }
             applyPredictor(next, predictor(pd));
         } else if (name == "LZWDecode" || name == "LZW") {
-            lzwDecode(cur.data(), cur.size(), next, toInt(num(pd, "EarlyChange", 1)));
+            lzwDecode(cur.data(), cur.size(), next, toInt(num(pd, "EarlyChange", 1)), limit);
             applyPredictor(next, predictor(pd));
         } else if (name == "ASCIIHexDecode" || name == "AHx") {
             asciiHexDecode(cur.data(), cur.size(), next);
         } else if (name == "ASCII85Decode" || name == "A85") {
             ascii85Decode(cur.data(), cur.size(), next);
         } else if (name == "RunLengthDecode" || name == "RL") {
-            runLengthDecode(cur.data(), cur.size(), next);
+            runLengthDecode(cur.data(), cur.size(), next, limit);
         } else if (name == "CCITTFaxDecode" || name == "CCF") {
             CcittParams cp;
             if (pd) {

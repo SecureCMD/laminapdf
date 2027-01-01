@@ -57,6 +57,24 @@ TEST_CASE("lexer: names, strings, booleans") {
     CHECK(Parsed("null").obj.isNull());
 }
 
+TEST_CASE("lexer: names with escapes are kept as makeName writes them") {
+    // An escape of a character that needs none is the character; the others stay escaped, in upper case.
+    CHECK(Parsed("/I#6d1").obj.isName("Im1"));
+    CHECK(Parsed("/#49#6D#31").obj.isName("Im1"));
+    CHECK(Parsed("/A#20B").obj.isName("A#20B"));
+    CHECK(Parsed("/a#2fb#e9").obj.isName("a#2Fb#E9"));
+    CHECK(Parsed("/#23").obj.isName("#23"));
+    // A '#' without two hex digits is kept as written.
+    CHECK(Parsed("/x#4").obj.isName("x#4"));
+    CHECK(Parsed("/x#zz").obj.isName("x#zz"));
+    CHECK(Parsed("/#").obj.isName("#"));
+    // Keys too: /Fl#61te is the key Flate.
+    Parsed d("<< /Fl#61te /De#63ode /Plain 1 >>");
+    CHECK(d.obj.t == ObjType::Dct);
+    CHECK(d.obj.d->v.size() == 2 && d.obj.d->v[0].first == "Flate" && d.obj.d->v[0].second.isName("Decode"));
+    CHECK(d.obj.d->v[1].first == "Plain");
+}
+
 TEST_CASE("lexer: references, arrays, dictionaries") {
     Parsed r("12 0 R");
     CHECK(r.obj.t == ObjType::Ref);

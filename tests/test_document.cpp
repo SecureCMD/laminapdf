@@ -7,6 +7,7 @@
 #include "fixtures/generated.inc"
 #include "pdf_builder.h"
 #include "syntax/document.h"
+#include "syntax/filters.h"
 #include "syntax/lexer.h"
 
 using namespace leyenda;
@@ -93,6 +94,90 @@ TEST_CASE("document: object streams and cross-reference streams") {
     CHECK(!d->repaired());
     CHECK_EQ(d->pageCount(), 2u);
     CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == "0 0 m 10 10 l S");
+}
+
+TEST_CASE("document: object streams with long objects and long white space read as they are") {
+    // Inflated as far as needed: a long object before others, white space after an object, and a last object
+    // longer than the first stretch inflated.
+    PdfBuilder b = twoPageDoc();
+    const size_t big = size_t(3) << 20;
+    const uint32_t a = uint32_t(b.objects.size() + 1);
+    b.objects.push_back("<< /A (" + std::string(big, 'a') + ") >>");
+    b.objects.push_back("<< /B 2 >>" + std::string(big, ' '));
+    b.objects.push_back("(" + std::string(big, 'c') + ")");
+    std::string err;
+    auto d = openStr(b.buildCompressed(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const Obj oa = d->resolveRef({a, 0});  // its string points into what was inflated first
+    CHECK(oa.t == ObjType::Dct && oa.d->get("A") && oa.d->get("A")->str().size() == big);
+    const Obj oc = d->resolveRef({a + 2, 0});
+    CHECK(oc.t == ObjType::Str);
+    CHECK_EQ(oc.str().size(), big);
+    CHECK_EQ(oc.str()[big - 1], 'c');
+    const Obj ob = d->resolveRef({a + 1, 0});
+    CHECK(ob.t == ObjType::Dct && ob.d->get("B") && ob.d->get("B")->num() == 2);
+    const std::string_view sa = oa.d->get("A")->str();  // still readable after the stream was inflated further
+    CHECK(sa.size() == big && sa.front() == 'a' && sa.back() == 'a');
+    CHECK_EQ(d->repairCount(Repair::ObjectStream), 0u);
+    CHECK_EQ(d->pageCount(), 2u);
+}
+
+TEST_CASE("document: a long object in an object stream is read up to a fixed length") {
+    PdfBuilder b = twoPageDoc();
+    const size_t n = size_t(3) << 20;  // 6 MB: under the limit, read whole
+    std::string arr = "[";
+    for (size_t k = 0; k < n; ++k) arr += "1 ";
+    arr += "]";
+    const size_t over = kMaxStreamObject + (size_t(4) << 20);
+    const uint32_t a = uint32_t(b.objects.size() + 1);
+    b.objects.push_back(arr);
+    b.objects.push_back("(" + std::string(over, 'c') + ")");
+    b.objects.push_back("<< /B 2 >>");
+    const std::string pdf = b.buildCompressed();
+    std::string err;
+    auto d = openStr(pdf, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const Obj oa = d->resolveRef({a, 0});
+    CHECK(oa.t == ObjType::Arr);
+    CHECK_EQ(oa.a->v.size(), n);
+    CHECK_EQ(d->repairCount(Repair::ObjectStream), 0u);
+    const Obj oc = d->resolveRef({a + 1, 0});  // over the limit: kept as far as read, and counted
+    CHECK(oc.t == ObjType::Str);
+    CHECK(oc.str().size() < kMaxStreamObject);
+    CHECK(oc.str().size() > kMaxStreamObject - 64);
+    CHECK(d->repairCount(Repair::ObjectStream) > 0u);
+    // The same, whatever was inflated first: here the object after it is read before it.
+    auto e = openStr(pdf, err);
+    CHECK(e != nullptr);
+    if (!e) return;
+    const Obj eb = e->resolveRef({a + 2, 0});
+    CHECK(eb.t == ObjType::Dct && eb.d->get("B") && eb.d->get("B")->num() == 2);
+    const Obj ec = e->resolveRef({a + 1, 0});
+    CHECK(ec.t == ObjType::Str);
+    CHECK_EQ(ec.str().size(), oc.str().size());
+}
+
+TEST_CASE("document: a resource that opens an array is no dictionary") {
+    PdfBuilder b = twoPageDoc();
+    const uint32_t a = uint32_t(b.objects.size() + 1);
+    b.objects.push_back("[ << /CA 0.5 >> << /CA 0.5 >> ]");
+    b.objects.push_back("<< /CA 0.5 >>");
+    for (const std::string& pdf : {b.build(), b.buildCompressed()}) {
+        std::string err;
+        auto d = openStr(pdf, err);
+        CHECK(d != nullptr);
+        if (!d) return;
+        Obj ra, rd;
+        ra.t = rd.t = ObjType::Ref;
+        ra.ref = {a, 0};
+        rd.ref = {a + 1, 0};
+        CHECK(d->resourceDictOf(ra) == nullptr);
+        CHECK(d->resourceDictOf(rd) != nullptr);
+        CHECK(d->resolveRef({a, 0}).t == ObjType::Arr);  // still parsed when reached another way
+        CHECK(d->resourceDictOf(ra) == nullptr);
+    }
 }
 
 TEST_CASE("document: incremental update overrides older objects") {
@@ -522,4 +607,32 @@ TEST_CASE("document: standard security handler, all revisions") {
     auto d = Document::openMemory(kPdfAes256NoUserPw, sizeof kPdfAes256NoUserPw, err);
     CHECK(d != nullptr);
     if (d) CHECK(decodeStr(*d, *d->page(0).dict->get("Contents")) == content);
+}
+
+TEST_CASE("document: a cross-reference stream claiming billions of entries inflates no further than they can be") {
+    // /Size 2684354560, rows of four bytes, and 64 MB of zeros inflated past the real rows. Only what the file
+    // could number is inflated (a few MB), and the excess counts as damaged data.
+    std::string pdf = "%PDF-1.5\n";
+    std::vector<size_t> off(5);
+    off[1] = pdf.size();
+    pdf += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    off[2] = pdf.size();
+    pdf += "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+    off[3] = pdf.size();
+    pdf += "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>\nendobj\n";
+    off[4] = pdf.size();
+    std::string rows;
+    auto row = [&](int t, uint32_t f2) { rows += char(t), rows += char(f2 >> 8), rows += char(f2 & 255), rows += char(0); };
+    row(0, 0), row(1, uint32_t(off[1])), row(1, uint32_t(off[2])), row(1, uint32_t(off[3])), row(1, uint32_t(off[4]));
+    rows += std::string(size_t(64) << 20, '\0');
+    pdf += "4 0 obj\n" +
+           streamObj("/Type /XRef /Size 2684354560 /W [1 2 1] /Root 1 0 R /Filter /FlateDecode", zlibCompress(rows)) +
+           "\nendobj\n";
+    pdf += "startxref\n" + std::to_string(off[4]) + "\n%%EOF\n";
+    std::string err;
+    auto d = openStr(pdf, err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    CHECK(d->pageCount() == 1);
+    CHECK(d->repairCount(Repair::StreamData) >= 1);
 }

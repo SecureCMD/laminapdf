@@ -19,6 +19,19 @@ namespace leyenda {
 
 namespace {
 
+std::vector<double> numsD(Document& doc, const Obj* o) {
+    std::vector<double> v;
+    if (!o) return v;
+    Obj a = doc.resolve(*o);
+    if (a.t != ObjType::Arr) return v;
+    v.reserve(a.a->v.size());
+    for (const Obj& e : a.a->v) {
+        double x = doc.resolve(e).num();
+        v.push_back(std::isfinite(x) ? x : 0.0);
+    }
+    return v;
+}
+
 std::vector<float> nums(Document& doc, const Obj* o) {
     std::vector<float> v;
     if (!o) return v;
@@ -76,8 +89,8 @@ public:
     void eval(const float* in, float* out) const override {
         float x[16];
         clipIn(in, x);
-        // multilinear interpolation over the 2^nIn corners (nIn <= 4 in practice; corners capped at 16)
-        int idx0[16];
+        // multilinear interpolation over the corners of the cell, in the inputs that fall between two samples
+        int idx0[16], act[16], na = 0;
         float frac[16];
         for (int i = 0; i < nIn; ++i) {
             float d0 = domain[size_t(2 * i)], d1 = domain[size_t(2 * i + 1)];
@@ -87,23 +100,42 @@ public:
             int k = std::min(int(e), int(sz) - 1);
             idx0[i] = k;
             frac[i] = (k + 1 < int(sz)) ? e - float(k) : 0.f;
+            if (frac[i] > 0) act[na++] = i;
         }
-        int corners = nIn <= 4 ? 1 << nIn : 1;
+        size_t base = 0;
+        for (int i = 0, stride = 1; i < nIn; ++i) {
+            base += size_t(idx0[i]) * size_t(stride);
+            stride *= int(size[size_t(i)]);
+        }
+        size_t step[16];
+        for (int j = 0; j < na; ++j) {
+            step[j] = 1;
+            for (int i = 0; i < act[j]; ++i) step[j] *= size_t(size[size_t(i)]);
+        }
         for (int o = 0; o < nOut; ++o) out[o] = 0;
-        for (int cmask = 0; cmask < corners; ++cmask) {
-            float w = 1;
-            size_t off = 0, stride = 1;
-            for (int i = 0; i < nIn; ++i) {
-                int k = idx0[i];
-                if (corners > 1) {
-                    if (cmask >> i & 1) { k += frac[i] > 0 ? 1 : 0; w *= frac[i]; }
-                    else w *= 1 - frac[i];
-                }
-                off += size_t(k) * stride;
-                stride *= size_t(size[size_t(i)]);
+        if (na <= kMaxCornerInputs) {  // multilinear: the 2^na corners of the cell
+            for (uint32_t cmask = 0; cmask < (uint32_t(1) << na); ++cmask) {
+                float w = 1;
+                size_t off = base;
+                for (int j = 0; j < na; ++j)
+                    if (cmask >> j & 1) w *= frac[act[j]], off += step[j];
+                    else w *= 1 - frac[act[j]];
+                if (w == 0) continue;
+                for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
             }
-            if (w == 0) continue;
-            for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+        } else {  // simplex: na + 1 corners, stepping along the inputs by falling fraction
+            int ord[16];
+            for (int k = 0; k < na; ++k) ord[k] = k;
+            std::sort(ord, ord + na, [&](int u, int v) { return frac[act[u]] > frac[act[v]]; });
+            size_t off = base;
+            float prev = 1.f;
+            for (int k = 0; k <= na; ++k) {
+                const float f = k < na ? frac[act[ord[k]]] : 0.f, w = prev - f;
+                if (w > 0)
+                    for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
+                if (k < na) off += step[ord[k]];
+                prev = f;
+            }
         }
         for (int o = 0; o < nOut; ++o)
             out[o] = decode[size_t(2 * o)] + out[o] * (decode[size_t(2 * o + 1)] - decode[size_t(2 * o)]);
@@ -113,6 +145,7 @@ public:
 private:
     std::vector<float> size, encode, decode, samples;
     int bps = 8;
+    static constexpr int kMaxCornerInputs = 8;  // past this, 2^n corners an evaluation is too many
 };
 
 // ---- type 2: exponential --------------------------------------------------------------------
@@ -211,7 +244,7 @@ enum PsOp : uint8_t {
 
 struct PsInstr {
     PsOp op;
-    float v;      // kPush value
+    double v;     // kPush value, as written (a float would change iterated formulas)
     uint32_t to;  // jump target; kRepeat: the number of blocks; kRepeatEnd: the first instruction of the block
                   // kRepeat: v = 1 when keyed (blocks that differ only in some constants, see foldRuns)
 };
@@ -305,16 +338,36 @@ public:
         compileRegs();
         return true;
     }
+    // Inputs and constants in double: a float input is widened exactly.
     void eval(const float* in, float* out) const override {
-        float x[16];
+        double x[16];
+        for (int i = 0; i < nIn; ++i) x[i] = in[i];
+        evalD(x, out);
+    }
+    void evalD(const double* in, float* out) const override {
+        double x[16];
         clipIn(in, x);
         if (compiled) runRegs(x, out);
         else runStack(x, out);
         clipOut(out);
     }
-
     void evalBatch(const float* in, float* out, int n) const override {
-        if (!compiled) { PdfFunction::evalBatch(in, out, n); return; }
+        constexpr int kChunk = 256;
+        double x[kChunk * 16];
+        for (int i = 0; i < n; i += kChunk) {
+            const int m = std::min(kChunk, n - i);
+            for (size_t k = 0; k < size_t(m) * size_t(nIn); ++k) x[k] = in[size_t(i) * size_t(nIn) + k];
+            evalBatchD(x, out + size_t(i) * size_t(nOut), m);
+        }
+    }
+    bool evalAccel(const float* in, float* out, int n) const override {
+        std::vector<double> x(size_t(n) * size_t(nIn));
+        for (size_t k = 0; k < x.size(); ++k) x[k] = in[k];
+        return evalAccelD(x.data(), out, n);
+    }
+
+    void evalBatchD(const double* in, float* out, int n) const override {
+        if (!compiled) { runEach(in, out, n); return; }
         if (!pools_.empty() && n > kLanes) {
             runPooled(in, out, n);
             return;
@@ -354,7 +407,7 @@ public:
         return p;
     }
 
-    bool evalAccel(const float* in, float* out, int n) const override {
+    bool evalAccelD(const double* in, float* out, int n) const override {
         // One integer loop in a program without branches: the code before and after it runs here, the loop
         // on the GPU (exact).
         if (!compiled || !straightFast_ || fast_.size() != 1 || n <= 0 || !gpu::available()) return false;
@@ -409,7 +462,7 @@ public:
         return sweep(true);
     }
 
-    void runStack(const float* x, float* out) const {
+    void runStack(const double* x, float* out) const {
         // Reals are evaluated in double precision: iterated formulas (fractals) otherwise drift within a few
         // hundred steps. Jumps only go forward and repeats are bounded, so every evaluation terminates.
         double st[100], seen[100];
@@ -514,7 +567,7 @@ public:
     static constexpr uint16_t kNoReg = 0xFFFF;
     std::vector<uint16_t> outRegs;
 
-    void runRegs(const float* x, float* out) const {
+    void runRegs(const double* x, float* out) const {
         double R[kMaxRegs], seen[kHomes];
         for (int i = 0; i < nIn; ++i) R[i] = x[i];
         std::copy(consts.begin(), consts.end(), R + kHomes);
@@ -590,12 +643,12 @@ public:
         double bonus[L];
     };
     template <int L>
-    void runLanes(const float* in, float* out, int n) const {
+    void runLanes(const double* in, float* out, int n) const {
         auto& work = perThread<std::unique_ptr<LaneWork<L>>>([] {});
         if (!work) work = std::make_unique<LaneWork<L>>();
         auto& R = work->R;
         for (int l = 0; l < L; ++l) {
-            float x[16];
+            double x[16];
             clipIn(in + size_t(std::min(l, n - 1)) * size_t(nIn), x);
             for (int i = 0; i < nIn; ++i) R[i][l] = x[i];
         }
@@ -613,7 +666,7 @@ public:
     // Long repeats whose passes end at different times for different points (see pools_): the code between them
     // runs on batches of points, each repeat on kLanes lanes that each take the next point when theirs is done.
     // Each point runs what runLanes runs for it.
-    void runPooled(const float* in, float* out, int n) const {
+    void runPooled(const double* in, float* out, int n) const {
         constexpr int L = kLanes;
         auto& work = perThread<std::unique_ptr<LaneWork<L>>>([] {});
         auto& H = perThread<std::vector<double>>([] {});  // per point, the homes that carry between the parts
@@ -635,7 +688,7 @@ public:
                 for (int l = 0; l < L; ++l) {
                     const int p = i + std::min(l, m - 1);
                     if (part == 0) {
-                        float x[16];
+                        double x[16];
                         clipIn(in + size_t(p) * size_t(nIn), x);
                         for (int k = 0; k < nIn; ++k) R[k][l] = x[k];
                     } else {
@@ -1576,8 +1629,8 @@ public:
         }
         return true;
     }
-    void runEach(const float* in, float* out, int n) const {
-        for (int i = 0; i < n; ++i) eval(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut));
+    void runEach(const double* in, float* out, int n) const {
+        for (int i = 0; i < n; ++i) evalD(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut));
     }
 
     // Compiler state: each stack slot is a constant or a register; temporaries are reference counted.
@@ -1996,7 +2049,7 @@ public:
 private:
     static constexpr size_t kMaxCode = size_t(1) << 21;  // instructions
     std::vector<PsInstr> code;
-    std::vector<float> keys;  // keyed repeats: each varying constant's values, one per pass
+    std::vector<double> keys;  // keyed repeats: each varying constant's values, one per pass
 
     static bool same(const PsInstr& a, size_t ia, const PsInstr& b, size_t ib) {
         if (a.op != b.op) return false;
@@ -2068,7 +2121,7 @@ private:
                     const int j = ((v2 % v1) + v1) % v1;
                     if (j == 0) { out.resize(out.size() - 3); again = true; }
                     else if (v1 == 2) { out.resize(out.size() - 2); out.back() = {kExch, 0, 0}; again = true; }
-                    else a->v = float(j);
+                    else a->v = double(j);
                 }
             }
         }
@@ -2217,7 +2270,7 @@ private:
             std::string_view tok(reinterpret_cast<const char*>(s.data() + b), p - b);
             if (tok.empty()) { ++p; continue; }
             if ((tok[0] >= '0' && tok[0] <= '9') || tok[0] == '-' || tok[0] == '+' || tok[0] == '.') {
-                code.push_back({kPush, strtof(std::string(tok).c_str(), nullptr), 0});
+                code.push_back({kPush, strtod(std::string(tok).c_str(), nullptr), 0});
                 continue;
             }
             if (tok == "if" && !procs.empty()) {
@@ -2271,6 +2324,37 @@ void PdfFunction::clipIn(const float* in, float* x) const {
     }
 }
 
+void PdfFunction::clipIn(const double* in, double* x) const {
+    for (int i = 0; i < nIn && i < 16; ++i) {
+        double v = std::isfinite(in[i]) ? in[i] : 0.0;
+        if (size_t(2 * i + 1) < domainD.size())
+            v = std::clamp(v, domainD[size_t(2 * i)], std::max(domainD[size_t(2 * i)], domainD[size_t(2 * i + 1)]));
+        x[i] = v;
+    }
+}
+
+void PdfFunction::evalD(const double* in, float* out) const {
+    float x[16];
+    for (int i = 0; i < nIn && i < 16; ++i) x[i] = float(in[i]);
+    eval(x, out);
+}
+
+void PdfFunction::evalBatchD(const double* in, float* out, int n) const {
+    constexpr int kChunk = 256;
+    std::vector<float> x(size_t(kChunk) * size_t(nIn));
+    for (int i = 0; i < n; i += kChunk) {
+        const int m = std::min(kChunk, n - i);
+        for (size_t k = 0; k < size_t(m) * size_t(nIn); ++k) x[k] = float(in[size_t(i) * size_t(nIn) + k]);
+        evalBatch(x.data(), out + size_t(i) * size_t(nOut), m);
+    }
+}
+
+bool PdfFunction::evalAccelD(const double* in, float* out, int n) const {
+    std::vector<float> x(size_t(n) * size_t(nIn));
+    for (size_t k = 0; k < x.size(); ++k) x[k] = float(in[k]);
+    return evalAccel(x.data(), out, n);
+}
+
 void PdfFunction::clipOut(float* out) const {
     for (int i = 0; i < nOut; ++i) {
         if (!std::isfinite(out[i])) out[i] = 0;
@@ -2280,8 +2364,9 @@ void PdfFunction::clipOut(float* out) const {
 
 bool PdfFunction::parseCommon(Document& doc, const Dict* d) {
     domain = nums(doc, d->get("Domain"));
+    domainD = numsD(doc, d->get("Domain"));
     range = nums(doc, d->get("Range"));
-    if (domain.size() < 2) domain = {0, 1};
+    if (domain.size() < 2) domain = {0, 1}, domainD = {0, 1};
     nIn = int(domain.size() / 2);
     return nIn >= 1 && nIn <= 16 && range.size() <= 64;
 }
@@ -2292,6 +2377,12 @@ public:
     std::vector<std::unique_ptr<PdfFunction>> fns;
     void eval(const float* in, float* out) const override {
         for (size_t i = 0; i < fns.size(); ++i) fns[i]->eval(in, out + i);
+    }
+    void evalD(const double* in, float* out) const override {
+        for (size_t i = 0; i < fns.size(); ++i) fns[i]->evalD(in, out + i);
+    }
+    void evalBatchD(const double* in, float* out, int n) const override {
+        for (int i = 0; i < n; ++i) evalD(in + size_t(i) * size_t(nIn), out + size_t(i) * size_t(nOut));
     }
 };
 }  // namespace

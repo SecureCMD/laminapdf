@@ -19,12 +19,27 @@ struct ImageLevel {
     int w = 0, h = 0;
     float scale = 1;            // relative to the native sample grid
     int from = 1;               // the 1/denom decode this level is, or was halved from
+    int fromY = 0;              // its rows' own factor when reduced more that way than across (0: from)
     bool mip = false;           // halved from that decode
     bool halved = false;        // a decode whose halvings have been made (on first use smaller than it)
     bool opaque = false;        // every sample has alpha 255
     std::vector<uint32_t> px;   // RGBA8, straight alpha, R in the low byte
     mutable std::atomic<uint64_t> used{0};  // last use, for eviction (ImageStore::trim)
 };
+
+// Fast path kFastImageBox: an upright image drawn much smaller than its samples, reduced straight to the device
+// pixels it covers. Device column x0 + i takes the source columns u(X) = ua X + ue for X in [x0 + i, x0 + i + 1],
+// device row y0 + j the source rows v(Y) = va Y + ve likewise (in samples, row 0 the image's first).
+struct BoxGrid {
+    int x0 = 0, y0 = 0, nx = 0, ny = 0;
+    double ua = 0, ue = 0, va = 0, ve = 0;
+    bool operator==(const BoxGrid&) const = default;
+};
+
+// JPX samples as decoded (before colour conversion), shared by stores that draw the same page in different
+// colours (the separation planes): each image is decoded once and converted by each store. An entry goes when
+// 'sharers' decodes have taken it, or with the last store holding the share.
+struct JpxShare;
 
 class ImageEntry {
 public:
@@ -38,7 +53,17 @@ public:
     // The level for 'need' device px per native sample (clamped to 1): the decode at denomFor(need), or the
     // smallest of its halvings that is still >= need. Always the same pixels for the same need, whatever was
     // decoded before. Thread-safe; the returned level stays valid.
-    const ImageLevel* level(float need);
+    // need: the finest the drawing needs (samples per device pixel); needU, needV: that along the columns and the
+    // rows, when known (an image drawn far finer one way than the other is reduced more that way).
+    // fast: the FastPath bits a decode may use (the level is the same either way).
+    const ImageLevel* level(float need, float needU = -1, float needV = -1, uint32_t fast = kFastAll);
+    // Whether boxLevel can reduce this image: its samples streamed and converted one by one, opaque (no mask, soft
+    // mask or colour key), not a stencil.
+    bool boxable() const;
+    // The image reduced to the device pixels of 'g', each the exact mean of the samples it covers (the part of
+    // them inside it): the level's pixel (i, j) is device pixel (g.x0 + i, g.y0 + j). Thread-safe, kept like a
+    // level (the last two grids); null if it cannot be made.
+    const ImageLevel* boxLevel(const BoxGrid& g, uint32_t fast = kFastAll);
     size_t bytes() const;
     // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
     // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
@@ -62,7 +87,8 @@ public:
 private:
     friend class ImageStore;
     size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
-    bool decodeAt(int denom, ImageLevel& out);  // denom: DCT/JPX scaling, or the box factor of other images
+    // denom: DCT/JPX scaling, or the box factor of other images; grid: reduced to it instead (boxLevel)
+    bool decodeAt(int denom, ImageLevel& out, int denomY = 0, uint32_t fast = kFastAll, const BoxGrid* grid = nullptr);
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
@@ -79,7 +105,9 @@ private:
     std::shared_ptr<const DecodeMap> decodeMap_;
     std::unique_ptr<ImageEntry> strict_;        // strictJpx(), made on first use
     const CSInfo* jpegCS_ = nullptr;            // DCT: the dictionary's colour space (null: from the codestream)
+    std::vector<int> jpegKey_;                  // DCT: /Mask colour-key ranges on the decoded samples (lo, hi per component)
     ColorStore* color_ = nullptr;
+    std::shared_ptr<JpxShare> jpxShare_;        // see JpxShare (null: decoded here)
     bool jpx_ = false;                          // JPXDecode: reduced-resolution decoding like DCT scaling
     bool noMask_ = false;                       // the colour of an image drawn on its mask's grid
     // An image with a mask finer than itself: its colour, scaled up to the mask's grid (w x h).
@@ -87,11 +115,15 @@ private:
     bool decodeUpscaled(int denom, ImageLevel& out);
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<ImageLevel>> levels_;  // sorted by scale, descending
+    std::vector<std::pair<BoxGrid, std::unique_ptr<ImageLevel>>> boxes_;  // boxLevel's, the latest last
 };
 
 class ImageStore {
 public:
     ColorStore* color = nullptr;  // colour spaces of the document (a private one is made if unset)
+    std::shared_ptr<JpxShare> jpxShare;  // set before the first get(): JPX samples shared with other stores
+    // A share for 'sharers' stores.
+    static std::shared_ptr<JpxShare> makeJpxShare(int sharers);
     ImageEntry* get(Document& doc, const Stream* s);
     // The images as soft masks see them (decoded through color->forMasks()): this store when that is 'color'.
     ImageStore* forMasks();

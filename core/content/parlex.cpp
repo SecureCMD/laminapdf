@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <chrono>
 #include <memory_resource>
+#include <new>
 
+#include "fastpath/fast_numbers.h"
 #include "syntax/document.h"
 #include "syntax/inflate_pipe.h"
 #include "syntax/lexer.h"
@@ -32,14 +34,25 @@ bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
 }
 
 ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,
-                             ContentProgress* progress)
-    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress),
+                             ContentProgress* progress, bool fastNumbers, bool byteMode)
+    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress), fastNumbers_(fastNumbers), bytes_(byteMode),
       overlap_(std::min(kOverlap, chunkSize_)) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
     ahead_ = size_t(n) + 2;  // what the workers need to keep ahead of the interpreter: each chunk holds its tokens
     for (int i = 0; i < n; ++i) workers_.emplace_back([this] { work(); });
-    producer_ = std::thread([this] { produce(); });
+    producer_ = std::thread([this] {
+        // Out of memory (contents that inflate to more than the machine holds): the contents end where they got
+        // to, as if cut short, rather than the process.
+        try {
+            produce();
+        } catch (const std::bad_alloc&) {
+            std::lock_guard<std::mutex> lk(mu_);
+            damaged = true;
+            done_ = true;
+        }
+        cv_.notify_all();
+    });
 }
 
 ParallelLexer::~ParallelLexer() { finish(); }
@@ -110,21 +123,27 @@ void ParallelLexer::produce() {
         std::unique_ptr<InflatePipe> pipe;
         // Very large streams are also inflated on several threads: one inflating thread would hold back the
         // workers that split the text into tokens.
-        if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin);
+        if (s->len >= kContentPipeMin) pipe = InflatePipe::open(doc_, s, s->len >= kContentParallelMin, bytes_);
         if (progress_) progress_->add(bytes, stored);
         if (pipe) {
+            size_t piped = 0;  // of this stream: no more than a stream decoded whole gives (kMaxDecoded)
             for (;;) {
-                const size_t at = pend.size();
-                pend.resize(at + InflatePipe::kPiece);
-                const size_t got = pipe->read(pend.data() + at, InflatePipe::kPiece);
+                const size_t at = pend.size(), room = std::min(InflatePipe::kPiece, kMaxDecoded - piped);
+                pend.resize(at + room);
+                const size_t got = pipe->read(pend.data() + at, room);
                 pend.resize(at + got);
                 bytes += got;
+                piped += got;
                 if (progress_) progress_->add(bytes, stored + std::min<uint64_t>(s->len, pipe->inputAt()));
                 took();
                 while (pend.size() - off >= sealAt)
                     if (!seal(false)) return;
                 t0 = std::chrono::steady_clock::now();
-                if (got < InflatePipe::kPiece) break;
+                if (piped >= kMaxDecoded) {  // decoded size limit, as for whole streams
+                    damaged = true;
+                    break;
+                }
+                if (got < room) break;
             }
         } else {
             bool dmg = false;
@@ -154,7 +173,7 @@ void ParallelLexer::work() {
             c = chunks_[next_ - first_].get();
             ++next_;
         }
-        lex(*c, chunkSize_);
+        lex(*c, chunkSize_, fastNumbers_);
         c->lexed.store(true, std::memory_order_release);
         std::lock_guard<std::mutex> lk(mu_);  // so that a waiter cannot miss the notification
         cv_.notify_all();
@@ -164,7 +183,7 @@ void ParallelLexer::work() {
 // The interpreter's lexer (Interp::lex), producing groups instead of running them. A group is kept only when
 // every byte it reads is in the chunk's data (otherwise the token might be cut); the reading stops at an inline
 // image, which the interpreter reads itself.
-void ParallelLexer::lex(Chunk& ch, size_t) {
+void ParallelLexer::lex(Chunk& ch, size_t, bool fastNumbers) {
     const uint8_t* base = ch.data.data();
     const uint8_t* end = base + ch.data.size();
     const uint8_t* mainEnd = base + ch.mainLen;
@@ -207,6 +226,13 @@ void ParallelLexer::lex(Chunk& ch, size_t) {
             continue;
         }
         if (unsigned(c - '0') < 10 || c == '-' || c == '+' || c == '.') {
+            if (double v; fastNumbers && fastpath::plainNumber(p, end, v)) {
+                if (nops < 64) {
+                    tok(number(v), 0);
+                    ++nops;
+                }
+                continue;
+            }
             bool isInt;
             int64_t iv;
             const uint8_t* const at = p;

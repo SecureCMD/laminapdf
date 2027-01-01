@@ -97,6 +97,19 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     Check(outline[0].Action is { Kind: ActionKind.GoTo, Page: 1, Fit: FitKind.Page });
     Check(doc.PageFromLabel("ii") == 1 && doc.PageFromLabel("vii") is null);
 
+    // the strict specification profile: none by default, given on open, set on the document
+    Check(doc.Strict == StrictSpec.None);
+    doc.Strict = StrictSpec.TextKnockout | StrictSpec.DeepNesting;
+    Check(doc.Strict == (StrictSpec.TextKnockout | StrictSpec.DeepNesting));
+    Throws<LeyendaException>(() => doc.Strict = (StrictSpec)32);
+    doc.Strict = StrictSpec.PointBlend;
+    Check(doc.Strict == StrictSpec.PointBlend);
+    doc.Strict = StrictSpec.TextKnockout | StrictSpec.DeepNesting;
+    Check(doc.Strict == (StrictSpec.TextKnockout | StrictSpec.DeepNesting));
+    doc.Strict = StrictSpec.None;
+    using (var strict = PdfDocument.Open(ctx, pdf, strict: StrictSpec.All))
+        Check(strict.Strict == StrictSpec.All);
+
     // pages and rendering
     using (PdfPage page = doc.LoadPage(0))
     {
@@ -115,6 +128,12 @@ using (var doc = PdfDocument.Open(ctx, pdf))
         Check(buf[(25 * 100 + 40) * 4 + 2] == 255 && buf[(25 * 100 + 40) * 4] == 0);
         Throws<ArgumentException>(() => page.Render(new byte[10], 100, 50, 400, [1, 0, 0, -1, 0, 0]));
         Throws<ArgumentException>(() => page.Render(buf, 100, 50, 400, [1, 0]));
+        // a bitmap of more pixels than MaxPixels is refused; at the limit it is drawn
+        Check(Throws<LeyendaException>(() => page.Render(300, options: new RenderOptions { MaxPixels = 300 * 200 - 1 }))?.Status == Status.Memory);
+        Check(page.Render(300, options: new RenderOptions { MaxPixels = 300 * 200 }).Width == 300);
+        // into caller memory, the library itself refuses it
+        Check(Throws<LeyendaException>(() => page.Render(buf, 100, 50, 400, [1, 0, 0, -1, -200, 60],
+                                                         options: new RenderOptions { MaxPixels = 100 * 50 - 1 }))?.Status == Status.Memory);
 
         // text
         using PdfText text = page.Text();
@@ -429,7 +448,7 @@ else
     Check(Throws<LeyendaException>(() => layers.SetVisible(2, true))?.Status == Status.Argument);
     using (PdfText text = page.Text())
         Check(text.ToString() == "Shown", text.ToString());  // hidden content has no text
-    RenderedImage img = page.Render(60, options: new RenderOptions { Layers = layers, ThinLines = true });
+    RenderedImage img = page.Render(60, options: new RenderOptions { Layers = layers, ThinLines = ThinLines.Coverage });
     Check(img.Height == 80);
 }
 // ---- looks
@@ -795,11 +814,79 @@ else
     Check(doc.Signatures() is { RevisionCount: 1, Signatures.Count: 0 });
 }
 
+// ---- signature containers: an ASiC-S container with a CAdES signature over its one data object
+{
+    byte[] asics = Convert.FromBase64String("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");
+    SignatureContainer c = SignatureContainer.Open(ctx, asics, "content.asics");
+    Check(c is { Kind: ContainerKind.Simple, MimeType: "application/vnd.etsi.asic-s+zip", Problems: "", MainObject: 0,
+                 Objects.Count: 1, Signatures.Count: 1, Manifests.Count: 0 });
+    Check(c.Objects[0] is { Name: "content.txt", MimeType: "text/plain", SignatureCount: 1 }, c.Objects[0].ToString());
+    Check(c.Objects[0].Data.SequenceEqual("LeyendaPDF signed content\n"u8.ToArray()));
+    ContainerSignature s = c.Signatures[0];
+    Check(s is { Name: "META-INF/signature.p7s", Format: ContainerSignatureFormat.Cades, Manifest: null,
+                 DigestAlgorithm: "SHA-256", Level: ContainerSignatureLevel.BaselineB, TimestampTime: null,
+                 Digest: CheckResult.Passed, Value: CheckResult.Passed, SigningCertificate: CheckResult.Passed,
+                 References: CheckResult.NotDone, Problems: "" }, s.ToString());
+    Check(s.CounterSignatureOf is null && s.Covers.SequenceEqual([0]) && s.Certificates.Count == 2 && s.SigningTime is not null && s.Signer.Length > 0);
+    Check(CertificateInfo.Read(s.Certificates[0]).TaxId == "12345678Z");
+    Check(Throws<LeyendaException>(() => SignatureContainer.Open(ctx, "PK"u8))?.Status == Status.Format);
+}
+
 // ---- signing in two steps: prepared, stored, resumed and written (a test signer whose key is not here)
 {
     byte[] leaf = Convert.FromBase64String("MIIESTCCAzGgAwIBAgIJAKGyw9Tl9gcYMA0GCSqGSIb3DQEBCwUAMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MB4XDTI2MTIyODAwNTMyNFoXDTI5MDkyMzAwNTMyNFowdzELMAkGA1UEBhMCRVMxGDAWBgNVBAUTD0lEQ0VTLTEyMzQ1Njc4WjEMMAoGA1UEKgwDQW5hMRcwFQYDVQQEDA5HYXJjw61hIFDDqXJlejEnMCUGA1UEAwweR2FyY8OtYSBQw6lyZXogQW5hIC0gMTIzNDU2NzhaMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETwcWcr2YDiKlBjJTjpHXTHQxi9Fh5b4ygWE+pqFKV9FHMKkjsCYCIjOpk1pbXavxKKOf55pXz1wK9DIi8aW6mqOCAdgwggHUMAkGA1UdEwQCMAAwDgYDVR0PAQH/BAQDAgbAMBMGA1UdJQQMMAoGCCsGAQUFBwMEMB0GA1UdDgQWBBRJkG/q19zzOxHRezHBP2UIubsITjAfBgNVHSMEGDAWgBQQfGlpyM89mgozn8A7g7Z/3v0q9zBwBgNVHREEaTBngRBhbmFAZXhhbXBsZS50ZXN0ggxleGFtcGxlLnRlc3SkKzApMRIwEAYDVQQFEwkxMjM0NTY3OFoxEzARBgNVBAMMCkFuYSBHYXJjaWGgGAYJKwYBBAGsZgEEoAsMCTEyMzQ1Njc4WjBhBggrBgEFBQcBAQRVMFMwJAYIKwYBBQUHMAGGGGh0dHA6Ly9vY3NwLmV4YW1wbGUudGVzdDArBggrBgEFBQcwAoYfaHR0cDovL2NhLmV4YW1wbGUudGVzdC9yb290LmNydDAxBgNVHR8EKjAoMCagJKAihiBodHRwOi8vY3JsLmV4YW1wbGUudGVzdC9yb290LmNybDAhBgNVHSAEGjAYMAkGBwQAi+xAAQIwCwYJKwYBBAGGjR8BMDcGCCsGAQUFBwEDBCswKTAIBgYEAI5GAQEwCAYGBACORgEEMBMGBgQAjkYBBjAJBgcEAI5GAQYBMA0GCSqGSIb3DQEBCwUAA4IBAQAMCK+ExNuqoui8BQrLSr3DdYWaiU0DSgg1Q+HoV7E41G1dR578ekeHzzcaEqUjM1cfxfZN4Ir4b5o+Ulkz4V/DNBd+W9MmfcD8miKBM4BDnyUR/eif+WDiwEuJ6W9BZiReKWJAPPZpEd/6gHoSOgv4gB73wi/WVtHflRZDXIa22QCUhRvdN0lzxli+PuDgd78marT8gsNohxdnvEkB+dm9xISs/pwj2FRTWTbhfjxuM17H+J7VmIqQXA7HEWolyAY4ESsRI+Jy3bH4mh04IGidf3P208MF/6QPp14I4a3zSUpsjm3I/5pEfgyHLH1kFk/15aRyF/zGP2JGzYKEf+BH");
     byte[] root = Convert.FromBase64String("MIIDQDCCAiigAwIBAgIBATANBgkqhkiG9w0BAQsFADBAMQswCQYDVQQGEwJFUzEVMBMGA1UECgwMTGV5ZW5kYSBUZXN0MRowGAYDVQQDDBFMZXllbmRhIFRlc3QgUm9vdDAeFw0yNjEyMjgwMDUzMDVaFw0zNjEyMjUwMDUzMDVaMEAxCzAJBgNVBAYTAkVTMRUwEwYDVQQKDAxMZXllbmRhIFRlc3QxGjAYBgNVBAMMEUxleWVuZGEgVGVzdCBSb290MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuTKOULBMAynw69CexqnLAW3pL/VMDViT3Zx0RlwvnAvK4+lVE1Ameo4u5Z0nWytnC+EHH66sI0hiKW3qI39Ym5tBG33GrLGNU/UspjW4Otl+hDe7h9IpV+NMTFA+WNk/PiEVqVyTNKtOdc41v4Qi2Ffu6XAG82Ra95B3sMxiU2kdZPHM3j+92Pw+pyXlcDmUsNbbA8g4omjLM8fvRJh02B8usuPEhaKWd1cPDqlHM8lKGr0f2kpOVVfmIMW9bclLEtBM/bUV+/OKURvLQzcaMgU0K+axN1rVT3GXBMnrYGTJKfJ4IZaXA88rS89WQlWXTeppuOnpCkexekbN9de/mwIDAQABo0UwQzASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUEHxpacjPPZoKM5/AO4O2f979KvcwDQYJKoZIhvcNAQELBQADggEBALLGqmXse38CtIC0XzY52BDjJqD8ng6KgDPednMyTKwpkffHaUW6C0/i8l9z0L0zclEyG5gEZExfbDzDjCaCMO37ugJ+50GOnZQhSCxruMRu/S2XZ6Yg9V3gXDtCdbRabTnqsz6KKyaediuuzEddK/KhPx9WFJ7kh1QVLmqS1UtWXCjOhdMJpa2l8JosgTS9NykpygcccYwqYTWPOCuagtuw+FzyrJyyy3p5rFiCkDWONiexidxURxqp6FXYesWhqQ7pE5fwQQuHskddmyMIyfVAV3U68pTgFV6Y7/nEmTovQkrpxUDI+g7dKFyNFNlygWkl+y7ZWrtKBzzt/dl+Xa4=");
     string path = Path.Combine(Path.GetTempPath(), $"leyenda-sign-{Guid.NewGuid():N}.pdf");
+    // a signature container made, signed in steps and time-stamped
+    {
+        SignatureContainer created = SignatureContainer.Create(ctx, ContainerKind.Extended,
+            [("document.pdf", "%PDF-1.7\n"u8.ToArray()), ("notes/read me.txt", "n"u8.ToArray())],
+            DateTimeOffset.FromUnixTimeSeconds(1798761600));
+        Check(created is { Kind: ContainerKind.Extended, Signatures.Count: 0, Objects.Count: 2 });
+        Check(created.Data.Length > 0 && created.Objects[1].Name == "notes/read me.txt");
+        Check(Throws<LeyendaException>(() => SignatureContainer.Create(ctx, ContainerKind.Simple,
+            [("a.txt", new byte[1]), ("b.txt", new byte[1])]))?.Status == Status.Argument);
+        Check(Throws<LeyendaException>(() => SignatureContainer.Create(ctx, ContainerKind.Extended,
+            [("META-INF/x.xml", new byte[1])]))?.Status == Status.Argument);
+        var options = new ContainerSigningOptions(leaf, SignatureKeyType.Ecdsa)
+        {
+            Chain = [root], Time = DateTimeOffset.FromUnixTimeSeconds(1798765200),
+            Commitment = CommitmentType.ProofOfApproval, Country = "ES", Locality = "Sevilla",
+        };
+        byte[] stored;
+        using (ContainerSigningSession s = created.PrepareSignature(ctx, options))
+        {
+            Check(s.Digest?.Length == 32 && s.DigestInfo is null && s.Signature is null && s.SignedAttributes is not null);
+            Check(Encoding.UTF8.GetString(s.Manifest!).Contains("URI=\"notes/read%20me.txt\""));
+            stored = s.Stored;
+        }
+        SignatureContainer signed;
+        using (ContainerSigningSession s = ContainerSigningSession.Load(stored))
+        {
+            s.SetSignature(Enumerable.Repeat((byte)0x42, 64).ToArray(), rawEcdsa: true);
+            Check(s.TimestampRequest is not null && s.Signature is not null);
+            Check(Throws<LeyendaException>(() => s.SetTimestamp("x"u8))?.Status == Status.Format);
+            signed = s.Write(ctx, created);
+        }
+        Check(signed.Signatures.Count == 1 && signed.Manifests.Count == 1);
+        ContainerSignature g = signed.Signatures[0];
+        Check(g is { Name: "META-INF/signature001.p7s", Digest: CheckResult.Passed, References: CheckResult.Passed,
+                     Level: ContainerSignatureLevel.BaselineB }, g.ToString());
+        Check(g.Covers.SequenceEqual([0, 1]) && signed.Manifests[0].References[0].Rootfile);
+        Check(SignatureContainer.Open(ctx, signed.Data).Signatures.Count == 1);
+        using (ValidationData v = signed.GetValidationData(ctx))
+        {
+            Check(v.Certificates.Count == 2 && v.Needs.Count > 0);
+            Check(Throws<LeyendaException>(() => signed.ApplyValidationData(ctx, v, 0))?.Status == Status.Argument);
+        }
+        using (ContainerSigningSession a = signed.PrepareTimestamp(ctx))
+        {
+            Check(a.SignedAttributes is null && a.TimestampRequest is not null);
+            Check(Encoding.UTF8.GetString(a.Manifest!).Contains("META-INF/signature001.p7s"));
+            Check(Throws<LeyendaException>(() => a.Write(ctx, signed))?.Status == Status.Argument);
+        }
+        Check(Throws<LeyendaException>(() => created.PrepareTimestamp(ctx))?.Status == Status.Argument);
+    }
     File.WriteAllBytes(path, BuildPdf());
     try
     {
@@ -1523,9 +1610,9 @@ else
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>",
         Strm("", "/F Do"),
     };
-    for (int k = 0; k < 30; ++k)
+    for (int k = 0; k < 70; ++k)  // past the form depth limit of 64
         objects.Add(Strm($"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F {6 + k} 0 R >> >>",
-                         k == 29 ? "0 0 1 1 re f" : "/F Do"));
+                         k == 69 ? "0 0 1 1 re f" : "/F Do"));
     Check(Inspect(Build(objects)).Dropped.HasFlag(DroppedContent.FormDepth));
 }
 

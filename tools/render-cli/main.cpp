@@ -3,9 +3,13 @@
 // leyenda-render: renders one page of a PDF to PNG and reports timings.
 //
 //   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
-//                          [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]
+//                          [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]
 //                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]
-//                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu]
+//                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]
+//                          [--strict all|none|knockout,defaults,type3,nesting,pointblend]
+//
+// A page whose bitmap would hold more than --max-pixels pixels (default 2^28, 1 GiB of RGBA; 0: no limit) is not
+// drawn: the tool says so and exits with status 1.
 #include <zlib.h>
 
 #include <algorithm>
@@ -85,10 +89,35 @@ bool writePng(const char* path, const uint32_t* px, int w, int h) {
 int usage() {
     fprintf(stderr,
             "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
-            "                     [--password P] [--fonts DIR] [--thin full|coverage] [--cmyk reference|naive|PROFILE.icc]\n"
+            "                     [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]\n"
             "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]\n"
-            "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n");
+            "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n"
+            "                     [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]\n"
+            "                     [--strict all|none|knockout,defaults,type3,nesting,pointblend]\n");
     return 2;
+}
+
+// --strict: all, none, or a comma-separated list of knockout, defaults, type3, nesting, pointblend.
+bool strictBits(const std::string& v, uint32_t& bits) {
+    bits = 0;
+    if (v == "none") return true;
+    if (v == "all") {
+        bits = leyenda::kStrictAll;
+        return true;
+    }
+    size_t at = 0;
+    while (at <= v.size()) {
+        const size_t e = std::min(v.find(',', at), v.size());
+        const std::string w = v.substr(at, e - at);
+        if (w == "knockout") bits |= leyenda::kStrictTextKnockout;
+        else if (w == "defaults") bits |= leyenda::kStrictDefaultColorSpaces;
+        else if (w == "type3") bits |= leyenda::kStrictType3RenderModes;
+        else if (w == "nesting") bits |= leyenda::kStrictDeepNesting;
+        else if (w == "pointblend") bits |= leyenda::kStrictPointBlend;
+        else return false;
+        at = e + 1;
+    }
+    return true;
 }
 
 }  // namespace
@@ -111,6 +140,7 @@ static int run(int argc, char** argv) {
     if (argc < 2) return usage();
     const char* file = argv[1];
     int page = 1, width = 1240, repeat = 1;
+    uint64_t maxPixels = uint64_t(1) << 28;
     double zoom = 0;
     const char* out = nullptr;
     std::string password, fontDir = LEYENDA_DEFAULT_FONT_DIR;
@@ -128,7 +158,9 @@ static int run(int argc, char** argv) {
         if (a == "--overprint") { overprint = true; continue; }
         if (a == "--system-fonts") { systemFonts = true; continue; }
         if (a == "--strict-jpx") { ropt.strictJpx = true; continue; }
+        if (a == "--no-fast-paths") { ropt.fastPaths = iopt.fastPaths = 0; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }
+        if (a == "--exact-overlaps") { ropt.exactOverlaps = true; continue; }
         if (a == "--no-glyph-cache") { ropt.glyphCache = nullptr; continue; }
         if (a == "--cold-glyph-cache") { coldGlyphs = true; continue; }
         if (a == "--glyphs" && i + 1 < argc) {
@@ -155,10 +187,16 @@ static int run(int argc, char** argv) {
         else if (a == "--threads") ropt.threads = std::clamp(atoi(v), 1, 256);
         else if (a == "--band") ropt.bandH = std::clamp(atoi(v), 4, 4096), ropt.bandPixels = 0;
         else if (a == "--repeat") repeat = std::clamp(atoi(v), 1, 1000);
+        else if (a == "--max-pixels") maxPixels = strtoull(v, nullptr, 10);
+        else if (a == "--fast-paths") ropt.fastPaths = iopt.fastPaths = uint32_t(strtoul(v, nullptr, 0));
+        else if (a == "--strict") {
+            if (!strictBits(v, iopt.strict)) return usage();
+            ropt.pointGroups = (iopt.strict & leyenda::kStrictPointBlend) != 0;
+        }
         else if (a == "--out") out = v;
         else if (a == "--password") password = v;
         else if (a == "--fonts") fontDir = v;
-        else if (a == "--thin") ropt.thinFull = std::string(v) != "coverage";
+        else if (a == "--thin") ropt.thinFull = std::string(v) != "coverage", ropt.thinDensity = std::string(v) == "balanced";
         else if (a == "--cmyk") {
             const std::string c = v;
             if (c == "naive") copt.cmyk = ColorOptions::Cmyk::Naive;
@@ -203,6 +241,11 @@ static int run(int argc, char** argv) {
     const double compactMs = msSince(t2);
 
     const Viewport vp = fitViewport(pd, pg.rotate, width, zoom);
+    if (maxPixels && uint64_t(vp.w) * uint64_t(vp.h) > maxPixels) {
+        std::fprintf(stderr, "error: page %d is %d x %d px at this size, over the limit of %llu px (--max-pixels)\n",
+                     page, vp.w, vp.h, (unsigned long long)maxPixels);
+        return 1;
+    }
     PageIndex index;
     auto ti = clk::now();
     buildIndex(pd, index);
@@ -221,11 +264,14 @@ static int run(int argc, char** argv) {
         printf("separations: %zu planes (%zu spots)  interpret %.1f ms\n", seps.planes.size(), pd.spots.size(), msSince(ts));
     }
     for (int r = 0; r < repeat; ++r) {
-        std::fill(px.begin(), px.end(), 0xffffffffu);
         if (coldGlyphs) glyphCache.clear();
         auto ts = clk::now();
-        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ropt, &st);
-        else rasterize(pd, vp, px.data(), ropt, &st, &index);
+        // White paper: painted by the bands as they draw (under separations, the colour under their inks), and
+        // timed with them.
+        RasterOptions ro = ropt;
+        ro.background = 0xffffffffu;
+        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ro, &st);
+        else rasterize(pd, vp, px.data(), ro, &st, &index);
         runs.push_back(msSince(ts));
         bins.push_back(st.binMs);
     }
@@ -239,8 +285,14 @@ static int run(int argc, char** argv) {
     printf("display list %.2f MB -> %.2f MB  paths %llu  glyphs %llu  images %llu  (%.1f MB decoded)\n",
            dlBytes.first / 1048576.0, dlBytes.second / 1048576.0, (unsigned long long)st.pathsDrawn,
            (unsigned long long)st.glyphsDrawn, (unsigned long long)st.imagesDrawn, images.bytes() / 1048576.0);
+    if (st.tinyShapes) printf("tiny shapes: %llu drawn at once\n", (unsigned long long)st.tinyShapes);
     printf("glyph cache: %llu found, %llu added\n", (unsigned long long)st.glyphHits,
            (unsigned long long)st.glyphMisses);
+    if (ropt.exactOverlaps)
+        printf("exact overlap cells: %llu with one pair; several pairs: %llu with 3 pieces, %llu with 4, %llu with 5, %llu with more\n",
+               (unsigned long long)st.exactCells[0], (unsigned long long)st.exactCells[1], (unsigned long long)st.exactCells[2],
+               (unsigned long long)st.exactCells[3], (unsigned long long)st.exactCells[4]);
+    if (ropt.exactOverlaps) printf("exact overlaps: %llu strokes kept the sum\n", (unsigned long long)st.exactSkipped);
     if (const uint32_t dropped = pd.dropped | st.dropped)
         fprintf(stderr, "warning: content left out at engine limits: %s\n", droppedNames(dropped).c_str());
     if (out && !writePng(out, px.data(), vp.w, vp.h)) { fprintf(stderr, "cannot write %s\n", out); return 1; }

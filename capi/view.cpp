@@ -3,6 +3,8 @@
 // Tiles for a scrolling, zooming viewer (lp_view_*), on the public API.
 #include <leyendapdf/leyendapdf.h>
 
+#include "internal.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -37,6 +39,10 @@ using leyenda::capi::fail;
 namespace {
 
 constexpr int kMinLevel = -40, kMaxLevel = 16;
+// Previews are shown several times enlarged (a 256 px page on a screen of 1000 or more): a line of width 0, the
+// thinnest a device draws, gets a quarter of a preview pixel, about one screen pixel, instead of a whole one that
+// the enlargement turns into a bar.
+constexpr float kPreviewHairline = 0.25f;
 constexpr size_t kMaxTilesPerClass = 2048;
 constexpr int kMaxCoverage = 4096;  // a level needing more tiles for the screen is never complete
 
@@ -294,7 +300,7 @@ uint64_t diskKey(lp_view* v, const Key& k, int fullW, int fullH) {
     h.add(v->paramsSalt);
     h.add(k.page);
     h.add(k.level);
-    if (k.level == LP_VIEW_PREVIEW) h.add(uint32_t(2));  // how previews are drawn: thin lines by coverage
+    if (k.level == LP_VIEW_PREVIEW) h.add(uint32_t(3));  // how previews are drawn: thin lines by coverage, hairlines
     h.add(k.tx);
     h.add(k.ty);
     h.add(fullW);
@@ -450,7 +456,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
         params = v->params;
         // A preview is shown enlarged: lines thinner than one of its pixels get their share of it, as on the
         // screen, instead of a whole pixel that the enlargement turns into a bar.
-        if (preview) params.thin_lines = 1;
+        if (preview) params.thin_lines = LP_THIN_LINES_COVERAGE;
         display = v->display;  // alive while this tile is drawn
         active = v->active;
         box = boxOf(v, key.page);
@@ -544,7 +550,7 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
             if (f == LP_BGRA8_PREMULTIPLIED || f == LP_BGRA8) std::swap(px4[0], px4[2]);
             for (size_t i = 0; i < tile->bytes; i += 4) std::memcpy(&tile->pixels[i], px4, 4);
         } else {
-            st = lp_page_render(slot->page, &params, &bm);
+            st = lpPageRender(slot->page, &params, &bm, preview ? kPreviewHairline : 0.f);
         }
     }
     const int64_t us = since(start);

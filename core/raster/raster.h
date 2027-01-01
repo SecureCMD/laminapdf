@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // CPU rasterizer for display lists: band-parallel, signed-area coverage.
 #pragma once
+#include "fastpath/fast_paths.h"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -45,18 +46,40 @@ struct RasterOptions {
     int threads = 1;
     int bandH = 64;  // rows per band: taller bands repeat less per-path work, shorter ones fit caches better
     int bandPixels = 65536;  // at most this many pixels per band (but at least 8 rows); 0: bandH rows always
-    float tolerance = 0.25f;  // curve flattening, device pixels
+    float tolerance = 0.1f;  // curve flattening, device pixels
     // Strokes thinner than 1 device px: true = 1 px fully opaque (default, as mainstream viewers draw them),
     // false = 1 px with width-proportional alpha.
     bool thinFull = true;
+    // With thinFull: where many thin strokes pack a region (hatches drawn line by line), they fade towards their
+    // own ink instead of merging into a solid area; isolated ones stay 1 px opaque.
+    bool thinDensity = false;
+    // Lines of width 0 ("the thinnest line the device can draw") in coverage mode: this many device pixels wide,
+    // drawn as thinner lines are when under one (0: one device pixel). For bitmaps shown enlarged, such as a
+    // viewer's page previews, where one of their pixels stands for several on the screen.
+    float hairline = 0.f;
     bool strictJpx = false;  // JPX images ignore their Decode array (ImageEntry::strictJpx)
+    uint32_t fastPaths = kFastAll;  // FastPath bits: which fast paths may draw what fits them (0: general path only)
     // Shapes meeting or repeated inside a pixel are combined by where each lies in it, so abutting shapes
     // leave no seam (false: each shape blended on its own by its coverage, a little faster).
     bool sharedEdges = true;
+    // Where pieces of one wide stroke (segments, joins, caps) overlap inside a pixel that none of them covers,
+    // the pixel gets the exact area of their union instead of the sum of their areas (off: the sum, clamped).
+    bool exactOverlaps = false;
+    // Groups composited with a nonlinear blend mode over detail finer than a pixel are blended point by point
+    // (strict profile, kStrictPointBlend). Off by default: they are blended from each pixel's mean colour, as
+    // other readers do.
+    bool pointGroups = false;
+    // Bytes the textures of a page's point-sampled groups may take (0: the default, 128 MB). When they would take
+    // more, the page decides before its bands which of them are made (Band::pointThreshold).
+    size_t pointBytes = 0;
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;
     int stride = 0;  // pixels per row of the output (0: the viewport width)
+    // With its alpha byte set, the colour (as stored) each band paints its rows with before it draws into them:
+    // the backdrop painted by the threads that draw, a band at a time, instead of all of it beforehand. 0: the
+    // output's pixels are the backdrop as they are.
+    uint32_t background = 0;
     // Checked before each band and each image decode: once set, the call returns early, leaving the output
     // partly drawn, and reports it in RasterStats::cancelled.
     const std::atomic<bool>* cancel = nullptr;
@@ -73,7 +96,17 @@ struct RasterStats {
     double binMs = 0, rasterMs = 0;
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, clipsReplayed = 0, glyphsDrawn = 0, imagesDrawn = 0;
     uint64_t glyphHits = 0, glyphMisses = 0;  // glyphs found in / added to the glyph cache
+    uint64_t tinyShapes = 0;  // paths drawn by the fast path for clouds of tiny shapes (per band)
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
+    uint64_t rowsDeferred = 0;  // fast path for clip chains: band rows a fill left pending
+    uint64_t ringRows = 0;  // fast path for chains of star-shaped clips: band rows copied from the settled page
+    uint64_t needleFills = 0;  // fills drawn by the fast path for needles (kFastCrossingPath; per band)
+    uint64_t fastPointGroups = 0;  // point-sampled groups (per band) drawn by fast path kFastPointQuadrature
+    // RasterOptions::exactOverlaps: pixels given the union of the stroke pieces in them. [0]: one overlapping pair
+    // of pieces; then several pairs, by the number of pieces partly covering the pixel: 3, 4, 5, more (the last
+    // measured on sample lines, the others exact)
+    uint64_t exactCells[5] = {};
+    uint64_t exactSkipped = 0;  // strokes (per band) with too many overlaps to resolve: they keep the sum
     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
     uint32_t problems = 0;  // Problem bits for damage found while rasterizing (images that cannot be decoded)
     bool cancelled = false;

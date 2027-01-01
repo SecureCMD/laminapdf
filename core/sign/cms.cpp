@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: MIT
 #include "sign/cms.h"
 
+#include <algorithm>
+
+#include "sign/pubkey.h"
+
 namespace leyenda::cms {
 
 using der::Bytes;
@@ -240,6 +244,113 @@ bool parseSignedData(const uint8_t* p, size_t n, SignedData& out) {
 
 // ---- writing ------------------------------------------------------------------------------------------
 
+SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const uint8_t* content, size_t n) {
+    if (!content && sd.content) {
+        content = sd.content->data();
+        n = sd.content->size();
+    }
+    if (!content) return checkSigner(sd, s, ContentDigest());
+    return checkSigner(sd, s, [content, n](crypto::Hash::Algorithm a) { return digest(a, content, n); });
+}
+
+namespace {
+SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf, bool counter);
+}  // namespace
+
+SignerCheck checkSigner(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf) {
+    return check(sd, s, digestOf, false);
+}
+
+SignerCheck checkCounterSigner(const SignedData& sd, const SignerInfo& s, const SignerInfo& parent) {
+    const Bytes& value = parent.signature;
+    return check(sd, s, [&value](crypto::Hash::Algorithm a) { return digest(a, value.data(), value.size()); }, true);
+}
+
+bool parseSignerInfo(const uint8_t* p, size_t n, SignerInfo& out) {
+    Tlv t;
+    out = SignerInfo();
+    return der::read(p, p + n, t) && t.tag == der::kSequence && readSignerInfo(t, out);
+}
+
+namespace {
+
+SignerCheck check(const SignedData& sd, const SignerInfo& s, const ContentDigest& digestOf, bool counter) {
+    SignerCheck c;
+    auto note = [&c](const char* what) {
+        if (!c.problem.empty()) c.problem += "; ";
+        c.problem += what;
+    };
+    const bool content = bool(digestOf);
+    const auto alg = hashOf(s.digestAlgorithm.oid);
+    if (!alg) {
+        note("digest algorithm not supported");
+        return c;
+    }
+    Bytes signedDigest;
+    if (s.hasSignedAttrs) {
+        const Bytes md = s.messageDigest();
+        if (md.empty()) {
+            c.digest = Verdict::Failed;
+            note("no message-digest attribute");
+        } else if (!content) {
+            note("the signed content is missing");
+        } else if (md != digestOf(*alg)) {
+            c.digest = Verdict::Failed;
+            note("the message digest does not match the signed content");
+        } else {
+            c.digest = Verdict::Passed;
+        }
+        if (counter && s.signedAttr(oid::kContentType)) {
+            c.digest = Verdict::Failed;
+            note("a counter-signature has a content-type attribute");
+        } else if (!counter && c.digest == Verdict::Passed && s.contentType() != sd.contentType) {
+            c.digest = Verdict::Failed;
+            note("the content-type attribute differs from the content type");
+        }
+        signedDigest = digest(*alg, s.signedAttrsDer.data(), s.signedAttrsDer.size());
+    } else if (content) {
+        signedDigest = digestOf(*alg);  // the value signs the content's digest itself
+    } else {
+        note("the signed content is missing");
+    }
+    const auto cert = sd.signerCertificate(s);
+    if (!cert) {
+        note("the signer's certificate is not in the signature");
+        return c;
+    }
+    const auto named = pubkey::namedDigest(s.signatureAlgorithm);
+    if (named && *named != *alg) {
+        c.value = Verdict::Failed;
+        note("the signature algorithm names another digest than the digest algorithm");
+    } else if (!signedDigest.empty()) {
+        const pubkey::Result v = pubkey::verify(cert->keyAlgorithm, cert->publicKey, s.signatureAlgorithm, *alg,
+                                                signedDigest.data(), signedDigest.size(), s.signature.data(),
+                                                s.signature.size());
+        if (v == pubkey::Result::Unsupported) {
+            note("signature algorithm or key not supported");
+        } else if (v == pubkey::Result::Valid) {
+            c.value = Verdict::Passed;
+            if (!s.hasSignedAttrs) c.digest = Verdict::Passed;
+        } else {
+            c.value = Verdict::Failed;
+            note("the signature value does not verify with the signer's certificate");
+        }
+    }
+    crypto::Hash::Algorithm ha;
+    Bytes h;
+    if (s.signingCertificateHash(ha, h)) {
+        if (h == digest(ha, cert->encoding.data(), cert->encoding.size())) {
+            c.signingCertificate = Verdict::Passed;
+        } else {
+            c.signingCertificate = Verdict::Failed;
+            note("the signing-certificate attribute names another certificate");
+        }
+    }
+    return c;
+}
+
+}  // namespace
+
 Bytes signedAttributes(const SignedAttributesInput& in) {
     auto cert = x509::parseCertificate(in.signerCertificate.data(), in.signerCertificate.size());
     der::Writer w;
@@ -283,6 +394,43 @@ Bytes signedAttributes(const SignedAttributesInput& in) {
         w.end(id);
         w.end(certs);
         w.end(scv2);
+        w.end(s);
+        w.end(a);
+    }
+    if (in.signingTime) {  // signing-time
+        const size_t a = w.begin(der::kSequence);
+        w.oid(oid::kSigningTime);
+        const size_t s = w.begin(der::kSet);
+        w.time(*in.signingTime);
+        w.end(s);
+        w.end(a);
+    }
+    if (!in.commitmentType.empty()) {  // commitment-type-indication
+        const size_t a = w.begin(der::kSequence);
+        w.oid(oid::kCommitmentType);
+        const size_t s = w.begin(der::kSet);
+        const size_t cti = w.begin(der::kSequence);
+        w.oid(in.commitmentType);
+        w.end(cti);
+        w.end(s);
+        w.end(a);
+    }
+    if (!in.signerCountry.empty() || !in.signerLocality.empty()) {  // signer-location, explicit tags
+        const size_t a = w.begin(der::kSequence);
+        w.oid(oid::kSignerLocation);
+        const size_t s = w.begin(der::kSet);
+        const size_t sl = w.begin(der::kSequence);
+        if (!in.signerCountry.empty()) {
+            const size_t c = w.begin(der::context(0, true));
+            w.utf8(in.signerCountry);
+            w.end(c);
+        }
+        if (!in.signerLocality.empty()) {
+            const size_t l = w.begin(der::context(1, true));
+            w.utf8(in.signerLocality);
+            w.end(l);
+        }
+        w.end(sl);
         w.end(s);
         w.end(a);
     }
@@ -454,6 +602,186 @@ Bytes addUnsignedAttribute(const uint8_t* p, size_t n, const Attribute& attr) {
     w.end(mex);
     w.end(mci);
     return w.take();
+}
+
+Bytes addValidationData(const uint8_t* p, size_t n, const std::vector<Bytes>& certificates,
+                        const std::vector<Bytes>& crls, const std::vector<Bytes>& ocspResponses) {
+    Tlv ci;
+    if (!der::read(p, p + n, ci) || ci.tag != der::kSequence) return {};
+    const auto top = der::children(ci);
+    std::string type;
+    if (top.size() < 2 || !der::toOid(top[0], type) || type != oid::kSignedData || top[1].tag != der::context(0, true))
+        return {};
+    Tlv sdt;
+    if (!der::read(top[1].v, top[1].ve, sdt) || sdt.tag != der::kSequence) return {};
+    const auto f = der::children(sdt);
+    if (f.size() < 4 || f.back().tag != der::kSet) return {};
+    std::vector<Bytes> certs, revs;
+    for (const Tlv& k : f) {
+        if (k.tag == der::context(0, true))
+            for (const Tlv& c : der::children(k)) certs.push_back(c.encodingBytes());
+        else if (k.tag == der::context(1, true))
+            for (const Tlv& c : der::children(k)) revs.push_back(c.encodingBytes());
+    }
+    auto addUnique = [](std::vector<Bytes>& to, const Bytes& b) {
+        if (!b.empty() && std::find(to.begin(), to.end(), b) == to.end()) to.push_back(b);
+    };
+    for (const Bytes& c : certificates) addUnique(certs, c);
+    for (const Bytes& c : crls) addUnique(revs, c);
+    bool other = false;
+    for (const Bytes& o : ocspResponses) {
+        der::Writer ow;
+        const size_t m = ow.begin(der::context(1, true));  // OtherRevocationInfoFormat
+        ow.oid(oid::kOcspResponseInfo);
+        ow.raw(o);
+        ow.end(m);
+        addUnique(revs, ow.take());
+        other = true;
+    }
+    for (const Bytes& r : revs) other |= !r.empty() && r[0] == der::context(1, true);
+
+    der::Writer w;
+    const size_t mci = w.begin(der::kSequence);
+    w.raw(top[0].encoding());
+    const size_t mex = w.begin(der::context(0, true));
+    const size_t msd = w.begin(der::kSequence);
+    int64_t version = 1;
+    if (!der::toInt(f[0], version)) return {};
+    if (other && version < 5) w.integer(5);  // RFC 5652 5.1: other revocation information formats
+    else w.raw(f[0].encoding());
+    w.raw(f[1].encoding());
+    w.raw(f[2].encoding());
+    if (!certs.empty()) {
+        const size_t m = w.begin(der::context(0, true));
+        for (const Bytes& c : certs) w.raw(c);  // those it had in their order, then the new ones
+        w.end(m);
+    }
+    if (!revs.empty()) {
+        const size_t m = w.begin(der::context(1, true));
+        for (const Bytes& r : revs) w.raw(r);
+        w.end(m);
+    }
+    w.raw(f.back().encoding());
+    w.end(msd);
+    w.end(mex);
+    w.end(mci);
+    return w.take();
+}
+
+// ---- archive-time-stamp-v3 ----------------------------------------------------------------------------
+
+namespace {
+
+// The parts of a ContentInfo with SignedData that the archive-time-stamp-v3 input names.
+struct RawSignedData {
+    Tlv contentType;  // encapContentInfo.eContentType
+    std::vector<Tlv> certificates, crls, signers;
+};
+
+bool rawSignedData(const uint8_t* p, size_t n, RawSignedData& out) {
+    Tlv ci;
+    if (!der::read(p, p + n, ci) || ci.tag != der::kSequence) return false;
+    const auto top = der::children(ci);
+    std::string type;
+    if (top.size() < 2 || !der::toOid(top[0], type) || type != oid::kSignedData || top[1].tag != der::context(0, true))
+        return false;
+    Tlv sdt;
+    if (!der::read(top[1].v, top[1].ve, sdt) || sdt.tag != der::kSequence) return false;
+    const auto f = der::children(sdt);
+    if (f.size() < 4 || f[2].tag != der::kSequence || f.back().tag != der::kSet) return false;
+    const auto eci = der::children(f[2]);
+    if (eci.empty() || eci[0].tag != der::kOid) return false;
+    out.contentType = eci[0];
+    for (size_t i = 3; i + 1 < f.size(); ++i) {
+        if (f[i].tag == der::context(0, true)) out.certificates = der::children(f[i]);
+        else if (f[i].tag == der::context(1, true)) out.crls = der::children(f[i]);
+    }
+    out.signers = der::children(f.back());
+    return true;
+}
+
+Bytes hashBytes(crypto::Hash::Algorithm a, std::string_view s) {
+    return digest(a, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+}  // namespace
+
+bool atsHashes(const uint8_t* p, size_t n, size_t signer, crypto::Hash::Algorithm a, AtsHashes& out) {
+    out = AtsHashes();
+    RawSignedData sd;
+    if (!rawSignedData(p, n, sd) || signer >= sd.signers.size()) return false;
+    for (const Tlv& c : sd.certificates) out.certificates.push_back(hashBytes(a, c.encoding()));
+    for (const Tlv& c : sd.crls) out.crls.push_back(hashBytes(a, c.encoding()));
+    for (const Tlv& k : der::children(sd.signers[signer])) {
+        if (k.tag != der::context(1, true)) continue;
+        for (const Tlv& attr : der::children(k)) {
+            const auto af = der::children(attr);
+            if (af.size() != 2 || af[0].tag != der::kOid || af[1].tag != der::kSet) return false;
+            for (const Tlv& v : der::children(af[1])) {
+                std::string both(af[0].encoding());
+                both += v.encoding();
+                out.unsignedAttrValues.push_back(hashBytes(a, both));
+            }
+        }
+    }
+    return true;
+}
+
+Bytes atsHashIndexV3(const AtsHashes& h, crypto::Hash::Algorithm a) {
+    der::Writer w;
+    const size_t m = w.begin(der::kSequence);
+    if (a != crypto::Hash::Sha256) {  // DEFAULT {algorithm id-sha256}
+        const size_t ma = w.begin(der::kSequence);
+        w.oid(hashOid(a));
+        w.end(ma);
+    }
+    for (const auto* list : {&h.certificates, &h.crls, &h.unsignedAttrValues}) {
+        const size_t ml = w.begin(der::kSequence);
+        for (const Bytes& b : *list) w.octets(b.data(), b.size());
+        w.end(ml);
+    }
+    w.end(m);
+    return w.take();
+}
+
+bool parseAtsHashIndexV3(const uint8_t* p, size_t n, crypto::Hash::Algorithm& a, AtsHashes& out) {
+    out = AtsHashes();
+    a = crypto::Hash::Sha256;
+    Tlv t;
+    if (!der::read(p, p + n, t) || t.tag != der::kSequence) return false;
+    auto f = der::children(t);
+    if (f.size() == 4) {
+        const auto alg = der::children(f[0]);
+        std::string o;
+        if (alg.empty() || !der::toOid(alg[0], o)) return false;
+        const auto h = cms::hashOf(o);
+        if (!h) return false;
+        a = *h;
+        f.erase(f.begin());
+    }
+    if (f.size() != 3) return false;
+    std::vector<Bytes>* lists[] = {&out.certificates, &out.crls, &out.unsignedAttrValues};
+    for (size_t i = 0; i < 3; ++i) {
+        if (f[i].tag != der::kSequence) return false;
+        for (const Tlv& o : der::children(f[i])) {
+            std::string_view b;
+            if (!der::toOctets(o, b)) return false;
+            lists[i]->emplace_back(b.begin(), b.end());
+        }
+    }
+    return true;
+}
+
+Bytes atsV3Imprint(const uint8_t* p, size_t n, size_t signer, crypto::Hash::Algorithm a, const Bytes& contentDigest,
+                   const Bytes& hashIndex) {
+    RawSignedData sd;
+    if (!rawSignedData(p, n, sd) || signer >= sd.signers.size()) return {};
+    std::string input(sd.contentType.encoding());
+    input.append(reinterpret_cast<const char*>(contentDigest.data()), contentDigest.size());
+    for (const Tlv& k : der::children(sd.signers[signer]))
+        if (k.tag != der::context(1, true)) input += k.encoding();
+    input.append(reinterpret_cast<const char*>(hashIndex.data()), hashIndex.size());
+    return hashBytes(a, input);
 }
 
 }  // namespace leyenda::cms

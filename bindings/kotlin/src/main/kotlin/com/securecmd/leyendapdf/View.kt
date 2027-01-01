@@ -286,7 +286,7 @@ class View private constructor(handle: Long) : NativeObject(handle, "View") {
         try {
             call { h ->
                 withDisplay(options.display) { d ->  // the view keeps its own reference
-                    Native.viewSetRender(h, options.background, options.thinLines, options.lookValues(), l, d)
+                    Native.viewSetRender(h, options.background, options.thinLines.code, options.lookValues(), l, d)
                 }
                 if (layers != null && layersUsed.none { it === layers }) {
                     layersUsed += layers

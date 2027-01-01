@@ -8,7 +8,9 @@ add_executable(leyenda_tests
   test_document.cpp
   test_codecs.cpp
   test_function.cpp
+  test_fast_calculator.cpp
   test_render.cpp
+  test_fidelity.cpp
   test_c_api.cpp test_view.cpp
   test_repair.cpp
   test_text.cpp
@@ -23,13 +25,32 @@ add_executable(leyenda_tests
   test_scan.cpp
   test_sign.cpp
   test_signing.cpp
+  test_asic.cpp
+  test_asic_sign.cpp
   test_certinfo.cpp
-  test_subset.cpp)
+  test_subset.cpp
+  test_color_profiles.cpp)
 target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf Leyenda::turbojpeg)
 target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR_BUILT="${LEYENDA_SUBSTITUTE_FONT_DIR}"
   LEYENDA_TEST_TMP_DIR_BUILT="${CMAKE_CURRENT_BINARY_DIR}")
+if(NOT LEYENDA_PATTERN_AREA_AVERAGE)
+  target_compile_definitions(leyenda_tests PRIVATE LEYENDA_PATTERN_MEAN_TONE=1)
+endif()
 leyenda_warnings(leyenda_tests)
-add_test(NAME leyenda_tests COMMAND leyenda_tests)
+# LEYENDA_TEST_SHARDS > 1: the suite as that many tests, each a share of the cases with its own scratch
+# directory, for ctest -j.
+set(LEYENDA_TEST_SHARDS 1 CACHE STRING "Processes the unit test suite is split into for ctest")
+if(LEYENDA_TEST_SHARDS GREATER 1)
+  math(EXPR _last "${LEYENDA_TEST_SHARDS} - 1")
+  foreach(_i RANGE ${_last})
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/shard-${_i}")
+    add_test(NAME leyenda_tests_${_i} COMMAND leyenda_tests)
+    set_tests_properties(leyenda_tests_${_i} PROPERTIES ENVIRONMENT
+      "LEYENDA_TEST_SHARD=${_i}/${LEYENDA_TEST_SHARDS};LEYENDA_TEST_TMP_DIR=${CMAKE_CURRENT_BINARY_DIR}/shard-${_i}")
+  endforeach()
+else()
+  add_test(NAME leyenda_tests COMMAND leyenda_tests)
+endif()
 
 # The C API compiled as C99, as an application written in C would use it.
 add_executable(leyenda_c_api_test c_api/c_api_test.c)

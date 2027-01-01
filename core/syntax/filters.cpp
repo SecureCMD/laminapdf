@@ -9,10 +9,14 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 #include "syntax/lexer.h"
@@ -128,6 +132,31 @@ bool inflateStreaming(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bo
 
 }  // namespace
 
+size_t zlibStreamLength(const uint8_t* in, size_t n, size_t limit, bool* cut) {
+    if (cut) *cut = false;
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) return 0;
+    uint8_t sink[1 << 15];
+    size_t made = 0;
+    int ret = Z_OK;
+    while (ret == Z_OK && made <= limit) {
+        if (zs.avail_in == 0) {
+            const size_t used = size_t(zs.next_in ? zs.next_in - in : 0);
+            if (used >= n) break;
+            zs.next_in = const_cast<Bytef*>(in + used);
+            zs.avail_in = uInt(std::min<size_t>(n - used, UINT_MAX));
+        }
+        zs.next_out = sink;
+        zs.avail_out = sizeof sink;
+        ret = inflate(&zs, Z_NO_FLUSH);
+        made += sizeof sink - zs.avail_out;
+    }
+    const size_t len = ret == Z_STREAM_END ? size_t(zs.next_in - in) : 0;
+    if (cut) *cut = ret == Z_OK && made <= limit;
+    inflateEnd(&zs);
+    return len;
+}
+
 bool flateDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, bool* damaged, size_t limit) {
     if (inflateWhole(in, n, out, limit)) return true;
     return inflateStreaming(in, n, out, damaged, limit);
@@ -228,11 +257,15 @@ void lzwDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out, int early
 }
 
 void asciiHexDecode(const uint8_t* in, size_t n, std::vector<uint8_t>& out) {
+    // White space is skipped; any other character that is not a hex digit ends the data, as '>' does (7.4.2).
     int hi = -1;
     for (size_t i = 0; i < n; ++i) {
         if (in[i] == '>') break;
         int v = hexValue(char(in[i]));
-        if (v < 0) continue;
+        if (v < 0) {
+            if (isWs(in[i])) continue;
+            break;
+        }
         if (hi < 0) {
             hi = v;
         } else {
@@ -362,6 +395,111 @@ void unpredictRow(int type, uint8_t* row, const uint8_t* prev, size_t rowBytes, 
 void unpredictPngRow(uint8_t* row, uint8_t* prev, size_t rowBytes, size_t bpp) {
     unpredictRow(row[0], row + 1, prev, rowBytes, bpp);
     memcpy(prev, row + 1, rowBytes);
+}
+
+void unpredictPngRowFrom(uint8_t* row, const uint8_t* above, size_t rowBytes, size_t bpp) {
+    unpredictRow(row[0], row + 1, above, rowBytes, bpp);
+}
+
+struct PngRows::Pool {
+    std::mutex mu;
+    std::condition_variable cv, doneCv;
+    std::vector<std::thread> th;
+    std::vector<std::pair<size_t, size_t>> jobs;  // row ranges, each starting a stretch
+    std::atomic<size_t> next{0};
+    size_t done = 0;
+    int busy = 0;  // helpers inside a batch: the next one is not set up before they leave it
+    uint64_t gen = 0;
+    bool stop = false;
+    uint8_t* rows = nullptr;
+    const uint8_t* prev = nullptr;
+};
+
+PngRows::PngRows(size_t rowBytes, size_t bpp, int threads)
+    : rowBytes_(rowBytes), bpp_(bpp), threads_(threads > 0 ? threads : int(std::min(std::thread::hardware_concurrency(), 8u))),
+      zero_(rowBytes, 0) {}
+
+PngRows::~PngRows() {
+    if (!pool_) return;
+    {
+        std::lock_guard<std::mutex> lk(pool_->mu);
+        pool_->stop = true;
+    }
+    pool_->cv.notify_all();
+    for (auto& t : pool_->th) t.join();
+}
+
+// Rows a .. b - 1, a starting a stretch: its row above is 'prev' when a is the batch's first row.
+void PngRows::rowsOf(uint8_t* rows, size_t a, size_t b, const uint8_t* prev) {
+    const size_t unit = rowBytes_ + 1;
+    for (size_t r = a; r < b; ++r) {
+        uint8_t* row = rows + r * unit;
+        const uint8_t* above = r == 0 ? prev : pngRowStandsAlone(row[0]) ? zero_.data() : row - unit + 1;
+        unpredictRow(row[0], row + 1, above, rowBytes_, bpp_);
+    }
+}
+
+void PngRows::run(uint8_t* rows, size_t count, uint8_t* prev) {
+    if (count == 0) return;
+    const size_t unit = rowBytes_ + 1;
+    // Stretches, grouped into jobs of about count / (4 * threads) rows each.
+    std::vector<std::pair<size_t, size_t>> jobs;
+    if (threads_ > 1 && count * unit >= (size_t(1) << 20)) {
+        const size_t want = std::max<size_t>(1, count / (size_t(threads_) * 4));
+        size_t a = 0;
+        for (size_t r = 1; r < count; ++r)
+            if (r - a >= want && pngRowStandsAlone(rows[r * unit])) {
+                jobs.emplace_back(a, r);
+                a = r;
+            }
+        jobs.emplace_back(a, count);
+    }
+    if (jobs.size() < 2) {
+        rowsOf(rows, 0, count, prev);
+    } else {
+        if (!pool_) {
+            pool_ = std::make_unique<Pool>();
+            Pool* P = pool_.get();
+            for (int t = 1; t < threads_; ++t)
+                P->th.emplace_back([this, P] {
+                    uint64_t seen = 0;
+                    std::unique_lock<std::mutex> lk(P->mu);
+                    for (;;) {
+                        P->cv.wait(lk, [&] { return P->stop || P->gen != seen; });
+                        if (P->stop) return;
+                        seen = P->gen;
+                        ++P->busy;
+                        lk.unlock();
+                        size_t did = 0;
+                        for (size_t j; (j = P->next.fetch_add(1)) < P->jobs.size(); ++did)
+                            rowsOf(P->rows, P->jobs[j].first, P->jobs[j].second, P->prev);
+                        lk.lock();
+                        P->done += did;
+                        --P->busy;
+                        P->doneCv.notify_all();
+                    }
+                });
+        }
+        Pool* P = pool_.get();
+        {
+            std::unique_lock<std::mutex> lk(P->mu);
+            P->doneCv.wait(lk, [&] { return P->busy == 0; });
+            P->jobs = std::move(jobs);
+            P->rows = rows;
+            P->prev = prev;
+            P->next = 0;
+            P->done = 0;
+            ++P->gen;
+        }
+        P->cv.notify_all();
+        size_t did = 0;
+        for (size_t j; (j = P->next.fetch_add(1)) < P->jobs.size(); ++did)
+            rowsOf(rows, P->jobs[j].first, P->jobs[j].second, prev);
+        std::unique_lock<std::mutex> lk(P->mu);
+        P->done += did;
+        P->doneCv.wait(lk, [&] { return P->done == P->jobs.size(); });
+    }
+    memcpy(prev, rows + (count - 1) * unit + 1, rowBytes_);
 }
 
 size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorParams& pp,

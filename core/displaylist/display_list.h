@@ -49,10 +49,12 @@ enum : uint8_t {
     kStroke = 4,
     kClipEvenOdd = 8,
     kPatternFill = 16,
+    kClipOpposite = 16,  // ClipPush: a clip whose pieces wind both ways side by side (fillWindsBothWays)
     kGroup = 32,     // Instance: transparency group (Cmd::paint = 1 + index into PageDL::groups, 0 = none)
     kSoftMask = 32,  // ClipPush: soft mask (Cmd::paint = index into PageDL::softMasks; no geometry)
     kStencil = 64,  // Image: ImageMask painted with the fill paint
     kClipJoin = 64,  // ClipPush: removed together with the clip below it (no q between them)
+    kOpposite = 64,  // Path: a fill whose pieces wind both ways side by side (fillWindsBothWays)
     kChunked = 128,  // Path/Clip (compact): geometry split into subpath groups with bboxes
     kOneBaseline = 128,  // Glyphs: every glyph on one baseline; positions stored as [y, x0, x1, ...]
 };
@@ -94,15 +96,16 @@ struct Shading {
     // space -> shading space). A sampled grid would blur detail the function has at any zoom.
     struct Func {
         virtual ~Func() = default;
-        virtual uint32_t color(const float* in) const = 0;  // opaque ABGR; thread-safe
+        // Points in double: a float would move them, and iterated functions answer differently a float ulp away.
+        virtual uint32_t color(const double* in) const = 0;  // opaque ABGR; thread-safe
         // n points (x, y pairs) at once: lets the function work on several in lockstep.
-        virtual void colors(const float* in, int n, uint32_t* out) const {
+        virtual void colors(const double* in, int n, uint32_t* out) const {
             for (int i = 0; i < n; ++i) out[i] = color(in + 2 * i);
         }
         // Rough work per point, in instructions.
         virtual double cost() const { return 1; }
         // colors() computed on the GPU, with exactly the same result; false when it cannot (out unspecified).
-        virtual bool colorsAccel(const float* in, int n, uint32_t* out) const { return false; }
+        virtual bool colorsAccel(const double* in, int n, uint32_t* out) const { return false; }
         // The function on a kGrid x kGrid grid over the domain, made on first use: each cell the mean of
         // K x K points in it, as a pixel covering the cell shows it (K up to kGridSub, as the function's cost
         // allows). Used where the whole domain covers no more pixels than that; one point per cell would
@@ -114,14 +117,14 @@ struct Shading {
                 while (K > 1 && double(G) * G * K * K * cost() > kGridWork) K /= 2;
                 const int N = G * K;
                 std::vector<uint32_t> row(size_t(N) * K);
-                std::vector<float> at2(size_t(2) * N * K);
+                std::vector<double> at2(size_t(2) * N * K);
                 grid_.resize(size_t(G) * G);
                 for (int y = 0; y < G; ++y) {
                     for (int sy = 0; sy < K; ++sy)
                         for (int x = 0; x < N; ++x) {
                             const size_t i = size_t(2) * (size_t(sy) * N + x);
-                            at2[i] = float(dom[0] + (dom[1] - dom[0]) * (x + 0.5) / N);
-                            at2[i + 1] = float(dom[2] + (dom[3] - dom[2]) * (y * K + sy + 0.5) / N);
+                            at2[i] = dom[0] + (dom[1] - dom[0]) * (x + 0.5) / N;
+                            at2[i + 1] = dom[2] + (dom[3] - dom[2]) * (y * K + sy + 0.5) / N;
                         }
                     colors(at2.data(), N * K, row.data());
                     for (int x = 0; x < G; ++x) {
@@ -434,8 +437,12 @@ enum Problem : uint32_t {
 
 struct Stats {
     uint64_t paths = 0, segments = 0, curves = 0, clips = 0, glyphs = 0, images = 0, inlineImages = 0;
+    uint64_t maskClips = 0;  // clips above a soft mask taken from the segments that pushed them (kFastMaskClips)
+    uint64_t scanRuns = 0;   // operators the page thread scanned in runs (kFastScanRuns)
+    uint64_t fillRuns = 0;   // polygons filled in runs by the segments' threads (kFastScanRuns)
     uint64_t instances = 0, forms = 0, shadings = 0, ops = 0, qOps = 0, annots = 0;
     uint64_t contentBytes = 0;
+    uint64_t tinyShapes = 0;    // paths read by the fast path for clouds of tiny shapes
     uint64_t dedupPaths = 0;    // paths sharing an identical compact encoding
     uint64_t chunkedPaths = 0;  // paths split into subpath groups
     double decodeMs = 0;
@@ -443,6 +450,9 @@ struct Stats {
 
 struct PageDL {
     std::vector<DL> dls;  // dls[0] = page; others = form sub-lists
+    // Commands of dls[0] from this one on draw annotation appearances: they go over the page once it is on
+    // its paper, as mature readers draw them.
+    uint32_t annotFrom = UINT32_MAX;
     DL::Vec<Paint> paints;  // one per distinct paint: may number millions
     std::vector<DashPattern> dashes;        // indexed by Paint::dash - 1
     // Indexed by Paint::pen - 1: the linear part of the transform a line was stroked under, divided by its
@@ -572,6 +582,10 @@ struct PathData {
     const float* pts;
 };
 PathData decodePath(const DL& d, const Cmd& c, PathScratch& s);
+// Whether pieces of a fill wind both ways side by side: subpaths of opposite orientations whose boxes touch or
+// overlap, neither inside a box of the other orientation (a hole inside an outline, or an outline inside a hole,
+// is not such a piece). Past a bound on the box pairs compared, assumed so.
+bool fillWindsBothWays(const uint8_t* verbs, uint32_t nv, const float* pts);
 void decodePathInto(const DL& d, const Cmd& c, uint8_t* verbsOut, float* ptsOut);  // c.b verbs, 2*c.c floats
 // Chunked paths: only the subpath groups whose device bbox (via M, grown by pad) meets view[x0,y0,x1,y1].
 // Subpaths outside a band contribute nothing to it, for fills and strokes alike.
@@ -596,7 +610,7 @@ struct CompactPiece {
     DL::Vec<Cmd> cmds;
 };
 bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy);
-bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out);
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out, bool shortPaths = false);
 bool appendPiece(DL& d, CompactPiece& p);
 
 }  // namespace leyenda

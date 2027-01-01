@@ -201,8 +201,8 @@ bool CMap::parse(const uint8_t* p, size_t n) {
         }
         if (mode == MCidChar || mode == MNotdefChar) {
             Tok v = lx.next();
-            if (t.k == Tok::Hex && v.k == Tok::Num && v.n >= 0 && mode == MCidChar) {
-                cidSingle_[codeOf(t.s)] = uint32_t(v.n);
+            if (t.k == Tok::Hex && v.k == Tok::Num && v.n >= 0) {
+                (mode == MCidChar ? cidSingle_ : notdefSingle_)[codeOf(t.s)] = uint32_t(v.n);
                 ++entries;
             } else if (v.k == Tok::Word) {
                 mode = None;
@@ -211,9 +211,9 @@ bool CMap::parse(const uint8_t* p, size_t n) {
         }
         if (mode == MCidRange || mode == MNotdefRange) {
             Tok hi = lx.next(), v = lx.next();
-            if (t.k == Tok::Hex && hi.k == Tok::Hex && v.k == Tok::Num && v.n >= 0 && mode == MCidRange) {
+            if (t.k == Tok::Hex && hi.k == Tok::Hex && v.k == Tok::Num && v.n >= 0) {
                 uint32_t a = codeOf(t.s), b = codeOf(hi.s);
-                if (a <= b) cidRanges_.push_back({a, b, uint32_t(v.n)});
+                if (a <= b) (mode == MCidRange ? cidRanges_ : notdefRanges_).push_back({a, b, uint32_t(v.n)});
                 ++entries;
             } else if (hi.k == Tok::Word || v.k == Tok::Word) {
                 mode = None;
@@ -257,6 +257,8 @@ bool CMap::parse(const uint8_t* p, size_t n) {
         }
     }
     std::sort(cidRanges_.begin(), cidRanges_.end(), [](const CidRange& x, const CidRange& y) { return x.lo < y.lo; });
+    std::sort(notdefRanges_.begin(), notdefRanges_.end(),
+              [](const CidRange& x, const CidRange& y) { return x.lo < y.lo; });
     std::sort(uniRanges_.begin(), uniRanges_.end(), [](const UniRange& x, const UniRange& y) { return x.lo < y.lo; });
     return hasCodespace() || hasCid() || hasUnicode() || !use_.empty();
 }
@@ -304,9 +306,28 @@ uint32_t CMap::cid(uint32_t code, bool* found) const {
         --r;
         if (code <= r->hi) return r->cid + (code - r->lo);
     }
-    if (parent_) return parent_->cid(code, found);
+    if (parent_) {
+        bool inParent = false;
+        const uint32_t c = parent_->cid(code, &inParent);
+        if (inParent) return c;
+    }
     if (found) *found = false;
-    return 0;
+    uint32_t c = 0;
+    return notdefCid(code, c) ? c : 0;
+}
+
+// A code that no CID mapping covers takes the CID of its notdef mapping: a notdefchar, or the first CID of its
+// notdefrange (every code of the range maps to it). Searched here, then in the CMap this one uses.
+bool CMap::notdefCid(uint32_t code, uint32_t& cid) const {
+    auto it = notdefSingle_.find(code);
+    if (it != notdefSingle_.end()) return cid = it->second, true;
+    auto r = std::upper_bound(notdefRanges_.begin(), notdefRanges_.end(), code,
+                              [](uint32_t c, const CidRange& x) { return c < x.lo; });
+    for (int k = 0; k < 16 && r != notdefRanges_.begin(); ++k) {  // overlapping ranges: the nearest few
+        --r;
+        if (code <= r->hi) return cid = r->cid, true;
+    }
+    return parent_ && parent_->notdefCid(code, cid);
 }
 
 int CMap::unicode(uint32_t code, char32_t* out, int cap) const {

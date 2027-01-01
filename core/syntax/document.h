@@ -7,16 +7,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "fastpath/fast_paths.h"
 #include "io/byte_source.h"
+#include "syntax/filters.h"
 #include "syntax/object.h"
 
 namespace leyenda {
@@ -73,6 +77,9 @@ public:
     Obj resolve(const Obj& o);
     Obj resolveRef(RefId r);
     const Dict* dictOf(const Obj& o);  // dictionary, or the dictionary of a stream; null otherwise
+    // dictOf for a named resource (or a resource category), which must be a dictionary or a stream: an indirect
+    // object that opens an array is not parsed, and is null.
+    const Dict* resourceDictOf(const Obj& o);
 
     // Decrypts and runs the stream's filter chain. With 'stopAtImageFilters', decoding stops before the first
     // image codec that is not handled here (DCT, JPX) and returns the data still encoded with it; otherwise
@@ -85,11 +92,21 @@ public:
     // Streams the rows of an image stream whose only filter is FlateDecode (with or without a PNG predictor)
     // or none, without holding the decoded data. Returns false, delivering nothing, for any other chain:
     // the caller then uses decode(). 'rows' gets the number of rows delivered.
+    // 'fast': the FastPath bits the decoding may use (the rows are the same either way).
+    // 'coded', when given, takes the rows of a PNG-predicted Flate stream instead of onRow, 'count' at a time (fewer
+    // in the last batch) and still filtered: each is its filter type byte and rowBytes bytes, for the reader to undo
+    // in place. 'above' is the row before the batch, undone (zeros before the first); the reader leaves the batch's
+    // last row undone in its place.
+    struct CodedRows {
+        size_t count = 0;
+        std::function<bool(uint8_t* rows, size_t n, const uint8_t* above, size_t bpp)> onRows;
+    };
     bool decodeRows(const Stream* s, size_t rowBytes, const std::function<bool(const uint8_t*)>& onRow,
-                    size_t& rows);
-    // For a stream whose only filter is FlateDecode without a predictor: its compressed bytes, decrypted when
-    // the file is encrypted (into 'decrypted', which then holds them). They can be inflated (flateChunks) on
-    // any thread, without the document. Returns false for any other stream.
+                    size_t& rows, uint32_t fast = kFastAll, const CodedRows* coded = nullptr);
+    // For a stream whose last filter is FlateDecode without a predictor, after none or ASCII ones: its compressed
+    // bytes, decrypted when the file is encrypted and the ASCII filters undone (into 'decrypted', which then
+    // holds them). They can be inflated (flateChunks) on any thread, without the document. Returns false for any
+    // other stream.
     bool flateSource(const Stream* s, std::vector<uint8_t>& decrypted, const uint8_t*& data, size_t& len);
 
     // Pages in document order. The index keeps only references and inherited attributes; page(i) resolves the
@@ -190,6 +207,9 @@ public:
     // A document-lifetime stream built by the engine (an appearance drawn for an annotation without one): the
     // dictionary parsed from 'dictText', the data copied, no filters. Identical ones are interned.
     const Stream* internSynthetic(std::string_view dictText, std::string_view data);
+    // A document-lifetime copy of stream 's' with its dictionary's entry 'key' set to *value (an object that lives
+    // as long as the document), sharing the data. The same copy for the same arguments.
+    const Stream* withEntry(const Stream* s, std::string_view key, const Obj* value);
 
     // ---- edits. Copy on write: an edit publishes new values under object numbers; a published value is never
     // changed, so readers need no lock. Values for an edit are allocated in arena() while editLock() is held.
@@ -243,7 +263,15 @@ private:
         std::pmr::vector<uint8_t> data;
         std::vector<std::pair<uint32_t, uint32_t>> offs;  // (object number, offset from /First)
         size_t first = 0;
+        // Flate data is inflated only as far as its objects reach (with a margin): 'stream' set while more of it
+        // remains; an object that runs to the end of 'data' has it inflated further. Earlier buffers are kept
+        // while objects parsed from them may point into them.
+        const Stream* stream = nullptr;
+        std::vector<std::pmr::vector<uint8_t>> retired;
     };
+    // Inflates object stream 'os' (whose Flate source is 'src') up to 'limit' bytes into its data; false when the
+    // stream is not Flate alone. Sets os->stream when it holds more.
+    bool objStmPrefix(ObjStm& os, const Stream* src, size_t limit, bool* damaged);
 
     bool loadXref(std::string& err);
     bool loadXrefChain(uint64_t first);
@@ -295,6 +323,10 @@ private:
     // 'expect': the object number the cross-reference gives for 'off' (checked when not negative).
     Obj parseIndirectAt(uint64_t off, int64_t expect = -1);
     ObjStm* objStm(uint32_t num);
+    // Offset from /First of object 'num' (at index 'idx' by the cross-reference) in 'os'; false when absent.
+    static bool objStmOffset(const ObjStm& os, uint32_t num, uint32_t idx, uint32_t& off);
+    // Whether object 'num' plainly opens an array, read from its first bytes without parsing it.
+    bool opensArray(uint32_t num);
     bool setupEncryption(const std::string& password, std::string& err);
     void decryptStrings(Obj& o, uint32_t num, uint32_t gen, int depth = 0);
     void resetCaches();
@@ -345,7 +377,7 @@ private:
     std::unordered_set<uint32_t> embeddedNums_;  // object numbers of attached file streams (noteFileSpec)
     bool isEmbeddedFile(const Stream* s) const;
     bool decodeWith(const Stream* s, std::vector<uint8_t>& out, bool stopAtImageFilters, bool* damaged,
-                    const StandardSecurity* sec, int method);
+                    const StandardSecurity* sec, int method, size_t limit = kMaxDecoded);
     uint32_t encryptNum_ = 0;
     Obj encryptDict_, encryptId_;  // the encryption dictionary's object, which is never decrypted
     std::vector<PageEntry> index_;
@@ -357,7 +389,16 @@ private:
     std::unordered_set<uint32_t> ocOff_, ocOn_;
     bool ocBaseOff_ = false;
     std::unordered_map<uint32_t, bool> ocAuto_[3];  // per intent: group -> on, from the default configuration
-    std::unordered_map<uint64_t, const Stream*> inline_;
+    // Inline and synthetic streams by a hash of what makes them; a hit counts only when those bytes match.
+    struct Interned {
+        const Stream* s;
+        const uint8_t* dict;  // the dictionary's bytes (a document-lifetime copy)
+        size_t dictLen;
+        const Dict* res;      // the resources a named colour space was looked up in (inline images)
+        bool synthetic;
+    };
+    std::unordered_multimap<uint64_t, Interned> inline_;
+    std::map<std::tuple<const Stream*, std::string, const Obj*>, const Stream*> withEntry_;
     std::recursive_mutex mu_;
     std::atomic<uint32_t> repairs_[kRepairKinds]{};
     std::mutex repairMu_;  // guards repairSeen_ only

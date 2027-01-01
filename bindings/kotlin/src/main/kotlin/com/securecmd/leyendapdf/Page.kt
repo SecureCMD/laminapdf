@@ -296,7 +296,7 @@ class PageImage(
  * @property background 0xAARRGGBB painted first (default opaque white). With alpha 0 the bitmap's current
  *   pixels are the backdrop ([Page.renderInto] only); they must then be opaque.
  * @property threads 0 = the context's default; 1 = the calling thread only
- * @property thinLines false: lines thinner than a pixel are drawn 1 px opaque; true: by coverage
+ * @property thinLines how lines thinner than a pixel are drawn
  * @property layers which layers are shown; null: those of the intent the page was loaded with
  * @property looks how the page looks. Images keep their colours under [looks] and [paper], except on a
  *   page mostly covered by images (a scan); [contrast] and [levels] act on the finished pixels, images included.
@@ -320,7 +320,7 @@ class PageImage(
 data class RenderOptions(
     val background: Int = 0xFFFFFFFF.toInt(),
     val threads: Int = 0,
-    val thinLines: Boolean = false,
+    val thinLines: ThinLines = ThinLines.OPAQUE,
     val format: PixelFormat = PixelFormat.RGBA_PREMULTIPLIED,
     val cancel: CancelToken? = null,
     val layers: Layers? = null,
@@ -342,6 +342,21 @@ data class RenderOptions(
         looks.fold(0) { bits, l -> bits or l.bit }, paper, textDarken, contrast, levels, dither.code, ditherX, ditherY,
         nightImages.code, scanBold, overprint.code, glyphs.code,
     )
+}
+
+/** How lines thinner than a pixel are drawn ([RenderOptions.thinLines]). */
+enum class ThinLines(internal val code: Int) {
+    /** 1 pixel wide and opaque, as mainstream viewers draw them. */
+    OPAQUE(0),
+
+    /** 1 pixel wide with an opacity in proportion to their width: their own ink. */
+    COVERAGE(1),
+
+    /**
+     * 1 pixel wide and opaque, but where many of them pack a region (hatching drawn line by line) they fade towards
+     * their own ink instead of merging into a solid area.
+     */
+    BALANCED(2),
 }
 
 /** Precision or speed in drawing text ([RenderOptions.glyphs]). */
@@ -721,7 +736,7 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
                     withDisplay(options.display) { d ->
                         Native.pageRender(
                             h, pixels, width, height, width * 4, options.format.code, matrix, options.background,
-                            options.threads, options.thinLines, options.lookValues(), c, l, d,
+                            options.threads, options.thinLines.code, options.lookValues(), c, l, d,
                         )
                     }
                 }
@@ -750,7 +765,7 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
                     withDisplay(options.display) { d ->
                         Native.pageRenderBuffer(
                             h, buffer, width, height, stride, options.format.code, matrix, options.background,
-                            options.threads, options.thinLines, options.lookValues(), c, l, d,
+                            options.threads, options.thinLines.code, options.lookValues(), c, l, d,
                         )
                     }
                 }

@@ -45,33 +45,35 @@ void TextSink::appendPage(std::unique_ptr<TextSink> o, std::vector<uint16_t> fon
     parts_.push_back({std::move(o), std::move(fontMap)});
 }
 
-void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg, int32_t mcid) {
+void TextSink::instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg, int32_t mcid, uint8_t flags) {
     if (sub >= lists_.size() || lists_[sub].empty()) return;  // a form without text
     if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
-    lists_[dl].push_back({sub, 0, 0, m, ocg, mcid});
+    lists_[dl].push_back({sub, 0, 0, m, ocg, mcid, flags});
 }
 
-void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
+void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, uint8_t flags, std::vector<Glyph>& out,
                            std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden,
                            const std::vector<uint16_t>* fontMap) const {
     auto isHidden = [hidden](uint16_t ocg) { return hidden && ocg && ocg <= hidden->size() && (*hidden)[ocg - 1]; };
-    if (dl >= lists_.size() || depth > 32) return;
+    if (dl >= lists_.size() || depth > 64) return;  // as deep as forms nest
     const bool ident = m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1 && m.e == 0 && m.f == 0;
     const float sc = float(m.scale());
     for (const Entry& e : lists_[dl]) {
         if (e.sub == kPart) {
             const Part& pt = parts_[e.a];
-            pt.sink->flattenList(0, m, depth, mcid, out, uni, hidden, &pt.fontMap);
+            pt.sink->flattenList(0, m, depth, mcid, flags, out, uni, hidden, &pt.fontMap);
             continue;
         }
         if (e.sub != kGlyphs) {
-            if (!isHidden(e.ocg)) flattenList(e.sub, e.m.mul(m), depth + 1, depth ? mcid : e.mcid, out, uni, hidden);
+            if (!isHidden(e.ocg))
+                flattenList(e.sub, e.m.mul(m), depth + 1, depth ? mcid : e.mcid, uint8_t(flags | e.flags), out, uni, hidden);
             continue;
         }
         for (uint32_t i = e.a; i < e.a + e.n; ++i) {
             if (isHidden(glyphs_[i].ocg)) continue;
             Glyph g = glyphs_[i];
             if (depth) g.mcid = mcid;
+            g.flags |= flags;
             if (fontMap) g.font = g.font < fontMap->size() ? (*fontMap)[g.font] : 0;
             g.u = uint32_t(uni.size());
             uni.insert(uni.end(), uni_.begin() + glyphs_[i].u, uni_.begin() + glyphs_[i].u + g.nu);
@@ -91,7 +93,7 @@ void TextSink::flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, s
 void TextSink::flatten(std::vector<Glyph>& out, std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden) const {
     out.clear();
     uni.clear();
-    flattenList(0, Mat{}, 0, -1, out, uni, hidden);
+    flattenList(0, Mat{}, 0, -1, 0, out, uni, hidden);
 }
 
 size_t TextSink::bytes() const {
@@ -554,6 +556,121 @@ void cutBlocks(std::vector<uint32_t> ids, const std::vector<std::array<double, 4
     out.insert(out.end(), ids.begin(), ids.end());
 }
 
+// Whether the glyphs just after a span without glyphs (up to the next span), or just before it, read as its text
+// does in any order, punctuation and spaces aside: a span written beside the glyphs it was meant to hold, as right-to-left
+// typesetting may leave it.
+bool misplaced(const std::vector<TextSink::Glyph>& gl, const std::vector<TextSink::Glyph>& before,
+               const std::vector<char32_t>& uni, size_t k, const std::u32string& text) {
+    std::u32string a, b;
+    auto add = [](std::u32string& to, char32_t c) {  // as read: ligatures and presentation forms unfolded
+        char32_t buf[48];
+        int l = ligature(c, buf);
+        if (!l) l = presentationForm(c, buf, 32);
+        if (!l) buf[l++] = c;
+        for (int i = 0; i < l; ++i) {
+            const char32_t u = buf[i];  // letters, marks and digits only: punctuation may be drawn apart
+            const bool punct = (u < 0x80 && !((u >= '0' && u <= '9') || ((u | 0x20) >= 'a' && (u | 0x20) <= 'z'))) ||
+                               (u >= 0x2000 && u <= 0x206F) || u == 0x060C || u == 0x061B || u == 0x061F ||
+                               u == 0x06D4 || u == 0x05BE || u == 0x05C3 || u == 0xFFFD;
+            if (!punct) to += u;
+        }
+    };
+    for (char32_t c : text) add(a, c);
+    if (a.empty()) return false;
+    std::sort(a.begin(), a.end());
+    auto take = [&](const TextSink::Glyph& g) {
+        for (uint8_t m = 0; m < g.nu; ++m) add(b, uni[g.u + m]);
+    };
+    for (; k < gl.size() && !(gl[k].flags & kTextActual) && b.size() < a.size(); ++k) take(gl[k]);
+    std::sort(b.begin(), b.end());
+    if (a == b) return true;
+    b.clear();
+    for (size_t i = before.size(); i-- > 0 && b.size() < a.size();) take(before[i]);
+    std::sort(b.begin(), b.end());
+    return a == b;
+}
+
+// ActualText: each span's text takes the place of the glyphs drawn in it (the covered glyphs that follow its
+// entry), spread along their extent in the direction of the first one's baseline: in reading order, so right to
+// left for text that starts right to left. A span without glyphs sits at the end of the glyph before it (else at
+// the start of the one after); an empty span only hides its glyphs. Pieces of at most 12 code points, as glyphs
+// map to.
+void actualText(std::vector<TextSink::Glyph>& gl, std::vector<char32_t>& uni) {
+    constexpr uint8_t kBoth = kTextActual | kTextCovered;
+    std::vector<TextSink::Glyph> out;
+    out.reserve(gl.size());
+    std::u32string text;
+    for (size_t i = 0; i < gl.size();) {
+        if ((gl[i].flags & kBoth) != kTextActual) {
+            if (!(gl[i].flags & kBoth)) out.push_back(gl[i]);  // covered or loose continuation: not read
+            ++i;
+            continue;
+        }
+        text.assign(uni.begin() + gl[i].u, uni.begin() + gl[i].u + gl[i].nu);
+        size_t j = i + 1;
+        for (; j < gl.size() && (gl[j].flags & kBoth) == kBoth; ++j)
+            text.append(uni.begin() + gl[j].u, uni.begin() + gl[j].u + gl[j].nu);
+        size_t k = j;
+        while (k < gl.size() && (gl[k].flags & kBoth) == kTextCovered) ++k;
+        TextSink::Glyph f;
+        if (k > j) {
+            f = gl[j];
+            const float* p = f.q.p;
+            double ux = p[2] - p[0], uy = p[3] - p[1];
+            const double len = std::hypot(ux, uy);
+            if (len > 1e-9) ux /= len, uy /= len;
+            else ux = 1, uy = 0;
+            double lo = 0, hi = len;
+            for (size_t m = j; m < k; ++m)
+                for (int c = 0; c < 4; ++c) {
+                    const double s = (gl[m].q.p[2 * c] - p[0]) * ux + (gl[m].q.p[2 * c + 1] - p[1]) * uy;
+                    lo = std::min(lo, s);
+                    hi = std::max(hi, s);
+                }
+            const double upx = p[6] - p[0], upy = p[7] - p[1], x0 = p[0], y0 = p[1];
+            f.q.p[0] = float(x0 + ux * lo), f.q.p[1] = float(y0 + uy * lo);
+            f.q.p[2] = float(x0 + ux * hi), f.q.p[3] = float(y0 + uy * hi);
+            f.q.p[4] = float(f.q.p[2] + upx), f.q.p[5] = float(f.q.p[3] + upy);
+            f.q.p[6] = float(f.q.p[0] + upx), f.q.p[7] = float(f.q.p[1] + upy);
+        } else if (misplaced(gl, out, uni, k, text)) {  // the span's own glyphs follow it, outside it
+            i = k;
+            continue;
+        } else if (!out.empty() || k < gl.size()) {
+            const bool after = !out.empty();
+            f = after ? out.back() : gl[k];
+            const float* p = f.q.p;
+            const int a = after ? 1 : 0, b = after ? 2 : 3;  // the edge it sits on: end, else start
+            const float e[4] = {p[2 * a], p[2 * a + 1], p[2 * b], p[2 * b + 1]};
+            f.q = Quad{{e[0], e[1], e[0], e[1], e[2], e[3], e[2], e[3]}};
+        } else {
+            i = k;
+            continue;
+        }
+        f.flags &= uint8_t(~kBoth);
+        f.mcid = gl[i].mcid;
+        const size_t n = text.size();
+        bool rtl = false;
+        for (char32_t c : text) {  // the first letter: ASCII digits, spaces and punctuation are neutral
+            if (c < 0xC0 && !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))) continue;
+            rtl = rtlChar(c);
+            break;
+        }
+        for (size_t at = 0; at < n; at += 12) {
+            const size_t len = std::min<size_t>(12, n - at);
+            TextSink::Glyph g = f;
+            double t0 = double(at) / double(n), t1 = double(at + len) / double(n);
+            if (rtl) std::swap(t0, t1), t0 = 1 - t0, t1 = 1 - t1;
+            g.q = lerpQuad(f.q, t0, t1);
+            g.u = uint32_t(uni.size());
+            g.nu = uint8_t(len);
+            uni.insert(uni.end(), text.begin() + long(at), text.begin() + long(at + len));
+            out.push_back(g);
+        }
+        i = k;
+    }
+    gl.swap(out);
+}
+
 }  // namespace
 
 TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
@@ -561,6 +678,11 @@ TextPage::TextPage(const TextSink& sink, const std::vector<uint8_t>* hidden) {
     std::vector<char32_t> uni;
     sink.flatten(gl, uni, hidden);
     fonts_ = sink.fonts();
+    for (const auto& x : gl)
+        if (x.flags & (kTextActual | kTextCovered)) {
+            actualText(gl, uni);
+            break;
+        }
 
     // Expand glyphs to characters: multi-code-point mappings and ligatures share the glyph's quad (split along
     // it left to right; a right-to-left glyph's characters each take the whole quad). Presentation forms

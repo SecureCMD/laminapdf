@@ -3,7 +3,7 @@
 # The public C library: libleyendapdf, static or shared (BUILD_SHARED_LIBS). Only the lp_ functions are exported.
 configure_file(${PROJECT_SOURCE_DIR}/include/leyendapdf/leyendapdf_version.h.in
                ${PROJECT_BINARY_DIR}/include/leyendapdf/leyendapdf_version.h @ONLY)
-add_library(leyendapdf leyendapdf.cpp tools.cpp view.cpp disk_cache.cpp diff.cpp lines.cpp)
+add_library(leyendapdf leyendapdf.cpp tools.cpp view.cpp disk_cache.cpp diff.cpp lines.cpp asic.cpp)
 add_library(LeyendaPDF::leyendapdf ALIAS leyendapdf)
 target_include_directories(leyendapdf PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
                                             $<BUILD_INTERFACE:${PROJECT_BINARY_DIR}/include>)

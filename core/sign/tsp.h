@@ -4,6 +4,7 @@
 // sending it is the caller's.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "sign/cms.h"
@@ -33,6 +34,22 @@ struct TstInfo {
 // A time-stamp token (a ContentInfo with SignedData over TSTInfo), as in a signature-time-stamp attribute or a
 // document time-stamp's /Contents. False when it is not one.
 bool parseToken(const uint8_t* p, size_t n, cms::SignedData& sd, TstInfo& info);
+
+// The checks of a time-stamp token over the bytes it time-stamps: its message imprint is their digest, and its
+// own signature holds over its TSTInfo ('signer'). Unchecked when the token cannot be read or uses an algorithm
+// not handled.
+struct TokenCheck {
+    cms::Verdict imprint = cms::Verdict::Unchecked;
+    cms::SignerCheck signer;
+    int64_t time = 0;  // genTime; 0 when the token cannot be read
+    std::shared_ptr<const x509::Certificate> authority;  // the certificate that signed it, when embedded
+    std::string problem;  // why a check failed or was not done; empty when all passed
+    // Failed when any check failed; Passed when the imprint, the digest and the value passed.
+    cms::Verdict overall() const;
+};
+TokenCheck checkToken(const uint8_t* token, size_t n, const uint8_t* data, size_t dataSize);
+// The same with the data's digest given by 'digestOf'.
+TokenCheck checkToken(const uint8_t* token, size_t n, const cms::ContentDigest& digestOf);
 
 struct Response {
     int status = -1;    // PKIStatus: 0 granted, 1 granted with modifications, 2 rejection, ...

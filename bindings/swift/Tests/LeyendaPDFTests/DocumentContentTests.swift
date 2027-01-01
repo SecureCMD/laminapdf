@@ -1002,10 +1002,12 @@ final class DocumentContentTests: XCTestCase {
         let doc = try open(TestPDF.pages(["0 g 0.05 w 10 10.5 m 500 10.5 l S"]))
         let page = try doc.page(0)
         let opaque = try page.render(width: 600)
-        let coverage = try page.render(width: 600, thinLinesByCoverage: true)
+        let coverage = try page.render(width: 600, thinLines: .coverage)
+        let balanced = try page.render(width: 600, thinLines: .balanced)
         let y = 789
         XCTAssertLessThan(opaque.pixel(x: 200, y: y).r, 64)  // drawn 1 pixel opaque
         XCTAssertGreaterThan(coverage.pixel(x: 200, y: y).r, 200)  // drawn by its coverage
+        XCTAssertLessThan(balanced.pixel(x: 200, y: y).r, 64)  // alone: drawn as the default
     }
 
     func testContentBox() throws {

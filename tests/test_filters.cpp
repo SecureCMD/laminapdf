@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -145,6 +146,11 @@ TEST_CASE("filters: ASCII85, ASCIIHex, RunLength") {
     auto hex = bytes("48 65 6c 6C 6f 7>");
     asciiHexDecode(hex.data(), hex.size(), out);
     CHECK(out == bytes("Hellop"));
+    out.clear();
+    // A character that is neither a hex digit nor white space ends the data: what follows is not read.
+    auto bad = bytes("48\r\n65\t6c\x1a" "6c6f>");
+    asciiHexDecode(bad.data(), bad.size(), out);
+    CHECK(out == bytes("Hel"));
     out.clear();
     const uint8_t rl[] = {2, 'a', 'b', 'c', 254, 'x', 128, 'z'};
     runLengthDecode(rl, sizeof rl, out);
@@ -309,12 +315,12 @@ std::vector<uint8_t> serial(const std::vector<uint8_t>& z) {
     return out;
 }
 
-bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads) {
+bool parallelMatches(const std::vector<uint8_t>& z, size_t chunk, int threads, bool bytes = true) {
     std::vector<uint8_t> out;
-    if (!flateParallel(z.data(), z.size(), [&](std::vector<uint8_t>&& b) {
-            out.insert(out.end(), b.begin(), b.end());
+    if (!flateParallel(z.data(), z.size(), [&](FlateBuf&& b) {
+            out.insert(out.end(), b.data(), b.data() + b.size());
             return true;
-        }, chunk, threads))
+        }, chunk, threads, nullptr, bytes))
         return false;
     return out == serial(z);
 }
@@ -368,6 +374,204 @@ TEST_CASE("filters: parallel inflate gives the serial output") {
             }
     }
     CHECK(cases == 36);
+    CHECK(bad == 0);
+}
+
+// One zlib stream written as several compressors would write it: each segment with its own level and strategy
+// (stored, fixed codes, Huffman only, runs, ordinary), switched with deflateParams in the middle of the stream.
+static std::vector<uint8_t> deflateSegments(const std::vector<uint8_t>& in, const std::vector<std::pair<int, int>>& ways,
+                                     size_t segment) {
+    z_stream zs{};
+    deflateInit2(&zs, ways[0].first, Z_DEFLATED, 15, 8, ways[0].second);
+    std::vector<uint8_t> out(deflateBound(&zs, uLong(in.size())) * 2 + (1 << 20));
+    zs.next_out = out.data();
+    zs.avail_out = uInt(out.size());
+    size_t at = 0, w = 0;
+    while (at < in.size()) {
+        if (at) {
+            const auto& way = ways[++w % ways.size()];
+            deflateParams(&zs, way.first, way.second);
+        }
+        const size_t k = std::min(segment + (w * 7919) % segment, in.size() - at);
+        zs.next_in = const_cast<Bytef*>(in.data() + at);
+        zs.avail_in = uInt(k);
+        at += k;
+        deflate(&zs, at == in.size() ? Z_FINISH : Z_NO_FLUSH);
+    }
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+TEST_CASE("filters: parallel inflate of a stream mixing every kind of block gives the serial output") {
+    const auto src = mixed(6 << 20, 11);
+    const std::vector<std::pair<int, int>> ways = {
+        {0, Z_DEFAULT_STRATEGY}, {1, Z_DEFAULT_STRATEGY}, {6, Z_FIXED}, {6, Z_HUFFMAN_ONLY},
+        {9, Z_RLE},              {0, Z_DEFAULT_STRATEGY}, {4, Z_FILTERED}, {1, Z_FIXED},
+    };
+    int bad = 0;
+    for (size_t segment : {size_t(70000), size_t(300000)}) {
+        const auto z = deflateSegments(src, ways, segment);
+        for (size_t chunk : {size_t(4096), size_t(65536), size_t(400000)})
+            for (int threads : {1, 4}) bad += !parallelMatches(z, chunk, threads);
+    }
+    CHECK(bad == 0);
+
+    // Stored blocks are places to start from: a stream of nothing else is decoded mostly by the threads (before
+    // they were known, zlib decoded every chunk but the first). Some chunks still go to zlib: in noise a guessed
+    // dynamic header before the stored one can decode to the chunk's end, and the join then refuses it.
+    std::vector<uint8_t> noise(3 << 20);
+    uint32_t r = 5;
+    for (auto& b : noise) b = uint8_t((r = r * 1664525u + 1013904223u) >> 24);
+    const auto stored = deflateWith(noise, 0, Z_DEFAULT_STRATEGY, 0, 0);
+    const uint64_t before = g_flateZlibRuns.load();
+    CHECK(parallelMatches(stored, 200000, 4));  // several 64 KB stored blocks in each chunk
+    const size_t chunks = (stored.size() + 199999) / 200000;
+    CHECK_MSG(g_flateZlibRuns.load() - before <= chunks / 4, std::to_string(g_flateZlibRuns.load() - before));
+}
+
+TEST_CASE("filters: streams of fixed-code blocks are decoded by our own decoders") {
+    // The fixed distance code has 32 codes of 5 bits, 30 and 31 invalid: built from 30 lengths it is incomplete,
+    // which the table builder refuses, and every match failed. The serial decoder then handed the rest of the
+    // stream to zlib, and the parallel one every chunk of such blocks.
+    const auto src = mixed(2 << 20, 13);
+    const auto z = deflateWith(src, 6, Z_FIXED, 0, 0);
+    std::vector<uint8_t> out;
+    bool finished = false;
+    const size_t got = inflateSerial(z.data(), z.size(), 2, size_t(1) << 16, [&](const uint8_t* b, size_t n) {
+        out.insert(out.end(), b, b + n);
+        return true;
+    }, nullptr, finished);
+    CHECK(finished);
+    CHECK(got == src.size() && out == src);
+    const uint64_t before = g_flateZlibRuns.load();
+    CHECK(parallelMatches(z, 100000, 4));
+    CHECK_MSG(g_flateZlibRuns.load() - before <= 2, std::to_string(g_flateZlibRuns.load() - before));
+}
+
+TEST_CASE("filters: a guessed start that ends in a final block far from the end is not taken") {
+    // Data stored as it is, with bytes here and there that read as an empty stored block marked final (header bit
+    // 5 set, the type bits after it clear, LEN 0 and NLEN 0xffff). Taken as the start of a chunk, such a guess
+    // "decoded" at once to the end of the stream, the join refused it, and the chunk was decoded again from where
+    // the one before ends. A final block far before the end of the data is no start: the search goes on to the
+    // real one.
+    std::vector<uint8_t> data(3 << 20);
+    uint32_t r = 9;
+    for (auto& b : data) b = uint8_t((r = r * 1664525u + 1013904223u) >> 24);
+    const uint8_t fake[] = {0x20, 0x00, 0x00, 0xff, 0xff};
+    for (size_t at = 1000; at + sizeof fake < data.size(); at += 5000) memcpy(data.data() + at, fake, sizeof fake);
+    const auto z = deflateWith(data, 0, Z_DEFAULT_STRATEGY, 0, 0);
+    const uint64_t zlib = g_flateZlibRuns.load(), redone = g_flateRedone.load();
+    CHECK(parallelMatches(z, 200000, 4));
+    const size_t chunks = (z.size() + 199999) / 200000;
+    CHECK_MSG(g_flateRedone.load() - redone <= chunks / 4, std::to_string(g_flateRedone.load() - redone));
+    CHECK(g_flateZlibRuns.load() - zlib <= chunks / 4);
+}
+
+TEST_CASE("filters: parallel inflate with chunks going on as bytes gives the serial output") {
+    // Once the 32 KB behind a block boundary hold nothing from before the chunk, the chunk goes on as plain bytes.
+    // On and off, over every kind of block and chunks of several sizes; the bit off decodes no chunk as bytes.
+    const auto src = mixed(4 << 20, 17);
+    const std::vector<std::pair<int, int>> ways = {
+        {1, Z_DEFAULT_STRATEGY}, {6, Z_FIXED}, {0, Z_DEFAULT_STRATEGY}, {6, Z_HUFFMAN_ONLY}, {9, Z_RLE}, {4, Z_FILTERED},
+    };
+    const auto z = deflateSegments(src, ways, 90000);
+    int bad = 0;
+    uint64_t before = g_flateByteChunks.load();
+    for (size_t chunk : {size_t(40000), size_t(150000), size_t(700000)})
+        for (int threads : {1, 4}) bad += !parallelMatches(z, chunk, threads, false);
+    CHECK(g_flateByteChunks.load() == before);
+    for (size_t chunk : {size_t(40000), size_t(150000), size_t(700000)})
+        for (int threads : {1, 4}) bad += !parallelMatches(z, chunk, threads, true);
+    CHECK(g_flateByteChunks.load() > before);
+    CHECK(bad == 0);
+
+    // Near misses: a 32000-byte block of noise repeated, so that every match reaches back into the chunk before
+    // and what lies behind each boundary is never all known (no chunk goes on as bytes); and the same with a
+    // single change every 200 KB, after which a chunk's window is its own.
+    std::vector<uint8_t> block(32000), rep;
+    uint32_t r = 3;
+    for (auto& b : block) b = uint8_t((r = r * 1664525u + 1013904223u) >> 24);
+    while (rep.size() < (3u << 20)) rep.insert(rep.end(), block.begin(), block.end());
+    const auto zr = deflateWith(rep, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    before = g_flateByteChunks.load();
+    CHECK(parallelMatches(zr, 4000, 4));
+    CHECK(g_flateByteChunks.load() == before);
+    for (size_t at = 100000; at < rep.size(); at += 200000)
+        for (size_t k = 0; k < 40000 && at + k < rep.size(); ++k) rep[at + k] = uint8_t(rep[at + k] * 7 + 1);
+    const auto zc = deflateWith(rep, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    CHECK(parallelMatches(zc, 4000, 4));
+    CHECK(parallelMatches(zc, 4000, 4, false));
+
+    // Chunks whose output nears what their buffer holds (long runs between noise, small chunks): the bytes go in
+    // the symbol buffer after the symbols, so the switch is taken only where they fit.
+    std::vector<uint8_t> runs;
+    while (runs.size() < (6u << 20)) {
+        for (int i = 0; i < 40000; ++i) runs.push_back(uint8_t((r = r * 1664525u + 1013904223u) >> 24));
+        runs.insert(runs.end(), 300000 + (r >> 8) % 700000, uint8_t(r));
+    }
+    for (int level : {1, 9}) {
+        const auto zz = deflateWith(runs, level, Z_DEFAULT_STRATEGY, 0, 0);
+        for (size_t chunk : {size_t(1000), size_t(3000), size_t(20000)}) {
+            CHECK(parallelMatches(zz, chunk, 4));
+            CHECK(parallelMatches(zz, chunk, 1));
+        }
+    }
+}
+
+TEST_CASE("filters: pieces of parallel inflate stay valid while kept, after it returns too") {
+    // A chunk's bytes go to the reader in the decoder's own buffer, which comes back for later chunks only when
+    // the reader drops it: pieces kept (all of them, or some while others are dropped at once) hold the output,
+    // also once flateParallel has returned; a reader that stops early leaves nothing behind.
+    const auto src = mixed(5 << 20, 23);
+    const auto z = deflateWith(src, 6, Z_DEFAULT_STRATEGY, 0, 0);
+    for (int keepEvery : {1, 3}) {
+        std::vector<std::pair<size_t, FlateBuf>> kept;  // where each kept piece starts in the output
+        size_t at = 0, k = 0;
+        const bool ran = flateParallel(z.data(), z.size(), [&](FlateBuf&& b) {
+            const size_t n = b.size();
+            if (k++ % size_t(keepEvery) == 0) kept.emplace_back(at, std::move(b));
+            at += n;
+            return true;
+        }, 20000, 4);
+        CHECK(ran);
+        CHECK(at == src.size());
+        CHECK(kept.size() > 8);
+        int bad = 0;
+        for (const auto& [off, b] : kept)
+            bad += off + b.size() > src.size() || memcmp(b.data(), src.data() + off, b.size()) != 0;
+        CHECK(bad == 0);
+    }
+    size_t pieces = 0;
+    CHECK(flateParallel(z.data(), z.size(), [&](FlateBuf&&) { return ++pieces < 3; }, 20000, 4));
+    CHECK(pieces == 3);
+}
+
+TEST_CASE("filters: PNG rows undone on several threads equal the rows undone one by one") {
+    uint32_t r = 3;
+    auto rnd = [&] { r = r * 1664525u + 1013904223u; return r >> 8; };
+    int bad = 0;
+    for (size_t bpp : {size_t(1), size_t(3), size_t(4), size_t(5), size_t(8)})
+        for (int mix = 0; mix < 3; ++mix) {  // types: all five, only those that need the row above, mostly Paeth
+            const size_t rowBytes = 9000 + bpp * 7, unit = rowBytes + 1, count = 400;
+            std::vector<uint8_t> rows(unit * count);
+            for (size_t k = 0; k < count; ++k) {
+                uint8_t* row = rows.data() + k * unit;
+                row[0] = uint8_t(mix == 0 ? rnd() % 6 : mix == 1 ? 2 + rnd() % 3 : (rnd() % 10 ? 4 : rnd() % 2));
+                for (size_t x = 1; x < unit; ++x) row[x] = uint8_t(rnd());
+            }
+            std::vector<uint8_t> want = rows, prevA(rowBytes), prevB(rowBytes);
+            for (size_t k = 0; k < count; ++k) unpredictPngRow(want.data() + k * unit, prevA.data(), rowBytes, bpp);
+            PngRows undo(rowBytes, bpp, 4);
+            for (size_t at = 0; at < count;) {  // batches of different sizes, the row above carried between them
+                const size_t n = std::min(count - at, size_t(120 + at % 97));
+                undo.run(rows.data() + at * unit, n, prevB.data());
+                at += n;
+            }
+            for (size_t k = 0; k < count; ++k)
+                bad += memcmp(rows.data() + k * unit + 1, want.data() + k * unit + 1, rowBytes) != 0;
+            bad += prevA != prevB;
+        }
     CHECK(bad == 0);
 }
 
@@ -470,9 +674,9 @@ TEST_CASE("filters: parallel inflate of truncated and damaged streams stops wher
         CHECK(parallelMatches(t, 4096, 3));
     }
     // Not worth it on its own for small streams, nor for data that is not zlib-wrapped.
-    CHECK(!flateParallel(z.data(), z.size(), [](std::vector<uint8_t>&&) { return true; }));
+    CHECK(!flateParallel(z.data(), z.size(), [](FlateBuf&&) { return true; }));
     const std::vector<uint8_t> raw(z.begin() + 2, z.end());
-    CHECK(!flateParallel(raw.data(), raw.size(), [](std::vector<uint8_t>&&) { return true; }, 4096, 4));
+    CHECK(!flateParallel(raw.data(), raw.size(), [](FlateBuf&&) { return true; }, 4096, 4));
 }
 
 TEST_CASE("filters: decoded output stops at the limit") {

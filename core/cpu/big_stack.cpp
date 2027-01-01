@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
+// SPDX-License-Identifier: MIT
+#include <cstdint>
+#include "cpu/big_stack.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
+namespace leyenda {
+
+namespace {
+
+struct Job {
+    void (*fn)(void*);
+    void* arg;
+};
+
+#ifdef _WIN32
+unsigned __stdcall start(void* p) {
+    Job* j = static_cast<Job*>(p);
+    j->fn(j->arg);
+    return 0;
+}
+#else
+void* start(void* p) {
+    Job* j = static_cast<Job*>(p);
+    j->fn(j->arg);
+    return nullptr;
+}
+#endif
+
+}  // namespace
+
+bool runOnLargeStack(size_t bytes, void (*fn)(void*), void* arg) {
+    Job job{fn, arg};
+#ifdef _WIN32
+    if (bytes > 0xffffffffu) bytes = 0xffffffffu;
+    const uintptr_t h = _beginthreadex(nullptr, unsigned(bytes), start, &job, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) return false;
+    HANDLE th = reinterpret_cast<HANDLE>(h);
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return true;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    const size_t unit = page > 0 ? size_t(page) : 4096;
+    bytes = (bytes + unit - 1) / unit * unit;
+    pthread_attr_t at;
+    if (pthread_attr_init(&at) != 0) return false;
+    pthread_t th;
+    const bool ok = pthread_attr_setstacksize(&at, bytes) == 0 && pthread_create(&th, &at, start, &job) == 0;
+    pthread_attr_destroy(&at);
+    if (!ok) return false;
+    pthread_join(th, nullptr);
+    return true;
+#endif
+}
+
+}  // namespace leyenda

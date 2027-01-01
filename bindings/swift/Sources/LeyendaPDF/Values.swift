@@ -317,6 +317,17 @@ public enum NightImages: Int, Sendable {
     case keep = 2
 }
 
+/// How lines thinner than a pixel are drawn.
+public enum ThinLineMode: Int, Sendable {
+    /// 1 pixel wide and opaque, as mainstream viewers draw them.
+    case opaque = 0
+    /// 1 pixel wide with an opacity in proportion to their width: their own ink.
+    case coverage = 1
+    /// 1 pixel wide and opaque, but where many of them pack a region (hatching drawn line by line) they fade
+    /// towards their own ink instead of merging into a solid area.
+    case balanced = 2
+}
+
 /// Precision or speed in drawing text.
 public enum Glyphs: Int, Sendable {
     /// Every glyph drawn at its exact position.

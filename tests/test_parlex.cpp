@@ -3,12 +3,18 @@
 // Page contents split into tokens on several threads give the same page as read on one.
 #include <leyendapdf/leyendapdf.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.h"
+#include "cpu/fork_join.h"
+#include "fastpath/fast_numbers.h"
 #include "pdf_builder.h"
 
 namespace leyenda {
@@ -161,7 +167,7 @@ std::string segmentContents() {
         s += "/P <</MCID " + std::to_string(i) + ">> BDC\n";
         s += "q 1 0 0 1 " + std::to_string(i % 5) + " 0 cm " + std::to_string(0.1 * (i % 7)) + " 0.3 0.6 rg\n";
         s += xs + " " + ys + " 20 9 re f\n";
-        switch (i % 10) {
+        switch (i % 11) {
             case 0: s += "/GS1 gs 0 0 1 RG [4 2] 1 d 3 w " + xs + " 0 m " + xs + " 280 l S\n"; break;
             case 1: s += "/GS2 gs 1 0 0 rg 10 " + ys + " 80 30 re f\n"; break;  // a soft mask
             case 2: s += "/Pattern cs /P1 scn " + xs + " " + ys + " 30 30 re f\n"; break;
@@ -175,6 +181,10 @@ std::string segmentContents() {
                      "20 20 l 180 90 l 30 250 140 270 v h B " + xs + " 5 m 190 5 l 150 270 l h W n 0 0 1 RG " + xs +
                      " 10 m 30 200 l /Fm1 Do 150 " + ys + " l 70 70 80 20 v S 40 40 l 90 " + ys +
                      " l 60 10 l f 30 30 70 70 v 10 " + ys + " l f\n";
+                break;
+            case 9:  // points very far away, before and after others of the same path
+                s += "3 w 0.8 0.4 0 RG " + xs + " 20 m 90 40 l 30000000001 " + ys + "00000000 l 170 " + ys + " l -7000000003 -7000000007 l " +
+                     "7000000003 7000000107 l 60 77 l S " + xs + " 30 m 60 90 l 100 9000000000 80 9000000000 120 50 c f\n";
                 break;
             default: s += xs + " " + ys + " m 40 50 90 10 " + ys + " 99 c h B*\n"; break;
         }
@@ -247,4 +257,344 @@ TEST_CASE("parallel interpretation: the same page as interpreted on one thread, 
     leyenda::g_parInterpOps = 0;
     lp_context_destroy(ctx);
     std::remove(path.c_str());
+}
+
+TEST_CASE("parallel lexing: a string of many MB, across many windows, reads as on one thread") {
+    // 8 MB between the parentheses, shown on the page and past it: the interpreter's window over the workers'
+    // chunks grows (doubling) until the whole string is in it.
+    std::string s(size_t(8) << 20, 'A');
+    for (size_t i = 0; i < s.size(); i += 997) s[i] = char('a' + i % 26);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] /Contents 4 0 R /Resources << "
+          "/Font << /F1 5 0 R >> >> >>");
+    b.add(streamObj("/Filter /FlateDecode",
+                    zlibCompress("0 0 1 rg 10 10 50 50 re f BT /F1 12 Tf 20 200 Td (" + s + ") Tj ET 1 0 0 rg 100 100 "
+                                 "40 40 re f")));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>");
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/parlex-long-string.pdf";
+    {
+        const std::string bytes = b.build();
+        std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+    }
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    leyenda::g_parLexMode = 2;
+    uint32_t p0 = 0;
+    std::string t0;
+    const std::vector<uint8_t> one = render(ctx, path, p0, &t0);
+    CHECK(!one.empty());
+    CHECK(t0.rfind("97/Courier/", 0) == 0);  // the string's first glyph, "a"
+    for (size_t chunk : {size_t(4096), size_t(0)}) {
+        leyenda::g_parLexMode = 1;
+        leyenda::g_parLexChunk = chunk;
+        uint32_t p1 = 0;
+        std::string t1;
+        const std::vector<uint8_t> par = render(ctx, path, p1, &t1);
+        CHECK(par == one);
+        CHECK(t1 == t0);
+        CHECK_EQ(p1, p0);
+    }
+    leyenda::g_parLexMode = 0;
+    leyenda::g_parLexChunk = 0;
+    lp_context_destroy(ctx);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("fork-join: a piece's exception reaches the caller once every piece has run") {
+    for (int thrower : {0, 3}) {  // the caller's own piece, then a thread's
+        std::atomic<int> ran{0};
+        bool caught = false;
+        try {
+            leyenda::forkJoin(6, [&](int i) {
+                if (i == thrower) throw std::runtime_error("piece");
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));  // still running when the other throws
+                ++ran;
+            });
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        CHECK(caught);
+        CHECK(ran.load() == 5);  // every other piece finished before the call returned
+    }
+    std::atomic<int> sum{0};
+    leyenda::forkJoin(4, [&](int i) { sum += i + 1; });
+    CHECK(sum.load() == 10);
+    leyenda::forkJoin(0, [&](int) { sum = -1; });
+    CHECK(sum.load() == 10);
+}
+
+TEST_CASE("numbers: the fast reading agrees with the general one, or leaves the token to it") {
+    uint32_t seed = 99;
+    const auto next = [&](uint32_t n) {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 9) % n;
+    };
+    const std::string chars = "00123456789.-+ex /";
+    size_t plain = 0, left = 0;
+    for (int i = 0; i < 300000; ++i) {
+        std::string t;
+        if (i % 3) {  // ordinary: a sign or none, digits, a point somewhere or none
+            if (next(3) == 0) t += '-';
+            const uint32_t digits = 1 + next(18), point = next(24);
+            for (uint32_t k = 0; k < digits; ++k) {
+                if (k == point) t += '.';
+                t += char('0' + next(10));
+            }
+            if (point == digits) t += '.';
+        } else {
+            for (uint32_t k = 0, n = 1 + next(8); k < n; ++k) t += chars[next(uint32_t(chars.size()))];
+        }
+        t += " \n[(/%x"[next(7)];
+        const size_t token = t.size();
+        t += std::string(next(4) ? 24 : next(24), ' ');
+        const uint8_t* const b = reinterpret_cast<const uint8_t*>(t.data());
+        const uint8_t* const e = b + t.size();
+        const uint8_t *p = b, *q = b;
+        double v = 0;
+        if (!leyenda::fastpath::plainNumber(p, e, v)) {
+            CHECK(p == b);
+            ++left;
+            continue;
+        }
+        ++plain;
+        bool isInt = false;
+        int64_t iv = 0;
+        const double w = leyenda::parseNumber(q, e, isInt, iv);
+        CHECK_MSG(p == q && !leyenda::malformedNumber(b, q, e) && std::memcmp(&v, &w, sizeof v) == 0, t.substr(0, token));
+    }
+    CHECK(plain > 50000);
+    CHECK(left > 50000);
+}
+
+TEST_CASE("numbers: tokens close to an ordinary number are left to the general reading") {
+    double v = 0;
+    const auto takes = [&](const std::string& t) {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(t.data());
+        const uint8_t* const b = p;
+        const bool ok = leyenda::fastpath::plainNumber(p, b + t.size(), v);
+        CHECK_MSG(ok ? p > b : p == b, t);
+        return ok;
+    };
+    const std::string pad(24, ' ');
+    for (const char* t : {"1e5", "1E-3", "2.5e2", "+7", "+.5", "-.", ".", "-", "--4", "+-4", "..", "1..2", "1.2.3", "-..5", "3l",
+                          "3.l", "1-2", "1.-2", "1234567890123456", "0.1234567890123456", "123456789012345.6",
+                          "00000000000000000001", "99999999999999999999999", "1e999", "0x10", "1_0"})
+        CHECK_MSG(!takes(t + pad), t);
+    // The contents end inside the number or right after it: more might follow.
+    for (const char* t : {"1", "-", "12.", "12.5", "-0.25", "123456789012345"}) CHECK_MSG(!takes(t), t);
+    // Ordinary ones, their zero's sign and their ends.
+    const auto is = [&](const std::string& t, double want) {
+        CHECK_MSG(takes(t + pad) && std::memcmp(&v, &want, sizeof v) == 0, t);
+    };
+    is("0", 0.0);
+    is("-0", 0.0);
+    is("-0.0", -0.0);
+    is(".5", 0.5);
+    is("-.5", -0.5);
+    is("5.", 5.0);
+    is("007", 7.0);
+    is("123456789012345", 123456789012345.0);
+    is("-99999.9999999999", -99999.9999999999);
+    is("0.00000000000001", 0.00000000000001);
+    for (const char* end : {"/N", "[", "(s)", "<41>", "%c", "]", ")", "\n", "\r"}) CHECK_MSG(takes("12.5" + std::string(end) + pad) && v == 12.5, end);
+}
+
+namespace {
+
+// The page drawn on one thread, then several times in segments of each size: every picture must be the same.
+// With 'whole', the page on one thread is that of its contents read whole, not through a window.
+void sameHoweverCut(const std::string& pdf, const char* name, bool whole = false) {
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/" + name + ".pdf";
+    std::ofstream(path, std::ios::binary).write(pdf.data(), std::streamsize(pdf.size()));
+    const auto draw = [&](int mode, uint32_t ops) {
+        lp_context_options co;  // a context each time: its fonts start with no glyph loaded
+        lp_context_options_init(&co);
+        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(&co, &ctx) == LP_OK);
+        leyenda::g_parLexMode = whole && mode == 2 ? 2 : 1;
+        leyenda::g_parInterpMode = mode;
+        leyenda::g_parInterpOps = ops;
+        uint32_t problems = 0;
+        std::vector<uint8_t> px = render(ctx, path, problems);
+        lp_context_destroy(ctx);
+        return px;
+    };
+    const std::vector<uint8_t> one = draw(2, 0);
+    CHECK(!one.empty());
+    for (const uint32_t ops : {3u, 17u, 60u, 200u})
+        for (int run = 0; run < 4; ++run) CHECK_MSG(draw(1, ops) == one, std::string(name) + ", segments of " + std::to_string(ops));
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
+    std::remove(path.c_str());
+}
+
+std::string pageOf(const std::string& contents, const std::string& resources, const std::string& extra = "",
+                   const std::string& more = "") {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] /Contents 4 0 R /Resources << " + resources + " >> >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(contents)));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>");
+    if (!extra.empty()) b.add(extra);  // object 7
+    if (!more.empty()) b.add(more);    // object 8
+    return b.build();
+}
+
+}  // namespace
+
+TEST_CASE("parallel interpretation: once the page's thread draws the rest itself, it keeps the order") {
+    // Translucent shapes filled and stroked at once need groups, which the segments' threads leave to the page's
+    // thread; after a few in a row it stops giving segments out. Overlapping shapes show any change of order.
+    const auto shapes = [](int n) {
+        std::string s;
+        for (int i = 0; i < n; ++i)
+            s += std::to_string(0.1 * (i % 11)) + " " + std::to_string(0.1 * (i % 7)) + " 0.4 rg " +
+                 std::to_string((i * 37) % 150) + " " + std::to_string((i * 53) % 220) + " 45 50 re B\n";
+        return s;
+    };
+    std::string path = "0.9 0.1 0.2 rg 10 10 m\n";  // longer than a segment: the last cut falls inside it
+    for (int i = 0; i < 900; ++i) path += std::to_string((i * 71) % 190) + " " + std::to_string((i * 43) % 270) + " l\n";
+    path += "h f*\n";
+    const std::string gs = "/ExtGState << /G << /ca 0.6 /CA 0.7 >> >>";
+    sameHoweverCut(pageOf("/G gs 3 w " + shapes(1200), gs), "order-shapes");
+    sameHoweverCut(pageOf("/G gs 3 w " + shapes(40) + path + shapes(40) + path + shapes(300), gs), "order-path");
+    sameHoweverCut(pageOf("/G gs 3 w " + shapes(5) + path + shapes(400), gs), "order-early-path");
+}
+
+TEST_CASE("text without a font draws nothing, on one thread or several") {
+    // Every code of the text shown with no font is, as a number, one of the glyphs the first font has loaded.
+    std::string s = "BT /F1 14 Tf 10 250 Td";
+    for (int i = 33; i < 126; ++i) s += std::string(" (") + (i == '(' || i == ')' || i == '\\' ? "\\" : "") + char(i) + ") Tj" + (i % 20 ? "" : " -100 -16 Td");
+    s += " ET\n";
+    const std::string lost = " 12 TL 20 60 Td ( !\"#$%&) Tj T* (012345) Tj ET\n";
+    const std::string fonts = "/Font << /F1 5 0 R /F2 6 0 R >>";
+    const std::string with = s + "BT /Missing 30 Tf" + lost + "BT /F2 10 Tf 5 5 Td (end) Tj ET";
+    const std::string without = s + "BT /F2 10 Tf 5 5 Td (end) Tj ET";
+    sameHoweverCut(pageOf(with, fonts), "no-font");
+    const auto alone = [](const std::string& pdf) {
+        const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/no-font-alone.pdf";
+        std::ofstream(path, std::ios::binary).write(pdf.data(), std::streamsize(pdf.size()));
+        lp_context_options co;
+        lp_context_options_init(&co);
+        co.font_dir = LEYENDA_TEST_FONT_DIR;
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(&co, &ctx) == LP_OK);
+        uint32_t problems = 0;
+        std::vector<uint8_t> px = render(ctx, path, problems);
+        lp_context_destroy(ctx);
+        std::remove(path.c_str());
+        return px;
+    };
+    CHECK(alone(pageOf(with, fonts)) == alone(pageOf(without, fonts)));
+}
+
+TEST_CASE("parallel interpretation: clips above a soft mask come back when the mask is replaced") {
+    // Each block sets a mask, clips above it, then ends the mask under the clip, which is pushed again: the one of
+    // this block, not of one before. Plain shapes between blocks let segments start and end anywhere.
+    std::string s;
+    for (int i = 0; i < 120; ++i) {
+        const std::string x = std::to_string((i * 37) % 150), y = std::to_string((i * 53) % 230);
+        s += "q /M gs " + x + " " + y + " m " + x + " " + std::to_string((i * 53) % 230 + 40) + " l 190 " + y + " l h W n\n";
+        for (int k = 0; k < i % 9; ++k) s += "0.2 0.6 0." + std::to_string(k) + " rg " + x + " " + y + " 9 9 re f\n";
+        s += "q " + x + " " + y + " 30 25 re W* n /N gs 0." + std::to_string(i % 10) + " 0.3 0.5 rg 0 0 200 280 re f Q\n";
+        s += "0.8 0." + std::to_string(i % 7) + " 0.1 rg 0 0 200 280 re f Q\n";
+        for (int k = 0; k < i % 13; ++k) s += std::to_string((i + k * 31) % 190) + " " + y + " 5 5 re f\n";
+    }
+    sameHoweverCut(pageOf(s, "/ExtGState << /M << /SMask << /S /Luminosity /G 7 0 R >> >> /N << /SMask /None >> >>",
+                          streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS "
+                                    "/DeviceGray >>", "0.6 g 0 0 200 280 re f")),
+                   "mask-clips");
+}
+
+TEST_CASE("parallel interpretation: text that clips, in a mode set long before it, clips the same") {
+    // The mode is set once per block, before other shapes, so segments may start between it and the text.
+    std::string s;
+    for (int i = 0; i < 60; ++i) {
+        const std::string x = std::to_string((i * 37) % 120), y = std::to_string((i * 53) % 240);
+        const std::string mode = std::to_string(4 + i % 4);
+        s += "q " + mode + " Tr 0.4 0.1 0.7 rg\n";
+        for (int k = 0; k < i % 11; ++k) s += std::to_string((i + k * 31) % 190) + " " + y + " 5 5 re f\n";
+        s += "BT /F2 40 Tf " + x + " " + y + " Td (Clip) Tj ET\n";
+        if (i % 3 == 0) s += "BT /F1 30 Tf 9 TL " + x + " " + y + " Td 1 0 (ab) \" (cd) ' ET\n";
+        for (int k = 0; k < 1 + i % 6; ++k) s += "0.9 0." + std::to_string(k) + " 0.2 rg 0 " + std::to_string(k * 9 + i) + " 200 90 re f\n";
+        s += "Q 0.1 0.8 0.3 rg " + y + " " + x + " 7 7 re f\n";
+    }
+    sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >>"), "text-clips");
+}
+
+TEST_CASE("inline images longer than the window contents are read through end where they do read whole") {
+    // Samples full of " EI Q q ": only the size, /L or the zlib stream's end tell where the data ends. The last
+    // image is small, and lies across a window's end or not depending on the filler before it.
+    const auto samples = [](size_t n) {
+        std::string d;
+        while (d.size() < n) d += " EI Q q 1 0 0 rg 0 0 200 280 re f ";
+        d.resize(n);
+        return d;
+    };
+    const auto stored = [](const std::string& data) {  // a zlib stream of stored blocks
+        std::string z = "\x78\x01";
+        for (size_t k = 0; k < data.size();) {
+            const size_t n = std::min<size_t>(65535, data.size() - k);
+            z += char(k + n == data.size() ? 1 : 0);
+            for (const size_t v : {n, ~n}) z += char(v & 0xff), z += char((v >> 8) & 0xff);
+            z.append(data, k, n);
+            k += n;
+        }
+        uint32_t a = 1, b = 0;
+        for (const unsigned char ch : data) a = (a + ch) % 65521, b = (b + a) % 65521;
+        for (int sh = 24; sh >= 0; sh -= 8) z += char(((b << 16 | a) >> sh) & 0xff);
+        return z;
+    };
+    const std::string big = samples(2100 * 2000), packed = stored(big);
+    const std::string dims = "BI /W 2100 /H 2000 /BPC 8 /CS /G ";
+    const std::string end = "\nEI Q 0 0.5 0 rg 150 10 40 40 re f ";
+    const std::pair<const char*, std::string> cases[] = {
+        {"raw", dims + "ID " + big + end},
+        {"flate", dims + "/F /Fl ID " + packed + end},
+        {"length", dims + "/F [/Fl] /L " + std::to_string(packed.size()) + " ID " + packed + end},
+    };
+    for (const auto& [name, image] : cases)
+        sameHoweverCut(pageOf("q 100 0 0 100 10 100 cm " + image, ""), (std::string("inline-") + name).c_str(), true);
+    for (const size_t before : {0u, 40u, 90u, 130u}) {
+        const size_t window = size_t(1) << 20;
+        const std::string head = "0 0 1 rg 5 5 20 20 re f %";
+        sameHoweverCut(pageOf(head + std::string(window - before - head.size(), 'x') + "\nq 50 0 0 50 10 100 cm BI /W 8 /H 8 "
+                              "/BPC 8 /CS /G ID " + samples(64) + end, ""), "inline-edge", true);
+    }
+}
+
+TEST_CASE("parallel interpretation: a state whose soft mask was replaced comes back the same") {
+    // A mask with two clips above it (one deeper than the mask's own place takes the other's); inside q ... Q, another mask with another clip in its place. The Q brings the
+    // first ones back, a q ... Q pair follows, and then the first mask is ended under its clips.
+    std::string s;
+    for (int i = 0; i < 100; ++i) {
+        const std::string x = std::to_string((i * 37) % 120), y = std::to_string((i * 53) % 200);
+        const auto fills = [&](int n, const char* rgb) {
+            std::string f = std::string(rgb) + " rg\n";
+            for (int k = 0; k < n; ++k) f += std::to_string((i * 7 + k * 31) % 190) + " " + std::to_string((i * 11 + k * 17) % 270) + " 9 9 re f\n";
+            return f;
+        };
+        s += "q /M gs " + x + " " + y + " 90 60 re W n\n" + std::to_string((i * 37) % 120 + 30) + " " + y +
+             " 90 40 re W n\n" + fills(i % 5, "0.2 0.6 0.1");
+        s += "q /L gs " + y + " " + x + " 40 90 re W n\n" + fills(1 + i % 7, "0.7 0.1 0.5");
+        s += "0 0 200 280 re f\n" + fills(i % 11, "0.1 0.2 0.9") + "Q\n" + fills(i % 6, "0.9 0.6 0.1");
+        s += "q 1 0 0 1 3 3 cm " + fills(1 + i % 3, "0.3 0.3 0.3") + "Q\n";
+        s += "/N gs 0.5 0.8 0.9 rg 0 0 200 280 re f Q\n" + fills(i % 13, "0.4 0.9 0.4");
+    }
+    std::string mask2 = "0.3 g 0 0 200 280 re f";
+    mask2 = "<< /Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS /DeviceGray >> /Length " +
+            std::to_string(mask2.size()) + " >>\nstream\n" + mask2 + "\nendstream";
+    sameHoweverCut(pageOf(s, "/ExtGState << /M << /SMask << /S /Luminosity /G 7 0 R >> >> /L << /SMask << /S /Luminosity /G 8 0 R "
+                             ">> >> /N << /SMask /None >> >>",
+                          streamObj("/Type /XObject /Subtype /Form /BBox [0 0 200 280] /Group << /S /Transparency /CS "
+                                    "/DeviceGray >>", "0.6 g 0 0 200 280 re f"), mask2),
+                   "mask-back");
 }

@@ -188,6 +188,28 @@ internal object Native {
     @JvmStatic external fun signSessionClose(handle: Long)
     @JvmStatic external fun documentSignatureCertificates(handle: Long): Array<ByteArray?>
     @JvmStatic external fun certificateInfo(data: ByteArray): Packed
+    @JvmStatic external fun asicOpen(context: Long, data: ByteArray, nameHint: ByteArray?): Long
+    @JvmStatic external fun asicClose(handle: Long)
+    @JvmStatic external fun asicInfo(handle: Long): Packed
+    @JvmStatic external fun asicBlobs(handle: Long): Array<ByteArray?>
+    @JvmStatic external fun asicCreate(
+        context: Long, kind: Int, names: Array<ByteArray>, data: Array<ByteArray>, time: Long,
+    ): Long
+    @JvmStatic external fun asicData(handle: Long): ByteArray
+    @JvmStatic external fun asicSignPrepare(
+        handle: Long, certificate: ByteArray, chain: Array<ByteArray>, keyType: Int, digest: Int,
+        objects: Array<ByteArray>?, rootfile: ByteArray?, time: Long, policy: Int, commitment: Int,
+        country: ByteArray?, locality: ByteArray?, tsaPolicy: ByteArray?,
+    ): Long
+    @JvmStatic external fun asicTimestampPrepare(handle: Long, digest: Int, policy: ByteArray?): Long
+    @JvmStatic external fun asicSessionData(handle: Long, what: Int): ByteArray?
+    @JvmStatic external fun asicSessionLoad(data: ByteArray): Long
+    @JvmStatic external fun asicSessionSetSignature(handle: Long, value: ByteArray, raw: Boolean)
+    @JvmStatic external fun asicSessionSetTimestamp(handle: Long, reply: ByteArray)
+    @JvmStatic external fun asicSessionWrite(handle: Long, asic: Long): Long
+    @JvmStatic external fun asicSessionClose(handle: Long)
+    @JvmStatic external fun asicValidationBegin(asic: Long): Long
+    @JvmStatic external fun asicValidationApply(validation: Long, asic: Long, signature: Int): Long
     @JvmStatic external fun signCheck(handle: Long): IntArray
     @JvmStatic external fun documentSaveCleanScans(handle: Long, path: ByteArray, resolution: Double, cancel: Long)
     @JvmStatic external fun documentOcr(
@@ -276,11 +298,11 @@ internal object Native {
     ): Int
     @JvmStatic external fun pageRender(
         handle: Long, pixels: ByteArray, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
+        background: Int, threads: Int, thinLines: Int, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
     @JvmStatic external fun pageRenderBuffer(
         handle: Long, buffer: ByteBuffer, width: Int, height: Int, stride: Int, format: Int, matrix: DoubleArray,
-        background: Int, threads: Int, thinLines: Boolean, look: IntArray, cancel: Long, layers: Long, display: Long,
+        background: Int, threads: Int, thinLines: Int, look: IntArray, cancel: Long, layers: Long, display: Long,
     )
     @JvmStatic external fun pageDiff(a: Long, b: Long, doubles: DoubleArray, ints: IntArray, cancel: Long): Long
     @JvmStatic external fun diffData(handle: Long): DoubleArray
@@ -306,7 +328,7 @@ internal object Native {
     @JvmStatic external fun viewSetLayout(handle: Long, rects: DoubleArray)
     @JvmStatic external fun viewSetCrops(handle: Long, boxes: DoubleArray)
     @JvmStatic external fun viewSetRender(
-        handle: Long, background: Int, thinLines: Boolean, look: IntArray, layers: Long, display: Long,
+        handle: Long, background: Int, thinLines: Int, look: IntArray, layers: Long, display: Long,
     )
     @JvmStatic external fun viewUpdate(handle: Long, area: DoubleArray, flags: Int)
     @JvmStatic external fun viewTakeReady(handle: Long, cap: Int): Packed

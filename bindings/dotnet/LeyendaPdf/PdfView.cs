@@ -334,7 +334,7 @@ public sealed class PdfView : IDisposable
         p.background = background;
         if (options is not null)
         {
-            p.thin_lines = options.ThinLines ? 1 : 0;
+            p.thin_lines = (int)options.ThinLines;
             p.look = (uint)options.Look;
             p.paper = options.Paper;
             p.text_darken = options.TextDarken;
@@ -345,6 +345,7 @@ public sealed class PdfView : IDisposable
             p.scan_bold = options.ScanBold;
             p.overprint = (int)options.Overprint;
             p.glyphs = (int)options.Glyphs;
+            p.max_pixels = options.MaxPixels;
         }
         SafeHandle? layers = options?.Layers?.Handle;
         lock (gate)

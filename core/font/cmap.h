@@ -27,7 +27,8 @@ public:
     const std::string& useCMap() const { return use_; }
     // The CMap named by usecmap: codes this one does not map (and its codespace, when it has none) come from it.
     void setParent(std::shared_ptr<const CMap> parent) { parent_ = std::move(parent); }
-    // CID of a code; 'found' says whether a mapping covered it (else 0, the notdef CID).
+    // CID of a code; 'found' says whether a CID mapping covered it. Else the CID of its notdef mapping, or 0
+    // (ISO 32000-1 9.7.6.3).
     uint32_t cid(uint32_t code, bool* found = nullptr) const;
     // UTF-32 of a code into out (up to cap); returns the count, 0 when unmapped.
     int unicode(uint32_t code, char32_t* out, int cap) const;
@@ -39,6 +40,8 @@ private:
     std::vector<Space> spaces_;
     std::unordered_map<uint32_t, uint32_t> cidSingle_;
     std::vector<CidRange> cidRanges_;
+    std::unordered_map<uint32_t, uint32_t> notdefSingle_;  // notdefchar / notdefrange: the CID of codes unmapped
+    std::vector<CidRange> notdefRanges_;
     std::unordered_map<uint32_t, std::u32string> uniSingle_;
     std::vector<UniRange> uniRanges_;
     std::string use_;
@@ -46,6 +49,7 @@ private:
     bool vertical_ = false;
     size_t minLen_ = 1;
     void addSpace(const std::string& lo, const std::string& hi);
+    bool notdefCid(uint32_t code, uint32_t& cid) const;
 };
 
 // UTF-16BE bytes (a ToUnicode destination) to UTF-32.

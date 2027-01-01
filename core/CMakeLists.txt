@@ -3,6 +3,7 @@
 add_library(leyenda_core STATIC
   io/byte_source.cpp
   io/partial_source.cpp
+  io/zip.cpp
   io/system_pages.cpp
   syntax/crypto.cpp
   syntax/document.cpp
@@ -18,12 +19,14 @@ add_library(leyenda_core STATIC
   syntax/rewrite.cpp
   codec/ccitt.cpp
   codec/jbig2.cpp
+  function/fast_calculator.cpp
   function/function.cpp
   function/intloop.cpp
   function/intloop_x86.cpp
   function/intloop_avx2.cpp
   function/intloop_avx512.cpp
   cpu/cpu.cpp
+  cpu/big_stack.cpp
   color/cmyk.cpp
   color/display.cpp
   color/color.cpp
@@ -31,6 +34,7 @@ add_library(leyenda_core STATIC
   font/cmap.cpp
   font/subset.cpp
   font/font.cpp
+  font/cff_budget.cpp
   font/system_fonts.cpp
   text/bidi.cpp
   text/text.cpp
@@ -60,6 +64,8 @@ add_library(leyenda_core STATIC
   sign/certinfo.cpp
   sign/pubkey.cpp
   sign/appearance.cpp
+  sign/asic.cpp
+  sign/asic_write.cpp
   scan/textlines.cpp
   scan/clean.cpp
   scan/crop.cpp
@@ -71,6 +77,8 @@ add_library(leyenda_core STATIC
   content/parlex.cpp
   displaylist/compact.cpp
   raster/raster.cpp
+  fastpath/fast_clip_chain.cpp
+  fastpath/fast_clip_rings.cpp
   raster/separations.cpp
   raster/looks.cpp
   raster/rkernels.cpp
@@ -103,6 +111,18 @@ else()
   else()
     target_sources(leyenda_core PRIVATE gpu/gpu_none.cpp)
   endif()
+endif()
+# Type 1 shadings: each pixel's domain point through /Matrix's inverse as written (ON), or through one composed
+# device-to-domain matrix (OFF). Both are as exact; an iterated function can answer differently an ulp away.
+option(LEYENDA_SHADING_MATRIX_AS_WRITTEN "Map type 1 shading pixels through /Matrix's inverse as written" ON)
+if(NOT LEYENDA_SHADING_MATRIX_AS_WRITTEN)
+  target_compile_definitions(leyenda_core PRIVATE LEYENDA_SHADING_COMPOSED_MATRIX=1)
+endif()
+# Pattern cells under two device pixels inside a turned pattern: drawn and averaged over each pixel's area (ON),
+# or painted in their mean colour (OFF), which shows no moire.
+option(LEYENDA_PATTERN_AREA_AVERAGE "Average fine pattern cells nested in turned patterns over each pixel's area" ON)
+if(NOT LEYENDA_PATTERN_AREA_AVERAGE)
+  target_compile_definitions(leyenda_core PRIVATE LEYENDA_PATTERN_MEAN_TONE=1)
 endif()
 # Installed fonts: DirectWrite on Windows; fontconfig loaded at run time on Linux.
 if(WIN32)

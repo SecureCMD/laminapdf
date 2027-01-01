@@ -125,6 +125,7 @@ private:
     std::recursive_mutex mu_;
     std::map<const void*, std::unique_ptr<CSInfo>> cache_;
     std::map<const Stream*, std::shared_ptr<IccLink>> links_;
+    std::map<std::string, std::shared_ptr<IccLink>> calLinks_;  // CalRGB / CalGray, by their numbers
     std::shared_ptr<CmykGrid> ownCmyk_;
     const CmykGrid* cmyk_ = nullptr;
     int plane_ = -1;
@@ -135,5 +136,13 @@ private:
     bool grayAsInk_ = false;
     std::unique_ptr<ColorStore> maskView_;  // gray as gray, for soft masks (when grayAsInk_)
 };
+
+namespace color_detail {
+// The CMYK grid nodes (CmykGrid::kBytes) of a CMYK output profile, as an output intent gets them: on several
+// threads (parallel), or through lcms's own optimised transform. False if 'icc' is not a usable CMYK profile.
+bool cmykProfileNodes(const uint8_t* icc, size_t len, uint8_t* nodes, bool parallel);
+// The same nodes' K axis only (C = M = Y = 0): 17 nodes, 51 bytes.
+bool cmykProfileKeyNodes(const uint8_t* icc, size_t len, uint8_t* key);
+}  // namespace color_detail
 
 }  // namespace leyenda

@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "displaylist/display_list.h"
+#include "fastpath/fast_short_paths.h"
 #include "cpu/per_thread.h"
 
 namespace leyenda {
@@ -125,6 +126,86 @@ void decodePathInto(const DL& d, const Cmd& c, uint8_t* verbsOut, float* ptsOut)
     }
 }
 
+bool fillWindsBothWays(const uint8_t* verbs, uint32_t nv, const float* pts) {
+    struct SubBox { float x0, y0, x1, y1; int8_t sign; bool hole; };
+    std::vector<SubBox> B;
+    double area = 0, sx = 0, sy = 0, px = 0, py = 0;
+    float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+    bool open = false, pos = false, neg = false;
+    auto close = [&] {
+        if (open) {
+            area += px * sy - sx * py;
+            const int8_t sg = area > 0 ? 1 : area < 0 ? -1 : 0;
+            if (sg && std::fabs(area) > 1e-9 * std::max(1.0, double(bx1 - bx0) * double(by1 - by0))) {
+                B.push_back({bx0, by0, bx1, by1, sg, false});
+                (sg > 0 ? pos : neg) = true;
+            }
+        }
+        area = 0;
+        open = false;
+    };
+    auto to = [&](double x, double y) {
+        area += px * y - x * py;
+        px = x;
+        py = y;
+        bx0 = std::min(bx0, float(x)); by0 = std::min(by0, float(y));
+        bx1 = std::max(bx1, float(x)); by1 = std::max(by1, float(y));
+    };
+    const float* p = pts;
+    for (uint32_t i = 0; i < nv; ++i) {
+        switch (Verb(verbs[i])) {
+            case Verb::Move: close(); sx = px = p[0]; sy = py = p[1]; bx0 = bx1 = p[0]; by0 = by1 = p[1]; open = true; p += 2; break;
+            case Verb::Line: to(p[0], p[1]); p += 2; break;
+            case Verb::Cubic: to(p[0], p[1]); to(p[2], p[3]); to(p[4], p[5]); p += 6; break;
+            case Verb::Close: close(); break;
+        }
+    }
+    close();
+    if (!pos || !neg) return false;
+    std::vector<uint32_t> order(B.size()), live;
+    for (uint32_t i = 0; i < B.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return B[a].x0 < B[b].x0; });
+    constexpr size_t kMaxTests = size_t(1) << 21;
+    size_t tests = 0;
+    // pair(i, j) for every two boxes whose x ranges meet (touching included); false: stop
+    auto sweep = [&](auto&& pair) {
+        live.clear();
+        for (uint32_t i : order) {
+            const SubBox& b = B[i];
+            const float eps = 1e-4f * std::max({b.x1 - b.x0, b.y1 - b.y0, 1e-6f});
+            size_t k = 0;
+            bool go = true;
+            for (uint32_t j : live) {
+                if (B[j].x1 + eps < b.x0) continue;  // ended before this one
+                live[k++] = j;
+                if (go && (++tests > kMaxTests || !pair(i, j, eps))) go = false;
+            }
+            if (!go) return false;
+            live.resize(k);
+            live.push_back(i);
+        }
+        return true;
+    };
+    auto inside = [](const SubBox& a, const SubBox& o) { return a.x0 >= o.x0 && a.x1 <= o.x1 && a.y0 >= o.y0 && a.y1 <= o.y1; };
+    if (!sweep([&](uint32_t i, uint32_t j, float) {
+            SubBox &a = B[i], &b = B[j];
+            if (a.sign != b.sign) {
+                if (inside(a, b)) a.hole = true;
+                if (inside(b, a)) b.hole = true;
+            }
+            return true;
+        }))
+        return true;  // too many to compare
+    bool found = false;
+    if (!sweep([&](uint32_t i, uint32_t j, float eps) {
+            const SubBox &a = B[i], &b = B[j];
+            found = a.sign != b.sign && !a.hole && !b.hole && a.y0 <= b.y1 + eps && b.y0 <= a.y1 + eps;
+            return !found;
+        }))
+        return true;
+    return false;
+}
+
 PathData decodePath(const DL& d, const Cmd& c, PathScratch& s) {
     s.reserve(c.b, c.c);
     decodePathInto(d, c, s.verbs.get(), s.pts.get());
@@ -171,6 +252,7 @@ struct CompactState {
     DL::Vec<Seen> seen;
     size_t used = 0;
     size_t dedup = 0, chunked = 0;
+    bool shortPaths = false;  // the fast path for short paths may encode those it fits
     std::vector<uint32_t> subStart, subPt;
     // The last large paths encoded, as they came in: one met again takes the same encoding without being
     // encoded again (clips pushed again many times over).
@@ -235,12 +317,14 @@ void rangeOf(const DL& d, uint32_t from, uint32_t to, float& mx, float& my, floa
 // box step. Reads and writes nothing else of the DL, so that it can run beside the interpreter.
 void encodeCmds(Cmd* cmds, uint32_t n, const uint8_t* verbs, const float* pts, float fs, CompactState& s) {
     const float q = s.q;
+    if (s.shortPaths) fastpath::ShortPaths::reserve(s, n);
     if (s.seen.empty()) s.seen.assign(1024, CompactState::Seen{0, 0, 0, 0});
     for (uint32_t ci = 0; ci < n; ++ci) {
         Cmd& c = cmds[ci];
         if (c.op != Op::Path && c.op != Op::ClipPush) continue;
         const uint8_t* v = verbs + c.a;
         const float* pt = pts + size_t(c.c) * 2;
+        if (s.shortPaths && fastpath::ShortPaths::encode(s, c, v, pt, fs)) continue;
         DL::Vec<uint8_t>& g = s.g;
         s.subStart.clear(); s.subPt.clear();
         uint32_t np = 0;
@@ -466,11 +550,12 @@ bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy) {
     return true;
 }
 
-bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out) {
+bool compactPiece(const DL& d, float q, int32_t ox, int32_t oy, CompactPiece& out, bool shortPaths) {
     float mx = 1e30f, my = 1e30f, ext = 0;
     rangeOf(d, 0, uint32_t(d.cmds.size()), mx, my, ext);
     if (!(ext / q <= kMaxQuanta)) return false;
     out.s = std::make_shared<CompactState>();
+    out.s->shortPaths = shortPaths;
     out.s->q = q;
     out.s->ox = ox;
     out.s->oy = oy;
@@ -523,6 +608,34 @@ std::pair<size_t, size_t> compactDL(PageDL& pd) {
         for (const Cmd& c : pd.dls[i].cmds)
             if (c.op == Op::Instance && c.b < pd.dls.size() && c.b > i)
                 scale[c.b] = std::max(scale[c.b], scale[i] * std::max(1e-6, pd.dls[i].mats[c.a].scale()));
+    }
+    // The cell of a tiling pattern is drawn at its pattern matrix's scale in each DL painting with it, which can
+    // be thousands (a cell a hundredth of a unit wide filling a page): raised to it, with the forms inside, until
+    // nothing changes (a few rounds: cells and forms may come in any order).
+    for (int round = 0; round < 4; ++round) {
+        bool raised = false;
+        auto raise = [&](uint32_t to, double s) {
+            s = std::min(s, 1e9);
+            if (to >= scale.size() || !(s > scale[to])) return;
+            scale[to] = s;
+            raised = true;
+        };
+        for (size_t i = 0; i < pd.dls.size(); ++i)
+            for (const Cmd& c : pd.dls[i].cmds) {
+                if (c.op == Op::Instance) {
+                    if (c.b < pd.dls.size() && c.b > i) raise(c.b, scale[i] * std::max(1e-6, pd.dls[i].mats[c.a].scale()));
+                    continue;
+                }
+                const bool painted = c.op == Op::Path || c.op == Op::Glyphs || (c.op == Op::Image && (c.flags & kStencil));
+                if (!painted || c.paint >= pd.paints.size()) continue;
+                const Paint& p = pd.paints[c.paint];
+                for (uint16_t ref : {p.fillShade, p.strokeShade}) {
+                    if (ref == 0 || ref > pd.shadings.size()) continue;
+                    const Shading& S = pd.shadings[ref - 1];
+                    if (S.type == Shading::kTiling) raise(S.cell, scale[i] * std::max(1e-6, S.m.scale()));
+                }
+            }
+        if (!raised) break;
     }
     for (size_t i = 0; i < pd.dls.size(); ++i) {
         DL& d = pd.dls[i];

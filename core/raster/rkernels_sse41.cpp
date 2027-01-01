@@ -5,6 +5,11 @@
 // portable build, so none here either.
 #include "raster/rkernels.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <utility>
+
 #include <cstring>
 
 #if defined(LEYENDA_CPU_X86)
@@ -360,7 +365,199 @@ void areaRow(uint32_t* p, int n, const uint16_t* a, const uint16_t* b, const uin
     areaRowTail(p, x, n, a, b, c, w0, w1, w2);
 }
 
-const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow};
+// m ? a : b, lane by lane.
+inline __m128 gradSel(__m128 m, __m128 a, __m128 b) { return _mm_blendv_ps(b, a, m); }
+// The lanes where gradPoint's ok(u) holds: not r0 + u * dr < 0, nor u < 0 unextended, nor u > 1 unextended.
+inline __m128 gradOk(__m128 u, __m128 vr0, __m128 vdr, __m128 no0, __m128 no1) {
+    const __m128 zero = _mm_set1_ps(0.f), one = _mm_set1_ps(1.f);
+    __m128 bad = _mm_cmplt_ps(_mm_add_ps(vr0, _mm_mul_ps(u, vdr)), zero);
+    bad = _mm_or_ps(bad, _mm_and_ps(_mm_cmplt_ps(u, zero), no0));
+    bad = _mm_or_ps(bad, _mm_and_ps(_mm_cmpgt_ps(u, one), no1));
+    return _mm_xor_ps(bad, _mm_castsi128_ps(_mm_set1_epi32(-1)));
+}
+
+// gradPoint four pixels at a time: the same operations in the same order (no fused multiply-add, as in the
+// portable build), each branch a lane mask. The colours are looked up one by one.
+void gradRowLanes(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+    const double cy = g.ic * y, dy = g.id * y;  // gradPoint's g.ic * y and g.id * y, the same for the row
+    const __m128d ia = _mm_set1_pd(g.ia), ib = _mm_set1_pd(g.ib), ie = _mm_set1_pd(g.ie), ifn = _mm_set1_pd(g.ifn);
+    const __m128d vcy = _mm_set1_pd(cy), vdy = _mm_set1_pd(dy);
+    const __m128 zero = _mm_set1_ps(0.f), one = _mm_set1_ps(1.f), half = _mm_set1_ps(0.5f);
+    const __m128 no0 = _mm_castsi128_ps(_mm_set1_epi32(g.extend0 ? 0 : -1));
+    const __m128 no1 = _mm_castsi128_ps(_mm_set1_epi32(g.extend1 ? 0 : -1));
+    const __m128 box = _mm_castsi128_ps(_mm_set1_epi32(g.hasBBox ? -1 : 0));
+    const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+    const __m128 bx0 = _mm_set1_ps(g.bbox[0]), by0 = _mm_set1_ps(g.bbox[1]), bx1 = _mm_set1_ps(g.bbox[2]),
+                 by1 = _mm_set1_ps(g.bbox[3]);
+    const __m128i iota = _mm_setr_epi32(0, 1, 2, 3);
+    const float rx0 = g.c[0], ry0 = g.c[1], r0 = g.c[2];
+    const float dcx = g.c[3] - rx0, dcy = g.c[4] - ry0, dr = g.c[5] - r0;
+    const bool linear = std::fabs(g.ra) < 1e-9f * (dcx * dcx + dcy * dcy + dr * dr + 1e-30f);
+    const __m128 vr0 = _mm_set1_ps(r0), vdr = _mm_set1_ps(dr), vra = _mm_set1_ps(g.ra);
+    alignas(16) float tv[4];
+    alignas(16) uint32_t outside[4], back[4];
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128 xf = _mm_add_ps(_mm_cvtepi32_ps(_mm_add_epi32(_mm_set1_epi32(x0 + i), iota)), half);
+        const __m128d xl = _mm_cvtps_pd(xf), xh = _mm_cvtps_pd(_mm_movehl_ps(xf, xf));
+        const __m128 sx = _mm_movelh_ps(_mm_cvtpd_ps(_mm_add_pd(_mm_add_pd(_mm_mul_pd(ia, xl), vcy), ie)),
+                                        _mm_cvtpd_ps(_mm_add_pd(_mm_add_pd(_mm_mul_pd(ia, xh), vcy), ie)));
+        const __m128 sy = _mm_movelh_ps(_mm_cvtpd_ps(_mm_add_pd(_mm_add_pd(_mm_mul_pd(ib, xl), vdy), ifn)),
+                                        _mm_cvtpd_ps(_mm_add_pd(_mm_add_pd(_mm_mul_pd(ib, xh), vdy), ifn)));
+        __m128 out = _mm_or_ps(_mm_or_ps(_mm_cmplt_ps(sx, bx0), _mm_cmpgt_ps(sx, bx1)),
+                               _mm_or_ps(_mm_cmplt_ps(sy, by0), _mm_cmpgt_ps(sy, by1)));
+        out = _mm_and_ps(out, box);
+        __m128 t, bg;
+        if (g.type == 2) {
+            const __m128 ax = _mm_sub_ps(sx, _mm_set1_ps(g.c[0])), ay = _mm_sub_ps(sy, _mm_set1_ps(g.c[1]));
+            t = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(ax, _mm_set1_ps(g.dx)), _mm_mul_ps(ay, _mm_set1_ps(g.dy))),
+                           _mm_set1_ps(g.il2));
+            const __m128 lt = _mm_cmplt_ps(t, zero);
+            bg = _mm_and_ps(lt, no0);
+            t = gradSel(lt, zero, t);
+            const __m128 gt = _mm_cmpgt_ps(t, one);
+            bg = _mm_or_ps(bg, _mm_and_ps(gt, no1));
+            t = gradSel(gt, one, t);
+        } else {
+            const __m128 px = _mm_sub_ps(sx, _mm_set1_ps(rx0)), py = _mm_sub_ps(sy, _mm_set1_ps(ry0));
+            const __m128 b = _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, _mm_set1_ps(dcx)), _mm_mul_ps(py, _mm_set1_ps(dcy))),
+                                        _mm_mul_ps(vr0, vdr));
+            const __m128 cc = _mm_sub_ps(_mm_add_ps(_mm_mul_ps(px, px), _mm_mul_ps(py, py)), _mm_mul_ps(vr0, vr0));
+            if (linear) {
+                bg = _mm_cmplt_ps(_mm_and_ps(b, absMask), _mm_set1_ps(1e-12f));
+                t = _mm_div_ps(cc, _mm_mul_ps(_mm_set1_ps(2.f), b));
+                bg = _mm_or_ps(bg, _mm_andnot_ps(gradOk(t, vr0, vdr, no0, no1), _mm_castsi128_ps(_mm_set1_epi32(-1))));
+            } else {
+                const __m128 disc = _mm_sub_ps(_mm_mul_ps(b, b), _mm_mul_ps(vra, cc));
+                bg = _mm_cmplt_ps(disc, zero);
+                const __m128 sq = _mm_sqrt_ps(disc);
+                const __m128 t1 = _mm_div_ps(_mm_add_ps(b, sq), vra), t2 = _mm_div_ps(_mm_sub_ps(b, sq), vra);
+                const __m128 sw = _mm_cmplt_ps(t1, t2);  // larger first
+                const __m128 hi = gradSel(sw, t2, t1), lo = gradSel(sw, t1, t2);
+                const __m128 ok1 = gradOk(hi, vr0, vdr, no0, no1), ok2 = gradOk(lo, vr0, vdr, no0, no1);
+                t = gradSel(ok1, hi, lo);
+                bg = _mm_or_ps(bg, _mm_andnot_ps(_mm_or_ps(ok1, ok2), _mm_castsi128_ps(_mm_set1_epi32(-1))));
+            }
+            const __m128 lt = _mm_cmplt_ps(t, zero), gt = _mm_cmplt_ps(one, t);  // std::clamp(t, 0, 1)
+            t = gradSel(lt, zero, gradSel(gt, one, t));
+        }
+        _mm_store_ps(tv, t);
+        _mm_store_ps(reinterpret_cast<float*>(outside), out);
+        _mm_store_ps(reinterpret_cast<float*>(back), bg);
+        for (int k = 0; k < 4; ++k)
+            o[i + k] = outside[k] ? 0 : back[k] ? g.bg : g.lut[lutIndex(tv[k])] | 0xff000000u;
+    }
+    gradRowTail(o, x0, i, n, y, g);
+}
+
+// No step is fused here: a build that fuses the portable arithmetic (FMA enabled for the whole build) gets the
+// portable row.
+void gradRow(uint32_t* o, int x0, int n, float y, const Gradient& g) {
+    static const bool fused = fusesMulAdd();
+    if (fused) gradRowTail(o, x0, 0, n, y, g);
+    else gradRowLanes(o, x0, n, y, g);
+}
+
+// Channel 'sh' of four samples, as floats.
+inline __m128 channel4(__m128i q, int sh) {
+    return _mm_cvtepi32_ps(_mm_and_si128(_mm_srl_epi32(q, _mm_cvtsi32_si128(sh)), _mm_set1_epi32(0xff)));
+}
+
+// x * (1 - f) + y * f, as the portable code writes it.
+inline __m128 mix4(__m128 x, __m128 y, __m128 f, __m128 omf) { return _mm_add_ps(_mm_mul_ps(x, omf), _mm_mul_ps(y, f)); }
+
+// sharpenFraction over two fractions as doubles: std::clamp((f - 0.5) * mag + 0.5, 0, 1).
+inline __m128d sharpen2(__m128d f, __m128d mag) {
+    const __m128d h = _mm_set1_pd(0.5), z = _mm_setzero_pd(), one = _mm_set1_pd(1);
+    __m128d r = _mm_add_pd(_mm_mul_pd(_mm_sub_pd(f, h), mag), h);
+    r = _mm_blendv_pd(r, z, _mm_cmplt_pd(r, z));
+    return _mm_blendv_pd(r, one, _mm_cmpgt_pd(r, one));
+}
+
+inline __m128 sharpen4(__m128 f, double mag) {
+    const __m128d m = _mm_set1_pd(mag);
+    const __m128d lo = sharpen2(_mm_cvtps_pd(f), m), hi = sharpen2(_mm_cvtps_pd(_mm_movehl_ps(f, f)), m);
+    return _mm_movelh_ps(_mm_cvtpd_ps(lo), _mm_cvtpd_ps(hi));
+}
+
+// u < 0 || u >= 1 || v < 0 || v >= 1, two pixels.
+inline __m128d outside2(__m128d u, __m128d v) {
+    const __m128d z = _mm_setzero_pd(), one = _mm_set1_pd(1);
+    return _mm_or_pd(_mm_or_pd(_mm_cmplt_pd(u, z), _mm_cmpge_pd(u, one)), _mm_or_pd(_mm_cmplt_pd(v, z), _mm_cmpge_pd(v, one)));
+}
+
+// imagePixel four pixels a step, the portable arithmetic lane by lane; u and v summed one pixel at a time.
+void sampleRowLanes(uint32_t* col, float* a, int n, const ImageSample& s) {
+    double u = s.u, v = s.v;
+    const __m128d dlw = _mm_set1_pd(double(s.lw)), dlh = _mm_set1_pd(double(s.lh)), h = _mm_set1_pd(0.5), one = _mm_set1_pd(1);
+    const __m128i wmax = _mm_set1_epi32(s.lw - 1), hmax = _mm_set1_epi32(s.lh - 1), z32 = _mm_setzero_si128();
+    const __m128i one32 = _mm_set1_epi32(1);
+    const __m128 onef = _mm_set1_ps(1), k255 = _mm_set1_ps(255), ga = _mm_set1_ps(s.alpha), minCov = _mm_set1_ps(kMinCov);
+    const __m128 halff = _mm_set1_ps(.5f), all = _mm_castsi128_ps(_mm_set1_epi32(-1));
+    const bool shU = s.crisp && s.magU > 1, shV = s.crisp && s.magV > 1;
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        alignas(16) double us[4], vs[4];
+        for (int k = 0; k < 4; ++k, u += s.du, v += s.dv) us[k] = u, vs[k] = v;
+        const __m128d u0 = _mm_load_pd(us), u1 = _mm_load_pd(us + 2), v0 = _mm_load_pd(vs), v1 = _mm_load_pd(vs + 2);
+        const __m128 outside = _mm_shuffle_ps(_mm_castpd_ps(outside2(u0, v0)), _mm_castpd_ps(outside2(u1, v1)), _MM_SHUFFLE(2, 0, 2, 0));
+        if (_mm_movemask_ps(outside) == 0xf) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(col + i), z32);
+            _mm_storeu_ps(a + i, _mm_setzero_ps());
+            continue;
+        }
+        const __m128 sx = _mm_movelh_ps(_mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(u0, dlw), h)), _mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(u1, dlw), h)));
+        const __m128 sy = _mm_movelh_ps(_mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(_mm_sub_pd(one, v0), dlh), h)),
+                                        _mm_cvtpd_ps(_mm_sub_pd(_mm_mul_pd(_mm_sub_pd(one, v1), dlh), h)));
+        const __m128i ix = _mm_cvttps_epi32(_mm_floor_ps(sx)), iy = _mm_cvttps_epi32(_mm_floor_ps(sy));
+        __m128 fx = _mm_sub_ps(sx, _mm_cvtepi32_ps(ix)), fy = _mm_sub_ps(sy, _mm_cvtepi32_ps(iy));
+        if (shU) fx = sharpen4(fx, s.magU);
+        if (shV) fy = sharpen4(fy, s.magV);
+        alignas(16) int32_t x0[4], x1[4], y0[4], y1[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(x0), _mm_max_epi32(_mm_min_epi32(ix, wmax), z32));
+        _mm_store_si128(reinterpret_cast<__m128i*>(x1), _mm_max_epi32(_mm_min_epi32(_mm_add_epi32(ix, one32), wmax), z32));
+        _mm_store_si128(reinterpret_cast<__m128i*>(y0), _mm_max_epi32(_mm_min_epi32(iy, hmax), z32));
+        _mm_store_si128(reinterpret_cast<__m128i*>(y1), _mm_max_epi32(_mm_min_epi32(_mm_add_epi32(iy, one32), hmax), z32));
+        alignas(16) uint32_t t00[4], t10[4], t01[4], t11[4];
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t* r0 = s.src + size_t(y0[k]) * size_t(s.lw);
+            const uint32_t* r1 = s.src + size_t(y1[k]) * size_t(s.lw);
+            t00[k] = r0[x0[k]], t10[k] = r0[x1[k]], t01[k] = r1[x0[k]], t11[k] = r1[x1[k]];
+        }
+        const __m128i q00 = _mm_load_si128(reinterpret_cast<const __m128i*>(t00)), q10 = _mm_load_si128(reinterpret_cast<const __m128i*>(t10));
+        const __m128i q01 = _mm_load_si128(reinterpret_cast<const __m128i*>(t01)), q11 = _mm_load_si128(reinterpret_cast<const __m128i*>(t11));
+        const __m128 omfx = _mm_sub_ps(onef, fx), omfy = _mm_sub_ps(onef, fy);
+        __m128 c[4];
+        for (int k = s.stencil ? 3 : 0; k < 4; ++k) {
+            const __m128 ta = mix4(channel4(q00, 8 * k), channel4(q10, 8 * k), fx, omfx);
+            const __m128 tb = mix4(channel4(q01, 8 * k), channel4(q11, 8 * k), fx, omfx);
+            c[k] = mix4(ta, tb, fy, omfy);
+        }
+        __m128 al = _mm_mul_ps(_mm_div_ps(c[3], k255), ga);
+        if (s.m) {
+            int32_t mb;
+            std::memcpy(&mb, s.m + i, 4);
+            al = _mm_mul_ps(al, _mm_div_ps(_mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(mb))), k255));
+        }
+        const __m128i keep = _mm_castps_si128(_mm_andnot_ps(_mm_or_ps(outside, _mm_cmple_ps(al, minCov)), all));
+        __m128i cv = _mm_set1_epi32(int32_t(s.fill));
+        if (!s.stencil)
+            cv = _mm_or_si128(_mm_or_si128(_mm_cvttps_epi32(_mm_add_ps(c[0], halff)), _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(c[1], halff)), 8)),
+                              _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(c[2], halff)), 16));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(col + i), _mm_and_si128(cv, keep));
+        _mm_storeu_ps(a + i, _mm_and_ps(al, _mm_castsi128_ps(keep)));
+    }
+    sampleRowTail(col, a, i, n, u, v, s);
+}
+
+// No step is fused here: a build that fuses the portable arithmetic gets the portable row.
+void sampleRow(uint32_t* col, float* a, int n, const ImageSample& s) {
+    static const bool fused = fusesMulAdd();
+    if (fused) sampleRowPortable(col, a, n, s);
+    else sampleRowLanes(col, a, n, s);
+}
+
+const Kernels kSse41{spanOpaque, blockOpaque, spanMasked, blockMasked, maskBlock, prefix16, imageRow, areaLine, areaRow, gradRow, sampleRow};
 
 }  // namespace
 #if defined(__clang__)

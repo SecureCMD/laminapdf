@@ -4,8 +4,10 @@
 #include <deque>
 #include <leyendapdf/leyendapdf.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -22,11 +24,22 @@
 #endif
 
 #include "check.h"
+#include "fixtures/asic_container.inc"
 #include "fixtures/generated.inc"
+#include "fixtures/sign_pki.inc"
 #include "pdf_builder.h"
 #include "open_options.h"
+#include "io/zip.h"
+#include "sign/cms.h"
 
 using namespace leyenda::test;
+
+#define REQUIRE(cond)                       \
+    do {                                    \
+        const bool required_ = bool(cond);  \
+        CHECK(required_);                   \
+        if (!required_) return;             \
+    } while (0)
 
 namespace {
 
@@ -92,6 +105,65 @@ TEST_CASE("c api: a page fills a bitmap of a given size exactly") {
     double m[6] = {1, 2, 3, 4, 5, 6};
     lp_fit_matrix_size(nullptr, 10, 10, m);
     CHECK(m[0] == 1);  // untouched on bad arguments
+}
+
+TEST_CASE("c api: tiles drawn with a shifted matrix match the whole page") {
+    // Slanted bars, edges drawn either way round, stroked slanted lines of several widths and hairlines, all
+    // crossing many tiles. Each tile is drawn as a view draws it: the page's matrix moved by the tile's corner.
+    // Scale 1 and whole-pixel moves keep every point exact, so any difference comes from the tile's edges.
+    std::string content = "0 0 0 rg ";
+    char buf[160];
+    for (int i = 0; i < 6; ++i) {  // apart from each other: no two shapes meet
+        const double y = 190 - 24 * i, rise = 1.0 + 1.5 * i, h = 1.0 + 0.5 * i;
+        std::snprintf(buf, sizeof buf, "10 %.2f m 190 %.2f l 190 %.2f l 10 %.2f l h f ", y, y + rise, y + rise + h,
+                      y + h);
+        content += buf;
+        std::snprintf(buf, sizeof buf, "190 %.2f m 10 %.2f l 10 %.2f l 190 %.2f l h f ", y - 8, y - 8 + rise / 3,
+                      y - 6 + rise / 3, y - 6);
+        content += buf;
+    }
+    content += "0.2 0.3 0.8 RG ";
+    const double widths[] = {0, 0.25, 0.75, 1.5, 3, 6};
+    for (int i = 0; i < 6; ++i) {
+        std::snprintf(buf, sizeof buf, "%.2f w 2 %.2f m 198 %.2f l S ", widths[i], 50.0 - 8 * i, 56 - 7.5 * i);
+        content += buf;
+    }
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>");
+    pb.add(streamObj("", content));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    if (!page) return;
+    const int W = 200, H = 200;
+    const double m[6] = {1, 0, 0, -1, 0, 200};
+    const std::vector<uint32_t> whole = render(page, W, H, m, 1);
+    CHECK(whole.size() == size_t(W) * H);
+    for (const int t : {13, 37, 64}) {
+        const int th = t * 2 / 3 + 1;
+        size_t differ = 0;
+        for (int ty = 0; ty < H; ty += th)
+            for (int tx = 0; tx < W; tx += t) {
+                const int w = std::min(t, W - tx), h = std::min(th, H - ty);
+                const double tm[6] = {m[0], m[1], m[2], m[3], m[4] - tx, m[5] - ty};
+                const std::vector<uint32_t> tile = render(page, w, h, tm, 1);
+                CHECK(tile.size() == size_t(w) * h);
+                if (tile.size() != size_t(w) * h || whole.size() != size_t(W) * H) continue;
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < w; ++x)
+                        differ += tile[size_t(y) * w + x] != whole[size_t(ty + y) * W + tx + x];
+            }
+        CHECK_MSG(differ == 0, std::to_string(t) + " px tiles: " + std::to_string(differ) + " pixels differ");
+    }
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
 }
 
 TEST_CASE("c api: passwords") {
@@ -1955,5 +2027,477 @@ TEST_CASE("c api: progress and cancellation while a document opens") {
     o.size = 0;
     CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), &o, nullptr, nullptr, &doc) == LP_ERR_ARGUMENT);
     lp_cancel_destroy(cancel);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: signature containers: objects, signatures, manifests, references and the PDF inside") {
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    auto text = [](const unsigned char* p, size_t n) { return std::string(reinterpret_cast<const char*>(p), n); };
+    const std::string s1 = text(kAsicSignature1, sizeof kAsicSignature1);
+    const leyenda::cms::Attribute ts{std::string(leyenda::cms::oid::kSignatureTimeStamp),
+                                     {leyenda::der::Bytes(std::begin(kAsicSignature1Timestamp), std::end(kAsicSignature1Timestamp))}};
+    const leyenda::der::Bytes s1ts =
+        leyenda::cms::addUnsignedAttribute(reinterpret_cast<const uint8_t*>(s1.data()), s1.size(), ts);
+    const leyenda::cms::Attribute cs{std::string(leyenda::cms::oid::kCounterSignature),
+                                     {leyenda::der::Bytes(std::begin(kAsicCounterSignature1), std::end(kAsicCounterSignature1))}};
+    const leyenda::der::Bytes s1cs = leyenda::cms::addUnsignedAttribute(s1ts.data(), s1ts.size(), cs);
+    leyenda::zip::Writer w;
+    w.add("mimetype", "application/vnd.etsi.asic-e+zip", false);
+    w.add("notes.txt", text(kAsicNotes, sizeof kAsicNotes), true);
+    w.add("document.pdf", text(kAsicPdf, sizeof kAsicPdf), true);
+    w.add("META-INF/ASiCManifest001.xml", text(kAsicManifest1, sizeof kAsicManifest1), true);
+    w.add("META-INF/signature001.p7s", std::string(s1cs.begin(), s1cs.end()), true);
+    w.add("META-INF/ASiCManifest002.xml", text(kAsicManifest2, sizeof kAsicManifest2), true);
+    w.add("META-INF/signature002.p7s", text(kAsicSignature2, sizeof kAsicSignature2), true);
+    const std::string z = w.finish();
+
+    lp_asic* a = nullptr;
+    CHECK(lp_asic_open_memory(nullptr, z.data(), z.size(), nullptr, &a) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_open_memory(ctx, z.data(), z.size(), nullptr, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_open_memory(ctx, "PK", 2, nullptr, &a) == LP_ERR_FORMAT && a == nullptr);
+    CHECK(std::strstr(lp_error_message(), "ZIP") != nullptr);
+    REQUIRE(lp_asic_open_memory(ctx, z.data(), z.size(), "signed.asice", &a) == LP_OK && a);
+
+    lp_asic_info info;
+    lp_asic_info_init(&info);
+    CHECK(info.main_object == -1);
+    REQUIRE(lp_asic_get_info(a, &info) == LP_OK);
+    CHECK(info.kind == LP_ASIC_E && std::string(info.mime_type) == "application/vnd.etsi.asic-e+zip");
+    CHECK(info.object_count == 2 && info.signature_count == 3 && info.manifest_count == 2);
+    CHECK(info.main_object == 1 && std::string(info.problems).empty());
+    CHECK(lp_asic_object_count(a) == 2 && lp_asic_signature_count(a) == 3 && lp_asic_manifest_count(a) == 2);
+    CHECK(lp_asic_main_object(a) == 1 && lp_asic_main_object(nullptr) == -1 && lp_asic_object_count(nullptr) == 0);
+
+    lp_asic_object o;
+    lp_asic_object_init(&o);
+    REQUIRE(lp_asic_object_get(a, 1, &o) == LP_OK);
+    CHECK(std::string(o.name) == "document.pdf" && o.length == sizeof kAsicPdf && o.signature_count == 2);
+    CHECK(std::string(o.mime_type) == "application/pdf");
+    CHECK(lp_asic_object_get(a, 2, &o) == LP_ERR_ARGUMENT && lp_asic_object_get(a, -1, &o) == LP_ERR_ARGUMENT);
+    o.size = 4;
+    CHECK(lp_asic_object_get(a, 0, &o) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_object_data(a, 2, nullptr, 0) == -1);
+    const int64_t n = lp_asic_object_data(a, lp_asic_main_object(a), nullptr, 0);
+    REQUIRE(n == int64_t(sizeof kAsicPdf));
+    std::vector<char> pdf(size_t(n), '\0');
+    CHECK(lp_asic_object_data(a, 1, pdf.data(), pdf.size()) == n);
+    CHECK(std::memcmp(pdf.data(), kAsicPdf, pdf.size()) == 0);
+    lp_document* doc = nullptr;
+    REQUIRE(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_document_info di;
+    lp_document_info_init(&di);
+    CHECK(lp_document_get_info(doc, &di) == LP_OK && di.page_count == 1 && !di.repaired);
+    lp_document_close(doc);
+
+    for (int i = 0; i < 2; ++i) {
+        const int at = i == 0 ? 0 : 2;  // the counter-signature of the first is between them
+        lp_asic_signature sg;
+        lp_asic_signature_init(&sg);
+        CHECK(sg.manifest == -1 && sg.counter_signature_of == -1);
+        REQUIRE(lp_asic_signature_get(a, at, &sg) == LP_OK);
+        CHECK(sg.counter_signature_of == -1);
+        CHECK(sg.format == LP_ASIC_CADES && sg.manifest == i && sg.cover_count == 2 && sg.certificate_count == 1);
+        CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_PASSED && sg.signing_certificate == LP_CHECK_PASSED);
+        CHECK(sg.references == LP_CHECK_PASSED && std::string(sg.problems).empty());
+        CHECK(sg.has_signing_time && sg.signing_time > 1700000000 && std::string(sg.digest_algorithm) == "SHA-256");
+        CHECK(sg.timestamped == (i == 0) && sg.level == (i == 0 ? LP_ASIC_LEVEL_B_T : LP_ASIC_LEVEL_B_B));
+        CHECK(sg.timestamp == (i == 0 ? LP_CHECK_PASSED : LP_CHECK_NOT_DONE));
+        CHECK(std::string(sg.signer) == (i == 0 ? "LeyendaPDF Container Signer One" : "LeyendaPDF Container Signer Two"));
+        CHECK(lp_asic_signature_covers(a, at, 0) == 1 && lp_asic_signature_covers(a, at, 1) == 0);
+        CHECK(lp_asic_signature_covers(a, at, 2) == -1 && lp_asic_signature_covers(a, at, -1) == -1);
+        const int64_t cn = lp_asic_signature_certificate(a, at, 0, nullptr, 0);
+        CHECK(cn > 100);
+        std::vector<uint8_t> certDer(static_cast<size_t>(cn));
+        CHECK(lp_asic_signature_certificate(a, at, 0, certDer.data(), certDer.size()) == cn && certDer[0] == 0x30);
+        lp_certificate* cert = nullptr;
+        CHECK(lp_certificate_open(certDer.data(), certDer.size(), &cert) == LP_OK);
+        lp_certificate_close(cert);
+        CHECK(lp_asic_signature_certificate(a, at, 1, nullptr, 0) == -1);
+    }
+    lp_asic_signature sg;
+    lp_asic_signature_init(&sg);
+    REQUIRE(lp_asic_signature_get(a, 1, &sg) == LP_OK);
+    CHECK(sg.counter_signature_of == 0 && sg.cover_count == 0 && sg.format == LP_ASIC_CADES && sg.manifest == -1);
+    CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_PASSED && sg.level == LP_ASIC_LEVEL_B_B);
+    CHECK(lp_asic_signature_get(a, 3, &sg) == LP_ERR_ARGUMENT && lp_asic_signature_get(nullptr, 0, &sg) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_signature_covers(nullptr, 0, 0) == -1 && lp_asic_signature_certificate(a, 5, 0, nullptr, 0) == -1);
+
+    lp_asic_manifest m;
+    lp_asic_manifest_init(&m);
+    CHECK(m.signature == -1);
+    REQUIRE(lp_asic_manifest_get(a, 1, &m) == LP_OK);
+    CHECK(std::string(m.name) == "META-INF/ASiCManifest002.xml" && !m.is_archive && !m.is_evidence_record);
+    CHECK(m.signature == 2);
+    CHECK(std::string(m.signature_name) == "META-INF/signature002.p7s" && m.reference_count == 2);
+    CHECK(m.references == LP_CHECK_PASSED && std::string(m.problems).empty());
+    CHECK(lp_asic_manifest_get(a, 2, &m) == LP_ERR_ARGUMENT);
+    lp_asic_reference r;
+    lp_asic_reference_init(&r);
+    CHECK(r.object == -1);
+    REQUIRE(lp_asic_manifest_reference(a, 1, 0, &r) == LP_OK);
+    CHECK(std::string(r.uri) == "document.pdf" && std::string(r.mime_type) == "application/pdf");
+    CHECK(r.object == 1 && r.found && !r.rootfile && r.digest == LP_CHECK_PASSED);
+    CHECK(lp_asic_manifest_reference(a, 1, 2, &r) == LP_ERR_ARGUMENT && lp_asic_manifest_reference(a, 2, 0, &r) == LP_ERR_ARGUMENT);
+    lp_asic_close(a);
+    lp_asic_close(nullptr);
+
+    // another mimetype is not a container
+    leyenda::zip::Writer w2;
+    w2.add("mimetype", "application/epub+zip", false);
+    w2.add("a.txt", "a", false);
+    const std::string epub = w2.finish();
+    a = nullptr;
+    CHECK(lp_asic_open_memory(ctx, epub.data(), epub.size(), nullptr, &a) == LP_ERR_FORMAT && a == nullptr);
+    CHECK(std::strstr(lp_error_message(), "mimetype") != nullptr);
+
+    // an evidence record with its manifest, and a name in code page 437
+    leyenda::zip::Writer w3;
+    w3.add("notes.txt", text(kAsicNotes, sizeof kAsicNotes), false);
+    w3.add("META-INF/ASiCEvidenceRecordManifest001.xml",
+           "<ASiCManifest xmlns=\"http://uri.etsi.org/02918/v1.2.1#\"><SigReference URI=\"META-INF/evidencerecord001.ers\"/>"
+           "<DataObjectReference URI=\"notes.txt\"/></ASiCManifest>",
+           false);
+    w3.add("META-INF/evidencerecord001.ers", std::string("\x30\x00", 2), false);
+    w3.add("plain-X.txt", "x", false);
+    std::string er = w3.finish();
+    for (size_t at = er.find("plain-X"); at != std::string::npos; at = er.find("plain-X", at + 1)) er[at + 6] = '\x84';
+    a = nullptr;
+    REQUIRE(lp_asic_open_memory(ctx, er.data(), er.size(), "records.asice", &a) == LP_OK);
+    REQUIRE(lp_asic_signature_count(a) == 1 && lp_asic_manifest_count(a) == 1 && lp_asic_object_count(a) == 2);
+    REQUIRE(lp_asic_signature_get(a, 0, &sg) == LP_OK);
+    CHECK(sg.format == LP_ASIC_EVIDENCE_RECORD && sg.manifest == 0 && sg.cover_count == 1 && sg.digest == LP_CHECK_NOT_DONE);
+    REQUIRE(lp_asic_manifest_get(a, 0, &m) == LP_OK);
+    CHECK(m.is_evidence_record && !m.is_archive && m.signature == 0);
+    lp_asic_object_init(&o);
+    REQUIRE(lp_asic_object_get(a, 1, &o) == LP_OK);
+    CHECK(std::string(o.name) == "plain-\xc3\xa4.txt");
+    lp_asic_close(a);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: signature containers written: null arguments, sizes and the entries kept") {
+    lp_context* ctx = nullptr;
+    REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_asic_file f;
+    lp_asic_file_init(&f);
+    CHECK(f.size == sizeof f && f.name == nullptr && f.data == nullptr && f.length == 0);
+    lp_asic_file_init(nullptr);
+    f.name = "document.pdf";
+    f.data = kAsicPdf;
+    f.length = sizeof kAsicPdf;
+    lp_asic* a = nullptr;
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, nullptr, 1, 0, &a) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, nullptr) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, -5, &a) == LP_ERR_ARGUMENT);
+    f.size = 4;
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, &a) == LP_ERR_ARGUMENT);
+    f.size = sizeof f;
+    f.name = "META-INF/x.pdf";
+    CHECK(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, &a) == LP_ERR_ARGUMENT);
+    CHECK(std::strstr(lp_error_message(), "reserved") != nullptr);
+    f.name = "document.pdf";
+    REQUIRE(lp_asic_create(ctx, LP_ASIC_E, &f, 1, 0, &a) == LP_OK && a);
+    // the bytes open as they are, and give the same container
+    const int64_t n = lp_asic_data(a, nullptr, 0);
+    REQUIRE(n > 0);
+    std::vector<char> bytes(static_cast<size_t>(n));
+    CHECK(lp_asic_data(a, bytes.data(), bytes.size()) == n);
+    CHECK(lp_asic_data(a, bytes.data(), 3) == n);
+    lp_asic* back = nullptr;
+    REQUIRE(lp_asic_open_memory(ctx, bytes.data(), bytes.size(), nullptr, &back) == LP_OK);
+    CHECK(lp_asic_data(back, nullptr, 0) == n && lp_asic_object_count(back) == 1);
+    lp_asic_close(back);
+
+    lp_asic_sign_options o;
+    lp_asic_sign_options_init(&o);
+    lp_asic_sign_options_init(nullptr);
+    CHECK(o.size == sizeof o && o.objects == nullptr && o.rootfile == nullptr && o.commitment == LP_COMMITMENT_NONE);
+    o.certificate = kPkiLeaf;
+    o.certificate_size = sizeof kPkiLeaf;
+    lp_asic_sign_session* s = nullptr;
+    CHECK(lp_asic_sign_prepare(nullptr, &o, &s) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_prepare(a, nullptr, &s) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_prepare(a, &o, nullptr) == LP_ERR_ARGUMENT);
+    o.country = "\xff";
+    CHECK(lp_asic_sign_prepare(a, &o, &s) == LP_ERR_ARGUMENT);
+    o.country = nullptr;
+    o.chain_count = 1;
+    CHECK(lp_asic_sign_prepare(a, &o, &s) == LP_ERR_ARGUMENT);
+    o.chain_count = 0;
+    o.object_count = 1;
+    CHECK(lp_asic_sign_prepare(a, &o, &s) == LP_ERR_ARGUMENT);
+    o.object_count = 0;
+    REQUIRE(lp_asic_sign_prepare(a, &o, &s) == LP_OK && s);
+    CHECK(lp_asic_sign_session_data(s, LP_SIGN_DATA_DIGEST_INFO, nullptr, 0) == 51);  // RSA
+    CHECK(lp_asic_sign_session_set_signature(nullptr, "x", 1, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_set_signature(s, nullptr, 1, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_set_signature(s, "x", 1, LP_SIGN_ECDSA_RAW) == LP_ERR_ARGUMENT);  // not ECDSA
+    CHECK(lp_asic_sign_session_set_timestamp(nullptr, "x", 1) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_set_timestamp(s, "x", 1) == LP_ERR_ARGUMENT);  // nothing to time-stamp yet
+    lp_asic* out = nullptr;
+    CHECK(lp_asic_sign_session_write(nullptr, a, &out) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_write(s, nullptr, &out) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_sign_session_write(s, a, nullptr) == LP_ERR_ARGUMENT);
+    const uint8_t value[256] = {1};
+    REQUIRE(lp_asic_sign_session_set_signature(s, value, sizeof value, 0) == LP_OK);
+    REQUIRE(lp_asic_sign_session_write(s, a, &out) == LP_OK && out);
+    lp_asic_sign_session* none = nullptr;
+    CHECK(lp_asic_sign_session_load(nullptr, 1, &none) == LP_ERR_ARGUMENT && !none);
+    lp_asic_sign_session_close(s);
+    lp_asic_signature sg;
+    lp_asic_signature_init(&sg);
+    REQUIRE(lp_asic_signature_get(out, 0, &sg) == LP_OK);
+    CHECK(sg.digest == LP_CHECK_PASSED && sg.value == LP_CHECK_FAILED && sg.references == LP_CHECK_PASSED);
+
+    lp_asic_timestamp_options t;
+    lp_asic_timestamp_options_init(&t);
+    lp_asic_timestamp_options_init(nullptr);
+    CHECK(lp_asic_timestamp_prepare(nullptr, &t, &s) == LP_ERR_ARGUMENT);
+    t.digest = 9;
+    CHECK(lp_asic_timestamp_prepare(out, &t, &s) == LP_ERR_ARGUMENT);
+    lp_validation* v = nullptr;
+    CHECK(lp_asic_validation_begin(nullptr, &v) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_validation_begin(out, nullptr) == LP_ERR_ARGUMENT);
+    REQUIRE(lp_asic_validation_begin(out, &v) == LP_OK);
+    lp_asic* aug = nullptr;
+    CHECK(lp_asic_validation_apply(nullptr, out, 0, &aug) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_validation_apply(v, nullptr, 0, &aug) == LP_ERR_ARGUMENT);
+    CHECK(lp_asic_validation_apply(v, out, -2, &aug) == LP_ERR_ARGUMENT);
+    lp_validation_close(v);
+    lp_asic_close(out);
+    lp_asic_close(a);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: the background painted as the page is drawn is the one painted beforehand") {
+    // Overprinting CMYK (drawn through separations when simulated), translucent RGB and text; and a page that
+    // blends in CMYK (drawn through separations always). Drawn over junk with the background painted by the
+    // renderer, and with background 0 over a bitmap painted that colour first.
+    for (bool cmykGroup : {false, true}) {
+        PdfBuilder pb;
+        pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+        pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pb.add(std::string("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 120 90] /Contents 4 0 R ") +
+               (cmykGroup ? "/Group << /S /Transparency /CS /DeviceCMYK >> " : "") +
+               "/Resources << /ExtGState << /O << /OP true /op true /OPM 1 >> /H << /ca 0.5 >> "
+               "/M << /BM /Multiply /ca 0.8 >> >> /Font << /F1 << /Type /Font /Subtype /Type1 "
+               "/BaseFont /Helvetica >> >> >> >>");
+        pb.add(streamObj("", "0.8 0 0 0 k 5 5 70 50 re f q /O gs 0 0.7 0 0 k 30 20 70 50 re f 0 0 0.9 0 k 50 10 30 70 "
+                             "re f Q q /H gs 0 0.3 1 rg 10 40 90 30 re f Q q /M gs 0 0.5 0.2 0.1 k 20 15 60 60 re f "
+                             "0 0 0 0.6 k 60 30 50 20 re f Q BT /F1 14 Tf 12 70 Td (Backdrop) Tj ET"));
+        const std::string pdf = pb.build();
+        lp_context* ctx = nullptr;
+        REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
+        lp_document* doc = nullptr;
+        REQUIRE(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        REQUIRE(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        const int w = 241, h = 181;
+        for (int overprint : {LP_OVERPRINT_OFF, LP_OVERPRINT_ON})
+            for (uint32_t argb : {0xffffffffu, 0xff336699u})
+                for (int threads : {1, 3}) {
+                    lp_render_params rp;
+                    lp_render_params_init(&rp);
+                    rp.overprint = overprint;
+                    rp.threads = threads;
+                    rp.background = argb;
+                    lp_page_box box;
+                    lp_page_box_init(&box);
+                    lp_page_get_box(page, &box);
+                    lp_fit_matrix_size(&box, w, h, rp.matrix);
+                    std::vector<uint32_t> a(size_t(w) * h, 0x5a3c1e77u);
+                    lp_bitmap ba{a.data(), w, h, size_t(w) * 4, LP_RGBA8};
+                    REQUIRE(lp_page_render(page, &rp, &ba) == LP_OK);
+                    const uint32_t rgba = 0xff000000u | (argb >> 16 & 0xff) | (argb & 0xff00) | (argb & 0xff) << 16;
+                    std::vector<uint32_t> b(size_t(w) * h, rgba);
+                    lp_bitmap bb{b.data(), w, h, size_t(w) * 4, LP_RGBA8};
+                    rp.background = 0;
+                    REQUIRE(lp_page_render(page, &rp, &bb) == LP_OK);
+                    size_t diff = 0;
+                    for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+                    CHECK_MSG(diff == 0, std::string(cmykGroup ? "CMYK group" : "no group") + ", overprint " +
+                                             std::to_string(overprint) + ", background " + std::to_string(argb) +
+                                             ", threads " + std::to_string(threads) + ": " + std::to_string(diff) +
+                                             " px");
+                }
+        lp_page_close(page);
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+    }
+}
+
+TEST_CASE("c api: a bitmap of more pixels than max_pixels is refused before anything is drawn") {
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R >>");
+    pb.add(streamObj("", "1 0 0 rg 0 0 40 30 re f"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    REQUIRE(page);
+    std::vector<uint32_t> px(40 * 30, 0x12345678u);
+    lp_bitmap b{px.data(), 40, 30, 40 * 4, LP_RGBA8};
+    lp_render_params rp;
+    lp_render_params_init(&rp);
+    CHECK(rp.max_pixels == 0);  // no limit by default
+    rp.max_pixels = 40 * 30 - 1;
+    CHECK(lp_page_render(page, &rp, &b) == LP_ERR_MEMORY);
+    CHECK(px[0] == 0x12345678u);  // nothing drawn, not even the background
+    rp.max_pixels = 40 * 30;
+    CHECK(lp_page_render(page, &rp, &b) == LP_OK);
+    CHECK(px[0] != 0x12345678u);
+    // Parameters from before max_pixels (a smaller size) draw without a limit; one byte short of them is refused.
+    std::fill(px.begin(), px.end(), 0x12345678u);
+    rp.max_pixels = 1;
+    rp.size = uint32_t(offsetof(lp_render_params, max_pixels));
+    CHECK(lp_page_render(page, &rp, &b) == LP_OK);
+    CHECK(px[0] != 0x12345678u);
+    rp.size -= 1;
+    CHECK(lp_page_render(page, &rp, &b) == LP_ERR_ARGUMENT);
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: forms nested past the depth limit are reported as dropped, those within it are drawn") {
+    // A chain of n forms, each drawing the next (distinct objects: not a cycle); the last fills a square.
+    auto dropped = [](int n) -> uint32_t {
+        PdfBuilder pb;
+        pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+        pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+               "/Resources << /XObject << /F 5 0 R >> >> >>");
+        pb.add(streamObj("", "/F Do"));
+        for (int k = 0; k < n; ++k)
+            pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " +
+                                 std::to_string(6 + k) + " 0 R >> >>",
+                             k == n - 1 ? "0 0 100 100 re f" : "/F Do"));
+        const std::string pdf = pb.build();
+        lp_context* ctx = nullptr;
+        CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        uint32_t d = ~0u;
+        if (page) {
+            const double m[6] = {0.5, 0, 0, -0.5, 0, 50};
+            const std::vector<uint32_t> px = render(page, 50, 50, m, 1);
+            d = lp_page_dropped(page);
+            if (d == 0) CHECK((px[25 * 50 + 25] & 0xffffff) == 0);  // the innermost square is drawn, black
+            lp_page_close(page);
+        }
+        lp_document_close(doc);
+        lp_context_destroy(ctx);
+        return d;
+    };
+    // Near the limit the interpreter's stack guard may cut sooner, by how much stack each level takes here.
+    CHECK(dropped(40) == 0);
+    CHECK(dropped(70) == LP_DROP_FORM_DEPTH);
+}
+
+TEST_CASE("c api: the strict profile is set at open, by size, and on the document") {
+    // A Type 3 glyph in render mode 3: painted only with LP_STRICT_TYPE3_RENDER_MODES.
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>");
+    pb.add(streamObj("", "3 Tr 0 g BT /F 20 Tf 10 5 Td (a) Tj ET"));
+    pb.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+           "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>");
+    pb.add(streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const double m[6] = {1, 0, 0, -1, 0, 30};
+    auto painted = [&](lp_page* page) {  // the glyph's middle, page (20, 15)
+        const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
+        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) == 0;
+    };
+    auto open = [&](const lp_open_options* o, lp_document** doc) {
+        *doc = nullptr;
+        return lp_document_open_memory(ctx, pdf.data(), pdf.size(), o, nullptr, nullptr, doc);
+    };
+    lp_open_options o;
+    lp_open_options_init(&o);
+    CHECK(o.strict == 0);
+    lp_document* doc = nullptr;
+    // Default: none.
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == 0);
+    lp_page* before = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &before) == LP_OK);
+    REQUIRE(before);
+    CHECK(!painted(before));
+    // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
+    CHECK(lp_document_set_strict(doc, LP_STRICT_TYPE3_RENDER_MODES) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    lp_page* after = nullptr;
+    CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
+    REQUIRE(after);
+    CHECK(painted(after));
+    CHECK(!painted(before));
+    // Unknown bits are refused and change nothing.
+    CHECK(lp_document_set_strict(doc, 32) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    CHECK(lp_document_set_strict(nullptr, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_strict(nullptr) == 0);
+    CHECK(lp_document_set_strict(doc, 0) == LP_OK);
+    CHECK(lp_document_strict(doc) == 0);
+    lp_page_close(after);
+    lp_page_close(before);
+    lp_document_close(doc);
+    // The open option.
+    o.strict = LP_STRICT_ALL;
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == LP_STRICT_ALL);
+    CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
+    REQUIRE(after);
+    CHECK(painted(after));
+    lp_page_close(after);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_POINT_BLEND) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_POINT_BLEND);
+    CHECK(LP_STRICT_ALL == 31);
+    lp_document_close(doc);
+    // Options from before 'strict' (a smaller size) open with none; one byte short of them is refused.
+    o.size = uint32_t(offsetof(lp_open_options, strict));
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == 0);
+    lp_document_close(doc);
+    o.size -= 1;
+    CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
+    CHECK(doc == nullptr);
+    // Unknown bits at open are refused, by every opening call.
+    lp_open_options_init(&o);
+    o.strict = 32;
+    CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
+    CHECK(doc == nullptr);
+    lp_reader r;
+    lp_reader_init(&r);
+    r.length = pdf.size();
+    r.user = const_cast<std::string*>(&pdf);
+    r.read = [](void* user, uint64_t at, void* dst, size_t n) -> size_t {
+        const std::string& s = *static_cast<const std::string*>(user);
+        if (at > s.size()) return 0;
+        n = std::min<size_t>(n, s.size() - size_t(at));
+        std::memcpy(dst, s.data() + at, n);
+        return n;
+    };
+    CHECK(lp_document_open_reader(ctx, &r, &o, &doc) == LP_ERR_ARGUMENT);
+    o.strict = LP_STRICT_DEEP_NESTING;
+    CHECK(lp_document_open_reader(ctx, &r, &o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
+    lp_document_close(doc);
     lp_context_destroy(ctx);
 }

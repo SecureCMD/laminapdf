@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Font programs through FreeType (parsing only; outlines go into our own pipeline).
 #include "font/font.h"
+#include "font/cff_budget.h"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -15,11 +16,58 @@
 #include <cstring>
 #include <iterator>
 #include <fstream>
+#include <functional>
 
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
+#include "syntax/filters.h"
 
 namespace leyenda {
+
+namespace {
+
+// An embedded font program. A TrueType or OpenType program whose only filter is Flate is inflated only as far as
+// its tables reach, with a margin (bytes after them are never read; a program can inflate to far more).
+bool decodeFontProgram(Document& doc, const Stream* s, std::vector<uint8_t>& out) {
+    std::vector<uint8_t> decrypted;
+    const uint8_t* data;
+    size_t len;
+    if (doc.flateSource(s, decrypted, data, len)) {
+        // A first look at the program's start tells its kind: any other program is decoded whole, once.
+        constexpr size_t kPeek = 4096, kHead = 65536;
+        flateDecode(data, len, out, nullptr, kPeek);
+        auto u16 = [&](size_t o) { return size_t(out[o]) << 8 | out[o + 1]; };
+        auto u32 = [&](size_t o) { return uint64_t(u16(o)) << 16 | u16(o + 2); };
+        const bool sfnt = out.size() >= 12 && (u32(0) == 0x00010000 || u32(0) == 0x74727565 || u32(0) == 0x4F54544F);
+        if (out.size() < kPeek) return !out.empty();
+        if (!sfnt) {
+            out.clear();
+            return doc.decode(s, out) && !out.empty();
+        }
+        out.clear();
+        flateDecode(data, len, out, nullptr, kHead);
+        if (out.size() < kHead) return !out.empty();
+        const size_t tables = u16(4), dir = 12 + 16 * tables;
+        if (dir > out.size()) {
+            out.clear();
+            flateDecode(data, len, out, nullptr, dir);
+            if (out.size() < dir) return !out.empty();
+        }
+        uint64_t end = dir;
+        for (size_t t = 0; t < tables; ++t) end = std::max(end, u32(12 + 16 * t + 8) + u32(12 + 16 * t + 12));
+        // With a margin (tables whose lengths are written short still read what follows them): only a program
+        // far longer than its tables is cut.
+        const uint64_t limit = std::min<uint64_t>(std::min<uint64_t>(end, kMaxDecoded) * 2 + (1u << 20), kMaxDecoded);
+        if (limit > out.size()) {
+            out.clear();
+            flateDecode(data, len, out, nullptr, size_t(limit));
+        }
+        return !out.empty();
+    }
+    return doc.decode(s, out) && !out.empty();
+}
+
+}  // namespace
 
 namespace {
 
@@ -254,7 +302,8 @@ uint32_t nameToUnicode(const std::string& n) {
         for (uint32_t c = 0x20; c <= 0xFF; ++c)
             if (*kWinAnsi[c - 0x20] && c != 0xA0 && c != 0xAD) t.emplace(kWinAnsi[c - 0x20], winAnsiUnicode(c));
         const std::pair<const char*, uint32_t> extra[] = {
-            {"fraction", 0x2044}, {"fi", 0xFB01}, {"fl", 0xFB02}, {"Lslash", 0x141}, {"lslash", 0x142},
+            {"fraction", 0x2044}, {"ff", 0xFB00}, {"fi", 0xFB01}, {"fl", 0xFB02}, {"ffi", 0xFB03}, {"ffl", 0xFB04},
+            {"Lslash", 0x141}, {"lslash", 0x142},
             {"dotlessi", 0x131}, {"breve", 0x2D8}, {"dotaccent", 0x2D9}, {"ring", 0x2DA}, {"hungarumlaut", 0x2DD},
             {"ogonek", 0x2DB}, {"caron", 0x2C7}, {"minus", 0x2212}, {"nbspace", 0xA0}, {"sfthyphen", 0xAD},
             {"Delta", 0x394}, {"Omega", 0x3A9}, {"mu1", 0xB5}, {"micro", 0xB5}, {"pi", 0x3C0}, {"approxequal", 0x2248},
@@ -289,6 +338,40 @@ uint32_t nameToUnicode(const std::string& n) {
             {"Rcedilla", 0x156},  {"rcedilla", 0x157},  {"Tcedilla", 0x162},  {"tcedilla", 0x163},
             {"Udblacute", 0x170}, {"udblacute", 0x171}, {"Zdot", 0x17B},      {"zdot", 0x17C}};
         for (auto& e : older) t.emplace(e.first, e.second);
+        // Cyrillic as the Adobe Glyph List names it (afii100xx; the names Windows code page 1251 fonts carry).
+        static const uint16_t kAfiiUpper[33] = {0x410, 0x411, 0x412, 0x413, 0x414, 0x415, 0x401, 0x416, 0x417,
+                                                0x418, 0x419, 0x41A, 0x41B, 0x41C, 0x41D, 0x41E, 0x41F, 0x420,
+                                                0x421, 0x422, 0x423, 0x424, 0x425, 0x426, 0x427, 0x428, 0x429,
+                                                0x42A, 0x42B, 0x42C, 0x42D, 0x42E, 0x42F};
+        static const uint16_t kAfiiOther[13] = {0x490, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407,
+                                                0x408, 0x409, 0x40A, 0x40B, 0x40C, 0x40E};
+        for (int i = 0; i < 33; ++i) {
+            t.emplace("afii" + std::to_string(10017 + i), kAfiiUpper[i]);  // afii10017..10049
+            t.emplace("afii" + std::to_string(10065 + i), kAfiiUpper[i] + (i == 6 ? 0x50 : 0x20));  // ..10097
+        }
+        for (int i = 0; i < 13; ++i) {
+            t.emplace("afii" + std::to_string(10050 + i), kAfiiOther[i]);  // afii10050..10062
+            t.emplace("afii" + std::to_string(10098 + i), kAfiiOther[i] + (i == 0 ? 1 : 0x50));  // ..10110
+        }
+        const std::pair<const char*, uint32_t> afii[] = {{"afii10145", 0x40F}, {"afii10193", 0x45F},
+                                                         {"afii10146", 0x462}, {"afii10194", 0x463},
+                                                         {"afii10147", 0x472}, {"afii10195", 0x473},
+                                                         {"afii10148", 0x474}, {"afii10196", 0x475},
+                                                         {"afii61352", 0x2116}};
+        for (auto& e : afii) t.emplace(e.first, e.second);
+        // Greek letters (code page 1253 fonts).
+        static const char* const kGreek[25] = {"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta",
+                                               "Theta", "Iota", "Kappa", "Lambda", "Mu", "Nu", "Xi", "Omicron",
+                                               "Pi", "Rho", nullptr, "Sigma", "Tau", "Upsilon", "Phi", "Chi",
+                                               "Psi", "Omega"};
+        for (int i = 0; i < 25; ++i)
+            if (kGreek[i]) {
+                std::string lower = kGreek[i];
+                lower[0] = char(tolower(uint8_t(lower[0])));
+                t.emplace(kGreek[i], 0x391 + i);
+                t.emplace(lower, 0x3B1 + i);
+            }
+        t.emplace("sigma1", 0x3C2);
         return t;
     }();
     auto it = table.find(n);
@@ -446,8 +529,8 @@ int std14For(const std::string& sub) {
     return -1;
 }
 
-const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "NotoSansSymbols2-Regular",
-                                "NotoSansSymbols-Regular"};
+const BuiltinEncoding kDingbats{kDingbatNames, kDingbatWidths, 278, dingbatUnicode, "D050000L",
+                                "NotoSansSymbols2-Regular"};
 const BuiltinEncoding kSymbol{kSymbolNames, kSymbolWidths, 250, symbolUnicode, "LiberationSerif-Regular",
                               "texgyretermes-math", kSymbolPieces, int(std::size(kSymbolPieces))};
 
@@ -559,7 +642,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     if (cid_) {
         uint32_t cid = cidFor(code);
         if (mapCids_) return cid < cidToGid_.size() ? cidToGid_[cid] : 0;
-        return cid;  // Identity, or CID-keyed CFF (FreeType maps CID -> GID itself)
+        // Identity, or CID-keyed CFF (FreeType maps CID -> GID itself); no font has a glyph past 65535, and
+        // those bits mark the fallback face's glyphs
+        return cid < kFallbackGid ? cid : 0;
     }
     std::string nm = code < 256 ? names_[code] : std::string();
     if (substituted_) {  // our substitute is a Unicode TrueType font
@@ -570,6 +655,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         uint32_t u = 0;
         if (builtin_) {
             if (nm.empty() || nm == "apple") return 0;  // unused codes; a glyph no free font has
+            // a substitute with the standard glyph names (a1, a2...): the glyph of that name
+            if (FT_HAS_GLYPH_NAMES(f))
+                if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
             u = nm.empty() ? builtin_->unicode(code) : builtin_->nameUnicode(nm);
         }
         if (!u) u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
@@ -590,7 +678,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
     }
     if (truetype_) {
         // PDF 32000-1 §9.6.6.4: (3,1) via glyph names for non-symbolic fonts; (3,0) / (1,0) by code. A Unicode
-        // platform table (0,x) stands for (3,1) when there is none: subsets may keep only that one right.
+        // platform table (0,x) stands for (3,1) when there is none: subsets may keep only that one right. A font
+        // flagged symbolic that still names an encoding is read through its names too, as the mature readers do:
+        // by code, a Mac Roman table gives other glyphs for every code past 127.
         FT_CharMap c31 = nullptr, c30 = nullptr, c10 = nullptr, c0 = nullptr;
         for (int i = 0; i < f->num_charmaps; ++i) {
             FT_CharMap cm = f->charmaps[i];
@@ -600,7 +690,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
             else if (cm->platform_id == 0 && cm->encoding_id != 5 && cm->encoding_id != 14 && !c0) c0 = cm;
         }
         if (!c31) c31 = c0;
-        if (c31 && (!symbolic_ || hasDiff_)) {
+        if (c31 && (!symbolic_ || hasDiff_ || baseEnc_)) {
             uint32_t u = nm.empty() ? winAnsiUnicode(code) : nameToUnicode(nm);
             FT_Set_Charmap(f, c31);
             if (u)
@@ -624,6 +714,12 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         if (c31) {
             FT_Set_Charmap(f, c31);
             if (FT_UInt g = FT_Get_Char_Index(f, code)) return g;
+        }
+        // Every look-up above gives 0 for "none" as for glyph 0 itself. A subset may put a real glyph there (a
+        // space with no .notdef before it): when glyph 0 bears the code's name, it is the glyph, not the code.
+        if (!nm.empty() && nm != ".notdef" && FT_HAS_GLYPH_NAMES(f)) {
+            char g0[64] = {};
+            if (FT_Get_Glyph_Name(f, 0, g0, sizeof g0) == 0 && nm == g0) return 0;
         }
         return code < uint32_t(f->num_glyphs) ? code : 0;
     }
@@ -738,8 +834,13 @@ void measureChords(GlyphOutline& g) {
 
 }  // namespace
 
+bool FontProgram::overRun(const void* face, uint32_t gid) const {
+    return cff_ && face == face_ && cff_->over(gid, kGlyphRunLimit);
+}
+
 void FontProgram::extract(uint32_t gid, float sx, float dx, GlyphOutline& out, const float* fitY) {
     FT_Face f = FT_Face(faceOf(gid));
+    if (overRun(f, gid)) return;  // drawn as nothing rather than run
     float upem = f->units_per_EM ? float(f->units_per_EM) : 1000.f;
     if (FT_IS_TRICKY(f) && f->units_per_EM) {
         // Glyphs that their instructions assemble (parts placed by hinting): loaded unscaled they come apart.
@@ -784,10 +885,14 @@ float FontProgram::advance(uint32_t code) {
         if (names_[code] == "space") return builtin_->spaceWidth;
         if (const uint32_t c = builtin_->code(names_[code])) return builtin_->widths[c - 0x21];
     }
-    if (!face_) return stdWidths_ >= 0 && code < 256 ? std14Width(stdWidths_, names_[code]) : 0;
-    uint32_t gid = gidFor(code);
-    FT_Face f = FT_Face(faceOf(gid));
-    if (!gid || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
+    uint32_t gid = face_ ? gidFor(code) : 0;
+    if (!gid && stdWidths_ >= 0) {  // the standard metrics; a code they have no glyph for, .notdef's (their space's) width
+        const float w = code < 256 ? std14Width(stdWidths_, names_[code]) : 0;
+        return w > 0 ? w : std14Width(stdWidths_, "space");
+    }
+    if (!face_) return 0;
+    FT_Face f = FT_Face(faceOf(gid));  // gid 0, a code with no glyph: .notdef's advance, as other readers give
+    if (overRun(f, gid) || FT_Load_Glyph(f, gid, FT_LOAD_NO_SCALE | FT_LOAD_NO_HINTING) != 0 || !f->units_per_EM) return 0;
     return float(f->glyph->metrics.horiAdvance) * 1000.f / float(f->units_per_EM);
 }
 
@@ -890,11 +995,18 @@ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std
     if (!buf) {
         buf = std::make_shared<std::vector<uint8_t>>();
         for (const char* ext : {".otf", ".ttf"}) {
-            std::ifstream in(substituteDir_ + "/" + name + ext, std::ios::binary);
-            buf->assign(std::istreambuf_iterator<char>(in), {});
+            // read whole: through a stream buffer iterator, a byte at a time, a font of a few MB took ~10 ms
+            std::ifstream in(substituteDir_ + "/" + name + ext, std::ios::binary | std::ios::ate);
+            const std::streamoff n = in ? std::streamoff(in.tellg()) : -1;
+            if (n > 0 && in.seekg(0)) {
+                buf->resize(size_t(n));
+                in.read(reinterpret_cast<char*>(buf->data()), n);
+                buf->resize(size_t(in.gcount()));
+            }
             if (!buf->empty()) break;
         }
         if (buf->empty() && name.rfind("texgyre", 0) == 0) buf = substituteData(liberationFallback(name));
+        if (buf->empty() && name == "D050000L") buf = substituteData("NotoSansSymbols2-Regular");
         if (buf->empty() && name.rfind("NotoSansSymbols2", 0) == 0) buf = substituteData("texgyreheros-regular");
     }
     return buf;
@@ -985,15 +1097,26 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (const Obj* enc = fd->get("Encoding")) {
             Obj e = doc.resolve(*enc);
             if (e.t == ObjType::Strm) {
-                std::vector<uint8_t> b;
-                auto m = std::make_shared<CMap>();
-                if (doc.decode(e.s, b) && m->parse(b.data(), b.size())) {
-                    if (!m->useCMap().empty()) {
-                        m->setParent(predefinedCMap(m->useCMap()));
-                        P.coll_ = uint8_t(collectionOfCMap(m->useCMap()));
+                // An embedded CMap, and the one it uses: named in its program or in its dictionary's /UseCMap (a
+                // predefined CMap's name, or another embedded CMap).
+                std::function<std::shared_ptr<CMap>(const Stream*, int)> embedded = [&](const Stream* s, int depth) {
+                    std::vector<uint8_t> b;
+                    auto m = std::make_shared<CMap>();
+                    if (!doc.decode(s, b) || !m->parse(b.data(), b.size())) return std::shared_ptr<CMap>();
+                    const Obj* u = s->dict->get("UseCMap");
+                    const Obj uo = u ? doc.resolve(*u) : Obj();
+                    if (uo.t == ObjType::Strm && depth < 4 && uo.s != s) {
+                        if (auto parent = embedded(uo.s, depth + 1)) m->setParent(std::move(parent));
+                    } else {
+                        const std::string name = uo.t == ObjType::Name ? std::string(uo.str()) : m->useCMap();
+                        if (!name.empty()) {
+                            m->setParent(predefinedCMap(name));
+                            if (!P.coll_) P.coll_ = uint8_t(collectionOfCMap(name));
+                        }
                     }
-                    P.enc_ = std::move(m);
-                }
+                    return m;
+                };
+                if (auto m = embedded(e.s, 0)) P.enc_ = std::move(m);
             } else if (e.isName("Identity-V")) {
                 auto m = std::make_shared<CMap>(CMap::identity(true));
                 P.enc_ = std::move(m);
@@ -1109,9 +1232,10 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     FT_Face face = nullptr;
     if (prog) {
         auto bytes = std::make_shared<std::vector<uint8_t>>();
-        if (doc.decode(prog, *bytes) && !bytes->empty()) {
+        if (decodeFontProgram(doc, prog, *bytes)) {
             P.data_ = std::move(bytes);
             FT_New_Memory_Face(FT_Library(lib_.get()), P.data_->data(), FT_Long(P.data_->size()), 0, &face);
+            if (face) P.cff_ = cff::Budget::open(P.data_->data(), P.data_->size());
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;
@@ -1172,8 +1296,9 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.face_ = face;
-    // No substitute to be had (no font directory): the text still advances by the standard fonts' metrics.
-    if (!face && !P.cid_) P.stdWidths_ = int8_t(std14For(subName));
+    // The standard fonts' metrics behind a substitute, or with no substitute to be had (no font directory): codes
+    // with no glyph advance by them, and with no font at all every code does.
+    if (!P.cid_ && (!face || P.substituted_)) P.stdWidths_ = int8_t(std14For(subName));
     if (P.builtin_ && P.substituted_) {  // what the substitute lacks, from its companion
         const auto& b2 = substituteData(P.builtin_->fallback);
         FT_Face f2 = nullptr;
@@ -1198,7 +1323,11 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     // A CID font's map applies to TrueType programs, and to CFF ones whose glyphs are not keyed by CID (a
-    // CID-keyed CFF maps CIDs to glyphs itself).
+    // CID-keyed CFF maps CIDs to glyphs itself). FreeType does that only for a bare CFF: one keyed by CID in an
+    // OpenType file takes glyph indices, and its CIDs go through the charset of the program (ISO 32000-2 9.7.4.2).
+    const bool charsetMap = P.cid_ && !P.truetype_ && face && P.cidToGid_.empty() && P.cff_ && !FT_IS_CID_KEYED(face) &&
+                            !P.cff_->wrappedCidGlyphs().empty();
+    if (charsetMap) P.cidToGid_ = P.cff_->wrappedCidGlyphs();
     P.mapCids_ = !P.cidToGid_.empty() && face && (P.truetype_ || !FT_IS_CID_KEYED(face));
     P.lib_ = lib_;
     // ---- text: Unicode and vertical metrics
@@ -1283,7 +1412,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     }
     // Nothing else gives the characters: some writers key the CIDToGIDMap by the characters themselves. Their
     // map then sends the space and printable code points, not a run from 0, to other glyph ids.
-    if (P.cid_ && !P.coll_ && !P.ucs2_ && !P.toUnicode_.hasUnicode() && P.gidUni_.empty() &&
+    if (P.cid_ && !charsetMap && !P.coll_ && !P.ucs2_ && !P.toUnicode_.hasUnicode() && P.gidUni_.empty() &&
         P.cidToGid_.size() > 0x20 && P.cidToGid_[0x20] != 0) {
         size_t used = 0, printable = 0, moved = 0;
         for (size_t cid = 1; cid < P.cidToGid_.size(); ++cid) {

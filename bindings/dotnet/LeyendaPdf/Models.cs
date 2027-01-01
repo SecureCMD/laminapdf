@@ -469,8 +469,8 @@ public sealed record RenderOptions
     public PdfLayers? Layers { get; init; }
     /// <summary>Threads; 0 for the context's default, 1 for the calling thread only.</summary>
     public int Threads { get; init; }
-    /// <summary>Lines thinner than a pixel drawn by their coverage instead of 1 pixel wide and opaque.</summary>
-    public bool ThinLines { get; init; }
+    /// <summary>How lines thinner than a pixel are drawn.</summary>
+    public ThinLines ThinLines { get; init; }
     /// <summary>How the page looks. Images keep their colours under <see cref="LeyendaPdf.Look"/> and
     /// <see cref="Paper"/>, except on a page mostly covered by images (a scan) or as <see cref="NightImages"/> says; <see cref="Contrast"/> and <see cref="Levels"/> act on the finished pixels, images
     /// included.</summary>
@@ -503,6 +503,21 @@ public sealed record RenderOptions
     public Overprint Overprint { get; init; }
     /// <summary>Precision or speed in drawing text.</summary>
     public Glyphs Glyphs { get; init; }
+    /// <summary>0: no limit. A bitmap of more pixels (width x height) is refused with <see cref="Status.Memory"/>
+    /// before anything is drawn: set it when bitmaps are sized from page boxes the caller does not control.</summary>
+    public ulong MaxPixels { get; init; }
+}
+
+/// <summary>How lines thinner than a pixel are drawn (<see cref="RenderOptions.ThinLines"/>).</summary>
+public enum ThinLines
+{
+    /// <summary>1 pixel wide and opaque, as mainstream viewers draw them.</summary>
+    Opaque = 0,
+    /// <summary>1 pixel wide with an opacity in proportion to their width: their own ink.</summary>
+    Coverage = 1,
+    /// <summary>1 pixel wide and opaque, but where many of them pack a region (hatching drawn line by line) they fade
+    /// towards their own ink instead of merging into a solid area.</summary>
+    Balanced = 2,
 }
 
 /// <summary>Precision or speed in drawing text (<see cref="RenderOptions.Glyphs"/>).</summary>
@@ -525,6 +540,28 @@ public enum Overprint
     On = 1,
     /// <summary>Never.</summary>
     Off = 2,
+}
+
+/// <summary>Behaviours of ISO 32000 that are off by default: the strict specification profile, given when a document is
+/// opened or set with <see cref="PdfDocument.Strict"/>.</summary>
+[Flags]
+public enum StrictSpec : uint
+{
+    /// <summary>None (default).</summary>
+    None = 0,
+    /// <summary>Text knockout: glyphs of one text object painted with transparency do not add up where they overlap.</summary>
+    TextKnockout = 1,
+    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name.</summary>
+    DefaultColorSpaces = 2,
+    /// <summary>Type 3 glyphs are painted whatever the text rendering mode, the invisible modes 3 and 7 included.</summary>
+    Type3RenderModes = 4,
+    /// <summary>Forms, Type 3 glyphs and soft masks nest without the depth limit of 64.</summary>
+    DeepNesting = 8,
+    /// <summary>Groups with a nonlinear blend mode over detail finer than a pixel are blended point by point rather
+    /// than from each pixel's mean colour: closer to the infinitely fine result, slower.</summary>
+    PointBlend = 16,
+    /// <summary>All of them.</summary>
+    All = 31,
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

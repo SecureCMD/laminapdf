@@ -22,6 +22,10 @@ struct Quad {
 enum TextFlags : uint8_t {
     kTextInvisible = 1,  // render mode 3/7 (an OCR layer, for example)
     kTextSynthetic = 2,  // a space or line break the page did not contain
+    // ActualText (ISO 32000-2, 14.9.4): a span's replacement text, recorded where the span begins, and the glyphs
+    // drawn in the span, which give it its place and are not read. Both: more of the span's text.
+    kTextActual = 4,
+    kTextCovered = 8,
 };
 
 // Filled by the interpreter. Glyphs land in the display list they were drawn into; a form drawn as an
@@ -47,8 +51,9 @@ public:
     const std::vector<Font>& fonts() const { return fonts_; }
     void glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, int nu, uint8_t flags, uint16_t ocg = 0,
                uint16_t font = 0, int32_t mcid = -1);
-    // A form's glyphs take the instance's mcid (the ids inside a form are not the page's).
-    void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0, int32_t mcid = -1);
+    // A form's glyphs take the instance's mcid (the ids inside a form are not the page's), and 'flags' (a form
+    // drawn inside an ActualText span: kTextCovered).
+    void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0, int32_t mcid = -1, uint8_t flags = 0);
     // Appends the glyphs 'o' collected for the page's own content (display list 0, no instances) after this
     // sink's, with o's fonts added here in the order o first used them; 'key' gives the key to add each under.
     // 'o' is kept as it is, not copied.
@@ -72,6 +77,7 @@ private:
         Mat m;
         uint16_t ocg = 0;  // of an instance
         int32_t mcid = -1;
+        uint8_t flags = 0;  // added to the instance's glyphs
     };
     static constexpr uint32_t kGlyphs = UINT32_MAX;
     static constexpr uint32_t kPart = UINT32_MAX - 1;  // the glyphs of parts_[a]
@@ -85,7 +91,7 @@ private:
     std::vector<char32_t> uni_;
     std::vector<Font> fonts_{Font{{}, 0}};  // 0: unknown
     std::unordered_map<const void*, uint16_t> fontIndex_;
-    void flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, std::vector<Glyph>& out,
+    void flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, uint8_t flags, std::vector<Glyph>& out,
                      std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden,
                      const std::vector<uint16_t>* fontMap = nullptr) const;
     void appendPage(std::unique_ptr<TextSink> o, std::vector<uint16_t> fontMap);

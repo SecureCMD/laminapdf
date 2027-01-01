@@ -5,9 +5,11 @@
 #include <array>
 #include <cfloat>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <string>
@@ -15,15 +17,24 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "content/far_path.h"
+#include "fastpath/fast_lattice.h"
+#include "fastpath/fast_mask_clips.h"
+#include "cpu/big_stack.h"
 #include "cpu/per_thread.h"
 #include "content/parlex.h"
 #include "text/text.h"
 #include "displaylist/display_list.h"
+#include "fastpath/fast_fill_run.h"
+#include "fastpath/fast_scan_run.h"
+#include "fastpath/fast_shape_run.h"
+#include "function/fast_calculator.h"
 #include "function/function.h"
 #include "color/cmyk.h"
 #include "color/color.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "nav/nav.h"
 #include "nav/synth.h"
 #include "syntax/filters.h"
 #include "syntax/inflate_pipe.h"
@@ -39,6 +50,10 @@
 #endif
 
 namespace leyenda {
+
+// Compressed size from which a mesh shading stream is inflated as it is read rather than whole.
+constexpr size_t kMeshPipeMin = size_t(8) << 20;
+constexpr size_t kMaxLatticeVertices = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
 
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
@@ -282,7 +297,7 @@ std::string droppedNames(uint32_t dropped) {
 }
 
 uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
-    if (depth > 32 || dl >= dls.size()) return 0;
+    if (depth > 64 || dl >= dls.size()) return 0;  // as deep as forms nest
     uint64_t n = 0;
     const DL& d = dls[dl];
     for (const Cmd& c : d.cmds) {
@@ -302,6 +317,13 @@ uint64_t PageDL::expandedSegments(size_t dl, int depth) const {
 
 namespace {
 
+// The current position in the machine stack (not a local's address, which a sanitizer may keep elsewhere).
+#if defined(_MSC_VER) && !defined(__clang__)
+inline const char* interpStackHere() { return static_cast<const char*>(_AddressOfReturnAddress()); }
+#else
+inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
+#endif
+
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
     for (int i = 0; i < 3 && s[i]; ++i) k |= uint32_t(uint8_t(s[i])) << (8 * i);
@@ -309,7 +331,7 @@ constexpr uint32_t K(const char* s) {
 }
 
 inline uint32_t packRGBA(double r, double g, double b, double a) {
-    auto c = [](double v) { return uint32_t(std::clamp(v, 0.0, 1.0) * 255.0 + 0.5); };
+    auto c = [](double v) { return uint32_t(std::clamp(v == v ? v : 0.0, 0.0, 1.0) * 255.0 + 0.5); };
     return c(r) | c(g) << 8 | c(b) << 16 | c(a) << 24;
 }
 
@@ -394,6 +416,7 @@ struct ClipCopy {
     uint64_t raw = 0;
     uint32_t v0 = 0, p0 = 0;
 };
+using MaskClipCopies = MaskClips<ClipCopy, ClipPath>;
 struct ClipRebuild {
     int from = 0;              // the clip depth to pop to
     Cmd smask{};               // then this soft mask (at from + 1)
@@ -413,6 +436,7 @@ struct GState {
     // for overprint mode 0 and 1.
     bool opFill = false, opStroke = false;
     uint8_t opm = 0;
+    bool tk = true;  // text knockout (TK)
     uint64_t fillInks[2] = {0xf, 0xf}, strokeInks[2] = {0xf, 0xf};  // the initial colour, DeviceGray black
     // Overprint test (any page): the inks the colours mark (nonzero), and those they leave as they are when
     // overprinted, for overprint mode 0 and 1.
@@ -449,6 +473,9 @@ struct Operand {
 
 
 class Interp {
+    friend class fastpath::ShapeRun;
+    friend class fastpath::ScanRun;
+    friend class fastpath::FillRun;
 public:
     Interp(Document& doc, PageDL& out, const InterpOptions& opt) : doc_(doc), out_(out), opt_(opt), tmp_(1 << 16) {
         if (opt.color) color_ = opt.color;
@@ -472,6 +499,7 @@ public:
         Mat ctm;  // DL space = PDF user space of the page (y up)
         if (const Obj* g = pg.dict->get("Group")) cmykSpace_ = cmykGroup(doc_.dictOf(*g), false);
         runContents(pg, ctm);
+        out_.annotFrom = uint32_t(out_.dls[0].cmds.size());
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
         if (opt_.progress && !cancelled_) opt_.progress->report(kStageContents, contentTotal_, contentTotal_, true);
@@ -503,7 +531,7 @@ private:
             contentTotal_ = compressed;
             if (opt_.progress) opt_.progress->report(kStageContents, 0, contentTotal_, true);
             inContents_ = true;
-            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
+            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode) && !serialOnly(pg.resources)) {
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
@@ -530,6 +558,16 @@ private:
         out_.st.contentBytes += chain.bytes;
         if (chain.missing) problem(kProblemMissingContent);
         if (chain.damaged) problem(kProblemStreamData);
+    }
+
+    // Strict behaviours the parallel interpretation does not follow: text knockout, and default colour spaces in
+    // the page's resources.
+    bool serialOnly(const Dict* res) {
+        if (opt_.strict & kStrictTextKnockout) return true;
+        if (!(opt_.strict & kStrictDefaultColorSpaces) || !res) return false;
+        const Obj* o = res->get("ColorSpace");
+        const Dict* csd = o ? doc_.resourceDictOf(*o) : nullptr;
+        return csd && (csd->get("DefaultGray") || csd->get("DefaultRGB") || csd->get("DefaultCMYK"));
     }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
@@ -767,6 +805,24 @@ private:
     float lastV_[4] = {0, 0, 0, 0};
     const std::vector<std::string>* spots_ = nullptr;
     int maskDepth_ = 0;
+public:
+    // Where the page's interpretation started in the machine stack. Forms, Type3 glyphs, soft masks and pattern
+    // cells nest by recursion; a nested run that would take more than kStackBudget below this point is cut, as a
+    // form nested too deep, whatever mix of frames led there. The thread that interprets a page must leave the
+    // budget plus a margin for its own frames and the libraries (the C API's render threads, Android JNI threads,
+    // .NET threads): 1 MB is ample, 512 KB enough.
+    const char* stackTop_ = nullptr;
+    static constexpr ptrdiff_t kStackBudget = 256 * 1024;
+    // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64). The stack guard
+    // above cuts sooner when the frames on the way are larger.
+    static constexpr int kMaxDepth = 64;
+    // Deep nesting (kStrictDeepNesting, on a thread with a large stack): the budget of that stack, no depth
+    // limit, and forms and Type 3 glyphs past kMaxDepth drawn into the list of the level that places them.
+    ptrdiff_t stackBudget_ = kStackBudget;
+    int maxDepth_ = kMaxDepth;
+    bool deep_ = false;
+    bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > stackBudget_; }  // grows down
+private:
     ImageStore* images_ = nullptr;
     std::vector<uint64_t> shadeInks_;  // per PageDL shading: the planes it paints
     uint64_t lastInks_[2] = {~uint64_t(0), ~uint64_t(0)};  // of the last colour converted by colorFromOperands
@@ -784,6 +840,7 @@ private:
     int needAp_ = -1;  // the form's /NeedAppearances: -1 not read yet
     std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> glyphCache_;  // Type 3 glyphs
     bool glyphRun_ = false;  // the next run is a Type 3 glyph
+    bool coverRun_ = false;  // the next run is a form drawn inline inside an ActualText span
     std::unordered_map<uint32_t, uint16_t> ocgIdx_;
     std::unordered_map<const Dict*, uint16_t> ocmdIdx_;  // membership dictionaries written directly
     std::unordered_map<uint32_t, uint16_t> ocgPair_;  // (outer << 16 | inner) -> nested index
@@ -825,6 +882,7 @@ private:
         GState gs;
         SysVec<uint8_t> verbs;  // the path being built: from the system once large (see system_pages.h)
         SysVec<float> pts;
+        std::vector<double> wide;  // the same points as they were computed, once one of them is far (see far_path.h)
         double cx = 0, cy = 0, sx = 0, sy = 0;  // current & subpath start (user space)
         bool clipPending = false, clipEO = false;
         bool inText = false;
@@ -840,6 +898,10 @@ private:
         std::vector<uint16_t> mcOcg, mcBase;
         std::vector<int32_t> mcEff;
         int32_t mcid = -1;           // innermost MCID
+        // ActualText: the marked-content depth of the span whose text replaces the glyphs drawn in it (-1: none),
+        // and whether this run is a form drawn inline inside such a span.
+        int atDepth = -1;
+        bool covered = false;
         bool scanPath = false;     // while scanning (Mode::Scan): a path is being built (not kept)
         bool contPath = false;     // Worker: the path being built began in earlier segments (see takeCarry)
         bool uncolored = false;    // uncoloured tiling-pattern cell: colour operators are ignored
@@ -946,32 +1008,87 @@ private:
     // ------------------------------------------------------------- paths
     void addPt(Ctx& c, double x, double y) {
         const Mat& m = c.gs.ctm;
-        c.pts.push_back(float(m.a * x + m.c * y + m.e));
-        c.pts.push_back(float(m.b * x + m.d * y + m.f));
+        const double px = m.a * x + m.c * y + m.e, py = m.b * x + m.d * y + m.f;
+        if (!(std::fabs(px) < FarPath::kFar && std::fabs(py) < FarPath::kFar) || !c.wide.empty()) [[unlikely]] addFar(c, px, py);
+        c.pts.push_back(float(px));
+        c.pts.push_back(float(py));
+    }
+    // The near coordinates as the floats they become, so the path is the same wherever it was first found far.
+    void addFar(Ctx& c, double x, double y) {
+        if (c.wide.size() != c.pts.size()) c.wide.assign(c.pts.begin(), c.pts.end());
+        for (const double v : {x, y}) c.wide.push_back(std::fabs(v) < FarPath::kFar ? double(float(v)) : v);
+    }
+
+    // Brings the path being built near the frame of its list (see FarPath). False: it is left as it was.
+    bool bringNear(Ctx& c, uint8_t flags, double far) {
+        const GState& gs = c.gs;
+        double reach = 0;
+        FarPath::Dashes dashes;
+        if (flags & kStroke) {
+            const Mat& m = gs.ctm;
+            double smax = m.scale();
+            anisotropic(m, &smax);
+            const float sharpest = gs.paint.join == 0 && gs.paint.miter > 100.f
+                                       ? miterRatio(c.verbs.data(), c.verbs.size(), c.pts.data()) : 0.f;
+            reach = std::max(0.0, double(gs.lineWidthUser)) * std::max(smax, m.scale()) * 0.5 * strokeReach(gs.paint, sharpest);
+            if (!(reach >= 0)) reach = 0;
+            double period = 0;
+            for (const float v : gs.dashUser) period += v;
+            const double det = m.a * m.d - m.b * m.c;
+            if (period > 0 && std::isfinite(period) && std::isfinite(1 / det))
+                dashes = {period, m.d / det, -m.b / det, -m.c / det, m.a / det};
+        }
+        FarPath path(out_.dls[c.dl], far, reach, dashes);
+        bool all = true;
+        for (size_t i = 0; i + 1 < c.pts.size() && all; i += 2) all = path.holds(c.pts[i], c.pts[i + 1]);
+        if (all) return false;
+        decltype(c.verbs) verbs;
+        decltype(c.pts) pts;
+        if (c.wide.size() == c.pts.size()) path.clip(c.verbs, c.wide.data(), verbs, pts);
+        else path.clip(c.verbs, c.pts.data(), verbs, pts);
+        c.verbs.swap(verbs);
+        c.pts.swap(pts);
+        return true;
     }
 
     void emitPath(Ctx& c, uint8_t flags) {
         DL& dl = out_.dls[c.dl];
+        // Colorant None leaves no trace, not even the knockout an opacity of 0 gives in a knockout group.
+        if (marksNothing(c.gs.fillCS)) flags &= uint8_t(~kFill);
+        if (marksNothing(c.gs.strokeCS)) flags &= uint8_t(~kStroke);
         if (c.verbs.empty() || (!(flags & (kFill | kStroke)) && !c.clipPending)) {  // "n" without clip: discard
             c.clipPending = false;
             c.verbs.clear();
             c.pts.clear();
+            c.wide.clear();
             return;
         }
         notePaint(c.gs, flags & kFill, flags & kStroke);
+        float x0, y0, x1, y1;
+        auto bounds = [&] {
+            x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
+            for (size_t i = 0; i + 1 < c.pts.size(); i += 2) {
+                x0 = std::min(x0, c.pts[i]);
+                x1 = std::max(x1, c.pts[i]);
+                y0 = std::min(y0, c.pts[i + 1]);
+                y1 = std::max(y1, c.pts[i + 1]);
+            }
+        };
+        bounds();
+        const double far = FarPath::farOf(dl, c.dl == 0);
+        if (std::max({-x0, -y0, x1, y1}) >= far && bringNear(c, flags, far)) bounds();
+        int windsBothWays = -1;  // fillWindsBothWays, worked out once for the fill and the clip
+        auto bothWays = [&] {
+            if (windsBothWays < 0)
+                windsBothWays = c.verbs.size() >= 6 && fillWindsBothWays(c.verbs.data(), uint32_t(c.verbs.size()), c.pts.data());
+            return windsBothWays == 1;
+        };
         uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
         const bool knock = (flags & kFill) && (flags & kStroke) &&
                            ((c.gs.paint.stroke >> 24) < 255 || c.gs.paint.blend != kBlendNormal);
         if (!knock || c.clipPending) {  // a knockout pair keeps its geometry in its own list
             dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
             dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
-        }
-        float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
-        for (size_t i = 0; i + 1 < c.pts.size(); i += 2) {
-            x0 = std::min(x0, c.pts[i]);
-            x1 = std::max(x1, c.pts[i]);
-            y0 = std::min(y0, c.pts[i + 1]);
-            y1 = std::max(y1, c.pts[i + 1]);
         }
         uint64_t segs = 0, curves = 0;
         for (uint8_t v : c.verbs) {
@@ -994,6 +1111,7 @@ private:
             if (!(flags & kFill) || !c.gs.fillPattern) p.fillShade = 0;
             if (!(flags & kStroke) || !c.gs.strokePattern) p.strokeShade = 0;
             if (flags & kFill && c.gs.fillPattern) flags |= kPatternFill;
+            if ((flags & kFill) && bothWays()) flags |= kOpposite;
             float hw = 0.f;
             if (flags & kStroke) {
                 const float sharpest =
@@ -1047,10 +1165,18 @@ private:
         }
         if (c.clipPending) {
             DL& cdl = out_.dls[c.dl];  // the list of lists may have grown above
-            const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0));
+            const uint8_t cf = uint8_t((c.clipEO ? kClipEvenOdd : 0) | (c.gs.clipDepth > c.gs.clipLevel ? kClipJoin : 0) |
+                                       (bothWays() ? kClipOpposite : 0));
             Cmd cmd{Op::ClipPush, cf, c.ocg, 0, v0, uint32_t(c.verbs.size()), p0, {}};
             cdl.setBox(cmd, x0, y0, x1, y1);
             cdl.cmds.push_back(cmd);
+            if (c.gs.smaskDepth > 0 && mode_ == Mode::Worker) {  // the same, for the page's thread (kFastMaskClips)
+                ClipCopy k;
+                k.flags = cf;
+                k.ocg = c.ocg;
+                k.box[0] = x0, k.box[1] = y0, k.box[2] = x1, k.box[3] = y1;
+                curSeg_->maskClips.note(c.gs.clipDepth, k, v0, uint32_t(c.verbs.size()), p0, uint32_t(c.pts.size()));
+            }
             if (c.gs.smaskDepth > 0 && mode_ == Mode::Normal) {  // above a soft mask: kept to be pushed again
                 if (c.clipCopies.size() <= size_t(c.gs.clipDepth)) c.clipCopies.resize(size_t(c.gs.clipDepth) + 1);
                 ClipCopy& k = c.clipCopies[size_t(c.gs.clipDepth)];
@@ -1062,6 +1188,7 @@ private:
                 path->verbs.assign(c.verbs.begin(), c.verbs.end());
                 path->pts.assign(c.pts.begin(), c.pts.end());
                 k.path = std::move(path);
+                k.raw = 0;  // not written anywhere yet: a slot used before kept where the clip it held was
             }
             c.gs.clipDepth++;
             out_.st.clips++;
@@ -1069,6 +1196,7 @@ private:
         }
         c.verbs.clear();
         c.pts.clear();
+        c.wide.clear();
         if (opt_.compact && c.dl == 0 && out_.dls[0].pts.size() >= opt_.compactBatchPts) compactPartial(out_.dls[0]);
     }
 
@@ -1078,6 +1206,8 @@ private:
     void clipToText(Ctx& c) {
         auto verbs = std::move(c.verbs);  // no path is under construction in a text object, but keep whatever is there
         auto pts = std::move(c.pts);
+        auto wide = std::move(c.wide);
+        c.wide.clear();
         c.verbs = std::move(c.clipTextVerbs);
         c.pts = std::move(c.clipTextPts);
         if (c.verbs.empty()) {  // an empty clipping path: a degenerate one at the origin
@@ -1089,6 +1219,7 @@ private:
         emitPath(c, 0);
         c.verbs = std::move(verbs);
         c.pts = std::move(pts);
+        c.wide = std::move(wide);
         c.clipTextVerbs.clear();
         c.clipTextPts.clear();
         c.clipText = false;
@@ -1105,23 +1236,82 @@ private:
 
     // ------------------------------------------------------------- color
     CSInfo* colorSpace(const Ctx& c, std::string_view name) {
-        if (name == "DeviceGray" || name == "G" || name == "CalGray") return &g_gray;
-        if (name == "DeviceRGB" || name == "RGB" || name == "CalRGB") return &g_rgb;
-        if (name == "DeviceCMYK" || name == "CMYK") return &g_cmyk;
+        if (name == "DeviceGray") return &g_gray;
+        if (name == "DeviceRGB") return &g_rgb;
+        if (name == "DeviceCMYK") return &g_cmyk;
         if (name == "Pattern") return &g_pattern;
         auto key = std::make_pair(c.res, std::string(name));
         auto it = cs_.find(key);
         if (it != cs_.end()) return it->second.get();
-        auto info = std::make_unique<CSInfo>();
         const Dict* csd = nullptr;
         if (c.res)
-            if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.dictOf(*o);
+            if (const Obj* o = c.res->get("ColorSpace")) csd = doc_.resourceDictOf(*o);
+        if (!csd || !csd->get(name)) {  // abbreviations belong to inline images: elsewhere, only a name no resource has
+            if (name == "G" || name == "CalGray") return &g_gray;
+            if (name == "RGB" || name == "CalRGB") return &g_rgb;
+            if (name == "CMYK") return &g_cmyk;
+        }
+        auto info = std::make_unique<CSInfo>();
         Obj def = csd && csd->get(name) ? doc_.resolve(*csd->get(name)) : Obj();
         if (def.isNull()) problem(kProblemResource);
         describe(def, *info, 0);
         CSInfo* r = info.get();
         cs_.emplace(key, std::move(info));
         return r;
+    }
+
+    // Default colour spaces (kStrictDefaultColorSpaces): the entry DefaultGray, DefaultRGB or DefaultCMYK of the
+    // current resources' colour spaces that replaces device space 'dev' (null: none, or one that cannot).
+    const Obj* defaultEntry(const Ctx& c, const CSInfo* dev, CSInfo** space = nullptr) {
+        if (!(opt_.strict & kStrictDefaultColorSpaces) || !c.res) return nullptr;
+        const char* name = dev == &g_gray ? "DefaultGray" : dev == &g_rgb ? "DefaultRGB" : dev == &g_cmyk ? "DefaultCMYK" : nullptr;
+        if (!name) return nullptr;
+        const Obj* o = c.res->get("ColorSpace");
+        const Dict* csd = o ? doc_.resourceDictOf(*o) : nullptr;
+        const Obj* e = csd ? csd->get(name) : nullptr;
+        if (!e) return nullptr;
+        CSInfo* d = colorSpace(c, name);
+        if (d->comps != dev->comps || d->kind == CSKind::Pattern || d->kind == CSKind::Indexed) return nullptr;
+        if (space) *space = d;
+        return e;
+    }
+    CSInfo* deviceDefault(const Ctx& c, CSInfo* dev) {
+        CSInfo* d = dev;
+        defaultEntry(c, dev, &d);
+        return d;
+    }
+    // g, G, rg, RG, k, K under a default colour space: as cs and sc in that space.
+    void setDefaultColor(Ctx& c, CSInfo* cs, bool fill) {
+        GState& g = c.gs;
+        bool pat;
+        noteSpots(cs);
+        if (fill) {
+            g.fillCS = cs;
+            g.fillPattern = false;
+            g.paint.fillShade = 0;
+            g.paint.fill = colorFromOperands(cs, g.fillAlpha, pat);
+        } else {
+            g.strokeCS = cs;
+            g.strokePattern = false;
+            g.paint.strokeShade = 0;
+            g.paint.stroke = colorFromOperands(cs, g.strokeAlpha, pat);
+        }
+        setInks(g, fill);
+    }
+    // An image in a device space replaced by a default one: the image with that space.
+    const Stream* defaultImage(const Ctx& c, const Stream* is) {
+        if (!(opt_.strict & kStrictDefaultColorSpaces)) return is;
+        const Obj* o = is->dict->get("ColorSpace");
+        if (!o) return is;
+        if (const Obj* im = is->dict->get("ImageMask"); im && doc_.resolve(*im).t == ObjType::Bool && doc_.resolve(*im).b)
+            return is;
+        const Obj v = doc_.resolve(*o);
+        if (v.t != ObjType::Name) return is;
+        const std::string_view n = v.str();
+        const CSInfo* dev = n == "DeviceGray" || n == "G" ? &g_gray : n == "DeviceRGB" || n == "RGB" ? &g_rgb
+                          : n == "DeviceCMYK" || n == "CMYK" ? &g_cmyk : nullptr;
+        const Obj* e = dev ? defaultEntry(c, dev) : nullptr;
+        return e ? doc_.withEntry(is, "ColorSpace", e) : is;
     }
 
     void describe(const Obj& def, CSInfo& info, int depth) { color_->describe(def, info, depth); }
@@ -1323,9 +1513,9 @@ private:
             if (ops_[i].k == 1) name = ops_[i].s;
         if (name.empty()) return 0;
         const Obj* po = c.res ? c.res->get("Pattern") : nullptr;
-        const Dict* pd = po ? doc_.dictOf(*po) : nullptr;
+        const Dict* pd = po ? doc_.resourceDictOf(*po) : nullptr;
         const Obj* e = pd ? pd->get(name) : nullptr;
-        const Dict* d = e ? doc_.dictOf(*e) : nullptr;
+        const Dict* d = e ? doc_.resourceDictOf(*e) : nullptr;
         if (!d) {
             problem(kProblemResource);
             return 0;
@@ -1393,8 +1583,10 @@ private:
         Mat full = pm.mul(c.baseCtm);
         uint64_t key = ref.t == ObjType::Ref ? ref.ref.num : uint64_t(reinterpret_cast<uintptr_t>(d));
         auto ck = std::make_tuple(key, full.a, full.b, full.c, full.d, full.e, full.f, colour);
-        if (auto it = tileIdx_.find(ck); it != tileIdx_.end()) return it->second;
+        // A pattern drawn within its own cell is cut there, before the cells already made are looked up: the
+        // cell would otherwise be found among them and the pattern would contain itself.
         if (std::find(activeForms_.begin(), activeForms_.end(), key) != activeForms_.end()) return 0;
+        if (auto it = tileIdx_.find(ck); it != tileIdx_.end()) return it->second;
         Shading S;
         S.type = Shading::kTiling;
         S.m = full;
@@ -1434,6 +1626,7 @@ private:
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, bool>, uint16_t> shadeIdx_;
 
     struct MeshV { float x, y; float c[8]; };
+    struct MeshE { float x, y; uint32_t c; float t; };  // a mesh vertex as stored
     // Bit reader over mesh data: the whole decoded stream, or a window over a Flate stream inflated as read.
     struct MeshBits {
         const uint8_t* p;
@@ -1518,6 +1711,11 @@ private:
                 cs = *colorSpace(c, cv.str());  // non-standard: a resource name
             else
                 describe(cv, cs, 0);
+            if (cv.t == ObjType::Name) {
+                const std::string_view cn = cv.str();
+                CSInfo* dev = cn == "DeviceGray" ? &g_gray : cn == "DeviceRGB" ? &g_rgb : cn == "DeviceCMYK" ? &g_cmyk : nullptr;
+                if (CSInfo* def = dev ? deviceDefault(c, dev) : nullptr; def && def != dev) cs = *def;
+            }
         }
         if (cs.kind == CSKind::Pattern) return 0;
         noteSpots(&cs);
@@ -1528,6 +1726,7 @@ private:
         if (const Obj* fo = d->get("Function")) {
             fn = PdfFunction::parse(doc_, *fo);
             if (!fn) return 0;
+            if (S.type == 1 && (opt_.fastPaths & kFastCalculator)) fn = fastCalculator(doc_, *fo, std::move(fn), opt_.fastPaths);
         }
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);
@@ -1562,26 +1761,26 @@ private:
                 const ColorStore* store = nullptr;
                 CSInfo cs;
                 std::unique_ptr<PdfFunction> fn;
-                uint32_t color(const float* in) const override {
+                uint32_t color(const double* in) const override {
                     float out[32] = {0};
-                    fn->eval(in, out);
+                    fn->evalD(in, out);
                     return store->toRGBA(&cs, out);
                 }
-                void colors(const float* in, int n, uint32_t* out) const override {
+                void colors(const double* in, int n, uint32_t* out) const override {
                     constexpr int kChunk = 256;
                     float o[kChunk * 32];
                     const int k = fn->nOut;
                     for (int i = 0; i < n; i += kChunk) {
                         const int m = std::min(kChunk, n - i);
                         std::fill(o, o + m * k, 0.f);
-                        fn->evalBatch(in + 2 * i, o, m);
+                        fn->evalBatchD(in + 2 * i, o, m);
                         for (int j = 0; j < m; ++j) out[i + j] = store->toRGBA(&cs, o + j * k);
                     }
                 }
                 double cost() const override { return fn->cost(); }
-                bool colorsAccel(const float* in, int n, uint32_t* out) const override {
+                bool colorsAccel(const double* in, int n, uint32_t* out) const override {
                     std::vector<float> o(size_t(n) * size_t(fn->nOut), 0.f);
-                    if (!fn->evalAccel(in, o.data(), n)) return false;
+                    if (!fn->evalAccelD(in, o.data(), n)) return false;
                     for (int j = 0; j < n; ++j) out[j] = store->toRGBA(&cs, o.data() + size_t(j) * size_t(fn->nOut));
                     return true;
                 }
@@ -1637,15 +1836,25 @@ private:
         if (S.type != 5 && bpf != 2 && bpf != 4 && bpf != 8) return false;
         double dec[20];
         if (!numArray(d->get("Decode"), dec, 4 + 2 * nc)) return false;
-        // A Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
+        // A large Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
+        // Smaller ones are decoded whole, about twice as fast: their vertices take more memory than the data.
         std::vector<uint8_t> data;
         std::unique_ptr<InflatePipe> reader;
-        if (st->len >= ContentChain::kPipeMin) reader = InflatePipe::open(doc_, st, true);
+        if (st->len >= kMeshPipeMin) reader = InflatePipe::open(doc_, st, true, (opt_.fastPaths & kFastFlateBytes) != 0);
         if (!reader && (!doc_.decode(st, data, false) || data.empty())) return false;
+        // Fast path kFastLatticeMesh: a large lattice whose colours may be worked out on several threads (a
+        // parametric value, DeviceRGB, or one tint without separations) is read from the same pipe, its rows
+        // decoded on several threads while the pipe inflates the next piece.
+        const bool fastLattice = reader && S.type == 5 && (opt_.fastPaths & kFastLatticeMesh) && plane_ < 0 &&
+                                 (fn || (cs.comps == 1 && (cs.kind == CSKind::Sep || cs.kind == CSKind::N)) || cs.kind == CSKind::RGB);
         MeshBits B{data.data(), data.size(), 0, reader.get(), {}};
+        // A single tint (Separation, or DeviceN of one colorant) is interpolated as a tint and only then taken
+        // to colour, like a parametric value through a function (8.7.4.5.5: colours are interpolated in the
+        // shading's colour space); the tint transform need not be linear.
+        const bool byT = fn || (cs.comps == 1 && (cs.kind == CSKind::Sep || cs.kind == CSKind::N));
         float t0 = 0, t1 = 1;
-        if (fn) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric range of the vertex data
-        if (fn) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
+        if (byT) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric (or tint) range of the vertex data
+        if (byT) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
         using V = MeshV;
         auto readV = [&](V& o) {
             o.x = float(dec[0] + B.get(bpc) * (dec[1] - dec[0]));
@@ -1653,12 +1862,20 @@ private:
             for (int i = 0; i < nc; ++i) o.c[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
         };
         const size_t maxV = 3u << 21;          // triangle vertices (types 4, 6, 7): 75 MB
-        const size_t maxLattice = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
-        auto emit = [&](const V& a) {
-            S.tri.push_back(a.x); S.tri.push_back(a.y);
-            if (fn) S.triT.push_back(t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
-            else S.triC.push_back(colorOf(a.c));
+        const size_t maxLattice = kMaxLatticeVertices;  // lattice vertices (type 5): 400 MB with its levels
+        // A vertex as stored: its colour (or parametric value) worked out once, however many triangles share it.
+        auto prep = [&](const V& a) {
+            MeshE e{a.x, a.y, 0, 0.f};
+            if (byT) e.t = t1 != t0 ? std::clamp((a.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f;
+            else e.c = colorOf(a.c);
+            return e;
         };
+        auto put = [&](const MeshE& e) {
+            S.tri.push_back(e.x); S.tri.push_back(e.y);
+            if (byT) S.triT.push_back(e.t);
+            else S.triC.push_back(e.c);
+        };
+        auto emit = [&](const V& a) { put(prep(a)); };
         auto triangle = [&](const V& a, const V& b, const V& cc) {
             if (S.tri.size() / 2 >= maxV) {
                 out_.dropped |= kDropMeshSize;
@@ -1694,11 +1911,59 @@ private:
             Shading::Lattice& L = S.lattice[0];
             L.w = vpr;
             const size_t rowBits = size_t(vpr) * size_t(vbits);
+            if (fastLattice && rowBits <= (size_t(1) << 30)) {
+                LatticeRows in;
+                in.vpr = vpr; in.bpc = bpc; in.bpcomp = bpcomp; in.nc = nc; in.dec = dec;
+                in.byT = byT; in.t0 = t0; in.t1 = t1;
+                in.prepare([&](const float* comp) { return colorOf(comp); });
+                const size_t cap = maxLattice / size_t(vpr);  // rows kept at most
+                const size_t piece = std::max<size_t>(size_t(4) << 20, (rowBits + 7) / 8 * 64);
+                size_t rows = 0;
+                bool more = true;
+                {  // room for about as many bytes as the stream holds compressed (they hardly compress)
+                    const size_t guess = std::min(st->len + piece, (cap + 1) * ((rowBits + 7) / 8) + piece);
+                    data.reserve(guess);
+                    const size_t nv = std::min(cap, guess * 8 / rowBits) * size_t(vpr);
+                    L.xy.reserve(nv * 2);
+                    if (byT) L.t.reserve(nv);
+                    else L.c.reserve(nv);
+                }
+                while (more) {
+                    const size_t at = data.size();
+                    data.resize(at + piece);
+                    const size_t got = reader->read(data.data() + at, piece);
+                    data.resize(at + got);
+                    more = got != 0;
+                    // whole rows so far (data.size() * 8 / rowBits without overflow), one more than kept at most
+                    size_t have = data.size() / rowBits * 8 + (data.size() % rowBits) * 8 / rowBits;
+                    if (have > cap) {
+                        out_.dropped |= kDropMeshSize;
+                        have = cap;
+                        more = false;
+                    }
+                    if (have <= rows) continue;
+                    const size_t nv = have * size_t(vpr);
+                    L.xy.resize(nv * 2);
+                    if (byT) L.t.resize(nv);
+                    else L.c.resize(nv);
+                    in.read(data.data(), data.size(), rows, have, L.xy, L.c, L.t, [&](const float* comp) { return colorOf(comp); });
+                    rows = have;
+                }
+                reader.reset();
+                L.h = int(rows);
+                std::copy(in.box, in.box + 4, S.latBox);
+                if (L.h < 2) {
+                    S.lattice.clear();
+                    return true;
+                }
+                buildLatticeLevels(S);
+                return true;
+            }
             float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
             if (!reader) {  // the row count is known from the data size: no regrowth
                 const size_t rows = std::min(data.size() * 8 / rowBits, maxLattice / size_t(vpr));
                 L.xy.reserve(rows * size_t(vpr) * 2);
-                if (fn) L.t.reserve(rows * size_t(vpr));
+                if (byT) L.t.reserve(rows * size_t(vpr));
                 else L.c.reserve(rows * size_t(vpr));
             }
             while (B.has(int(std::min<size_t>(rowBits, size_t(1) << 30)))) {
@@ -1713,7 +1978,7 @@ private:
                     L.xy.push_back(nv.y);
                     bx0 = std::min(bx0, nv.x); bx1 = std::max(bx1, nv.x);
                     by0 = std::min(by0, nv.y); by1 = std::max(by1, nv.y);
-                    if (fn) L.t.push_back(t1 != t0 ? std::clamp((nv.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
+                    if (byT) L.t.push_back(t1 != t0 ? std::clamp((nv.c[0] - t0) / (t1 - t0), 0.f, 1.f) : 0.f);
                     else L.c.push_back(colorOf(nv.c));
                 }
                 ++L.h;
@@ -1777,7 +2042,7 @@ private:
                     pt[2][1] = I(3, 0, 3, 1, 2, 0, 3, 3, 0, 0, 0, 1, 2, 3, 0, 3, 0, 0);
                     pt[2][2] = I(3, 3, 3, 2, 2, 3, 3, 0, 0, 3, 0, 2, 2, 0, 0, 0, 0, 0);
                 }
-                tessellate(pt, col, nc, emit, S);
+                tessellate(pt, col, nc, prep, put, S);
                 std::copy(&pt[0][0], &pt[0][0] + 16, &prevP[0][0]);
                 std::copy(&col[0][0], &col[0][0] + 32, &prevC[0][0]);
                 havePrev = true;
@@ -1815,35 +2080,109 @@ private:
         }
     }
 
-    template <class P, class E>
-    void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, E& emit, Shading& S) {
-        // grid density from the control polygon's extent (DL units after the shading matrix)
+    template <class P, class Prep, class Put>
+    void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, Prep& prep, Put& put, Shading& S) {
+        // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
+        // the shading matrix): the patch on the other side of an edge works out the same number from the same
+        // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
+        // sampling, the patch's extra points along it laid on its chords (below), so that the two sides of an edge
+        // draw one polyline and leave no gap. A long thin patch takes few steps across.
+        const double sc = S.m.scale();
+        auto steps = [](double ext) { return std::clamp(int(std::sqrt(std::max(0.0, ext)) * 1.5), 2, 24); };
+        auto edgeSteps = [&](const P& a, const P& b, const P& c, const P& d) {
+            const float ex = std::max({a.x, b.x, c.x, d.x}) - std::min({a.x, b.x, c.x, d.x});
+            const float ey = std::max({a.y, b.y, c.y, d.y}) - std::min({a.y, b.y, c.y, d.y});
+            return steps(double(std::max(ex, ey)) * sc);
+        };
+        // edges: v = 0 and v = 1 run along u; u = 0 and u = 1 along v
+        const int eV0 = edgeSteps(pt[0][0], pt[1][0], pt[2][0], pt[3][0]), eV1 = edgeSteps(pt[0][3], pt[1][3], pt[2][3], pt[3][3]);
+        const int eU0 = edgeSteps(pt[0][0], pt[0][1], pt[0][2], pt[0][3]), eU1 = edgeSteps(pt[3][0], pt[3][1], pt[3][2], pt[3][3]);
+        int NU = std::max(eV0, eV1), NV = std::max(eU0, eU1);
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
-        double ext = std::max(x1 - x0, y1 - y0) * S.m.scale();
-        int N = std::clamp(int(std::sqrt(std::max(0.0, ext)) * 1.5), 2, 24);
+        // A parallelogram with its control points at the thirds and colours that vary linearly is drawn exactly by
+        // two triangles.
+        {
+            const double tol = 1e-5 * std::max(double(std::max(x1 - x0, y1 - y0)), 1e-30);
+            bool affine = true;
+            for (int a = 0; a < 4 && affine; ++a)
+                for (int b = 0; b < 4 && affine; ++b) {
+                    const double ex = pt[0][0].x + (pt[3][0].x - pt[0][0].x) * a / 3.0 + (pt[0][3].x - pt[0][0].x) * b / 3.0;
+                    const double ey = pt[0][0].y + (pt[3][0].y - pt[0][0].y) * a / 3.0 + (pt[0][3].y - pt[0][0].y) * b / 3.0;
+                    affine = std::abs(ex - pt[a][b].x) <= tol && std::abs(ey - pt[a][b].y) <= tol;
+                }
+            if (affine && std::abs(double(pt[3][3].x) - (pt[3][0].x + pt[0][3].x - pt[0][0].x)) <= tol &&
+                std::abs(double(pt[3][3].y) - (pt[3][0].y + pt[0][3].y - pt[0][0].y)) <= tol) {
+                bool linear = true;
+                for (int k = 0; k < nc && linear; ++k)
+                    linear = col[0][k] + col[2][k] == col[1][k] + col[3][k];
+                if (linear) NU = NV = 1;
+            }
+        }
         auto bern = [](float t, float* b) { float u = 1 - t; b[0] = u * u * u; b[1] = 3 * u * u * t; b[2] = 3 * u * t * t; b[3] = t * t * t; };
         using V = MeshV;
-        std::vector<V> g(size_t((N + 1) * (N + 1)));
-        for (int j = 0; j <= N; ++j)
-            for (int i = 0; i <= N; ++i) {
-                float u = float(i) / N, v = float(j) / N, bu[4], bv[4];
+        std::vector<V> g(size_t((NU + 1) * (NV + 1)));
+        for (int j = 0; j <= NV; ++j)
+            for (int i = 0; i <= NU; ++i) {
+                float u = float(i) / NU, v = float(j) / NV, bu[4], bv[4];
                 bern(u, bu); bern(v, bv);
-                V& o = g[size_t(j * (N + 1) + i)];
+                V& o = g[size_t(j * (NU + 1) + i)];
                 o.x = o.y = 0;
                 for (int a = 0; a < 4; ++a)
                     for (int b = 0; b < 4; ++b) { o.x += pt[a][b].x * bu[a] * bv[b]; o.y += pt[a][b].y * bu[a] * bv[b]; }
                 for (int k = 0; k < nc; ++k)  // bilinear in (u, v): c00 at (0,0), c03 (0,1), c33 (1,1), c30 (1,0)
                     o.c[k] = (1 - u) * (1 - v) * col[0][k] + (1 - u) * v * col[1][k] + u * v * col[2][k] + u * (1 - v) * col[3][k];
             }
-        for (int j = 0; j < N; ++j)
-            for (int i = 0; i < N; ++i) {
-                const V& a = g[size_t(j * (N + 1) + i)];
-                const V& b = g[size_t(j * (N + 1) + i + 1)];
-                const V& c2 = g[size_t((j + 1) * (N + 1) + i)];
-                const V& d2 = g[size_t((j + 1) * (N + 1) + i + 1)];
-                emit(a); emit(b); emit(c2);
-                emit(b); emit(d2); emit(c2);
+        // A point of a boundary curve at k/m along it, worked out from the curve's lesser end (the lower x, then
+        // y) whichever way this patch runs it: the patch beyond the edge gets the very same bits.
+        auto edgePoint = [&](int side, int k, int m, float& x, float& y) {  // side 0: v = 0, 1: v = 1, 2: u = 0, 3: u = 1
+            P q[4];
+            for (int a = 0; a < 4; ++a) q[a] = side == 0 ? pt[a][0] : side == 1 ? pt[a][3] : side == 2 ? pt[0][a] : pt[3][a];
+            if (q[3].x < q[0].x || (q[3].x == q[0].x && q[3].y < q[0].y)) {
+                std::swap(q[0], q[3]);
+                std::swap(q[1], q[2]);
+                k = m - k;
+            }
+            float bt[4];
+            bern(float(k) / m, bt);
+            x = (q[0].x * bt[0] + q[1].x * bt[1]) + (q[2].x * bt[2] + q[3].x * bt[3]);
+            y = (q[0].y * bt[0] + q[1].y * bt[1]) + (q[2].y * bt[2] + q[3].y * bt[3]);
+        };
+        // The patch's points along an edge: the edge's own samples, and between them (the patch sampling it more
+        // finely than the edge alone needs) points on the chords, where the patch beyond draws its side.
+        auto snap = [&](int side, int m, int n) {
+            if (NU == 1) return;
+            m = std::min(m, n);
+            for (int i = 0; i <= n; ++i) {
+                V& o = side == 0 ? g[size_t(i)] : side == 1 ? g[size_t(NV * (NU + 1) + i)]
+                     : side == 2 ? g[size_t(i * (NU + 1))] : g[size_t(i * (NU + 1) + NU)];
+                if (m == n || i * m % n == 0) {
+                    edgePoint(side, i * m / n, m, o.x, o.y);
+                    continue;
+                }
+                const int k = i * m / n;
+                const float f = float(i * m - k * n) / n;
+                float ax, ay, bx, by;
+                edgePoint(side, k, m, ax, ay);
+                edgePoint(side, k + 1, m, bx, by);
+                o.x = ax + (bx - ax) * f;
+                o.y = ay + (by - ay) * f;
+            }
+        };
+        snap(0, eV0, NU);
+        snap(1, eV1, NU);
+        snap(2, eU0, NV);
+        snap(3, eU1, NV);
+        std::vector<MeshE> e(g.size());
+        for (size_t k = 0; k < g.size(); ++k) e[k] = prep(g[k]);
+        for (int j = 0; j < NV; ++j)
+            for (int i = 0; i < NU; ++i) {
+                const MeshE& a = e[size_t(j * (NU + 1) + i)];
+                const MeshE& b = e[size_t(j * (NU + 1) + i + 1)];
+                const MeshE& c2 = e[size_t((j + 1) * (NU + 1) + i)];
+                const MeshE& d2 = e[size_t((j + 1) * (NU + 1) + i + 1)];
+                put(a); put(b); put(c2);
+                put(b); put(d2); put(c2);
             }
     }
 
@@ -1868,9 +2207,13 @@ private:
             lastN_ = nn <= 4 && nn == cs->comps ? nn : 0;
             std::copy(fv, fv + 4, lastV_);
         }
-        return withAlpha(csToRGB(cs, fv), alpha);
+        return withAlpha(csToRGB(cs, fv), marksNothing(cs) ? 0 : alpha);
     }
 
+    // Colorant None (8.6.6.4): its colours never mark the page, whatever its tint transform gives.
+    static bool marksNothing(const CSInfo* cs) {
+        return cs && !cs->names.empty() && std::all_of(cs->names.begin(), cs->names.end(), [](const std::string& n) { return n == "None"; });
+    }
     static uint32_t withAlpha(uint32_t c, double a) { return (c & 0x00ffffff) | (uint32_t(std::clamp(a, 0.0, 1.0) * 255 + 0.5) << 24); }
 
     // ------------------------------------------------------------- text
@@ -1892,8 +2235,8 @@ private:
         const Dict* fd = nullptr;
         if (c.res)
             if (const Obj* f = c.res->get("Font"))
-                if (const Dict* fonts = doc_.dictOf(*f))
-                    if (const Obj* e = fonts->get(name)) fd = doc_.dictOf(*e);
+                if (const Dict* fonts = doc_.resourceDictOf(*f))
+                    if (const Obj* e = fonts->get(name)) fd = doc_.resourceDictOf(*e);
         if (!fd) {
             problem(kProblemResource);
             return nullptr;
@@ -2035,6 +2378,7 @@ private:
             return;
         }
         notePaint(c.gs, c.gs.tr % 4 == 0 || c.gs.tr % 4 == 2, c.gs.tr % 4 == 1 || c.gs.tr % 4 == 2);
+        if ((c.gs.tr & 3) != 3) knockText(c);
         GState& g = c.gs;
         DL& dl = out_.dls[c.dl];
         bool cid = g.font && g.font->cid;
@@ -2101,12 +2445,15 @@ private:
                 }
                 if (g.font && g.font->textFont < 0)
                     g.font->textFont = text->font(g.font, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
-                text->glyph(c.dl, q, runSize, u, nu, tr3 == 3 ? kTextInvisible : 0, c.ocg,
-                            g.font ? uint16_t(g.font->textFont) : 0, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+                text->glyph(textDl(c), q, runSize, u, nu, uint8_t((tr3 == 3 ? kTextInvisible : 0) | coveredFlag(c)), c.ocg,
+                            g.font ? uint16_t(g.font->textFont) : 0, c.depth == 0 && textDl(c) == 0 ? c.mcid : -1);
             }
             dl.glyphPos.push_back(px);
             dl.glyphPos.push_back(py);
-            dl.glyphs.push_back(prog ? g.font->slot(code, float(w0 * 1000.0)) : uint16_t(code));
+            // Text without a font draws nothing: its codes are not slots of whichever font the page has first.
+            dl.glyphs.push_back(prog         ? g.font->slot(code, float(w0 * 1000.0))
+                                : opt_.fonts ? FontProgram::kNoSlot
+                                             : uint16_t(code));
             if (clipMode && prog) {  // the outline as placed: the run's matrix, then the glyph's origin
                 const GlyphOutline& o = prog->outline(dl.glyphs.back());
                 if (c.clipTextPts.size() + o.pts.size() <= kMaxClipTextPts) {
@@ -2156,6 +2503,7 @@ private:
         if (tr == 0 || tr == 2 || tr == 4 || tr == 6) fl |= kFill;
         if (tr == 1 || tr == 2 || tr == 5 || tr == 6) fl |= kStroke;
         p.width = (fl & kStroke) ? g.lineWidthUser * float(g.ctm.scale()) : 0;
+        if ((fl & kStroke) && !g.dashUser.empty()) p.dash = dashIndex(g.dashUser, g.dashPhaseUser, float(g.ctm.scale()));
         if (!(fl & kFill)) p.fill = 0;
         if (!(fl & kStroke)) p.stroke = 0;
         if (!(fl & kFill) || !g.fillPattern) p.fillShade = 0;
@@ -2182,7 +2530,8 @@ private:
         TextSink* text = opt_.text;
         const Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
         const float runSize = text ? float(std::hypot(base.mul(c.tm).mul(g.ctm).c, base.mul(c.tm).mul(g.ctm).d)) : 0.f;
-        const bool draw = (g.tr & 3) != 3;
+        const bool draw = (g.tr & 3) != 3 || (opt_.strict & kStrictType3RenderModes);
+        if (draw) knockText(c);
         for (size_t i = 0; i < s.size(); ++i) {
             const uint32_t code = uint8_t(s[i]);
             const double w0 = f.width(code) / 1000.0;
@@ -2198,8 +2547,9 @@ private:
                     q.p[2 * j + 1] = float(trm.b * xs[j] + trm.d * ys[j] + trm.f);
                 }
                 if (f.textFont < 0) f.textFont = text->font(&f, prog ? prog->name() : std::string(), prog ? prog->style() : 0);
-                text->glyph(c.dl, q, runSize, u, nu, draw ? 0 : kTextInvisible, c.ocg, uint16_t(f.textFont),
-                            c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+                text->glyph(textDl(c), q, runSize, u, nu, uint8_t((draw ? 0 : kTextInvisible) | coveredFlag(c)), c.ocg,
+                            uint16_t(f.textFont),
+                            c.depth == 0 && textDl(c) == 0 ? c.mcid : -1);
             }
             if (draw && prog) {
                 const std::string& name = prog->glyphName(code);
@@ -2214,7 +2564,7 @@ private:
     void type3Glyph(Ctx& c, const Obj& proc, const FontInfo::Type3& t, const Mat& trm) {
         Obj so = doc_.resolve(proc);
         if (so.t != ObjType::Strm) return;
-        if (c.depth > 24) {
+        if (c.depth > maxDepth_ || deepSpent(c)) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2224,7 +2574,7 @@ private:
         double bb[4] = {-1e9, -1e9, 1e9, 1e9};
         if (t.hasBox) std::copy(t.box, t.box + 4, bb);
         activeForms_.push_back(key);
-        if (opt_.instanceForms) {
+        if (opt_.instanceForms && !inlineDeep(c)) {
             const Paint& gp = c.gs.paint;
             auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
             uint32_t sub;
@@ -2307,9 +2657,9 @@ private:
 
     void doXObject(Ctx& c, std::string_view name) {
         const Obj* xo = c.res ? c.res->get("XObject") : nullptr;
-        const Dict* xd = xo ? doc_.dictOf(*xo) : nullptr;
+        const Dict* xd = xo ? doc_.resourceDictOf(*xo) : nullptr;
         const Obj* e = xd ? xd->get(name) : nullptr;
-        Obj so = e ? doc_.resolve(*e) : Obj();
+        Obj so = e && doc_.resourceDictOf(*e) ? doc_.resolve(*e) : Obj();
         if (so.t != ObjType::Strm) {
             problem(kProblemResource);
             return;
@@ -2340,6 +2690,7 @@ private:
     }
 
     void emitImage(Ctx& c, const Stream* is, uint32_t key, uint16_t ocg) {
+        is = defaultImage(c, is);
         {
             DL& dl = out_.dls[c.dl];
             uint32_t mi = matIndex(c.dl, c.gs.ctm);
@@ -2395,7 +2746,7 @@ private:
     }
 
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
-        if (c.depth > 24) {
+        if (c.depth > maxDepth_ || deepSpent(c)) {
             out_.dropped |= kDropFormDepth;
             return;
         }
@@ -2450,8 +2801,12 @@ private:
             inner.paint.blend = kBlendNormal;
         }
 
+        // Deep nesting: a group drawn whole at opacity 1, in Normal blend, without knockout or a soft mask, is drawn in
+        // place as other forms are.
+        const bool inPlace = inlineDeep(c) && (!group || (gi.alpha >= 1 && gi.blend == kBlendNormal && !gi.knockout &&
+                                                          c.gs.smaskDepth == 0));
         activeForms_.push_back(key);
-        if (opt_.instanceForms) {
+        if (opt_.instanceForms && !inPlace) {
             const Paint& gp = inner.paint;
             auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
             uint32_t sub;
@@ -2467,13 +2822,15 @@ private:
                     double m = 0.05 * std::max(tb[2] - tb[0], tb[3] - tb[1]);
                     out_.dls[sub].setFrame(tb[0] - m, tb[1] - m, tb[2] + m, tb[3] + m);
                 }
-                GState g0 = inner;
+                GState& g0 = inner;  // not used after this: no second copy on the stack
                 g0.ctm = fm;
                 g0.clipDepth = 0;
                 g0.clipLevel = 0;
                 g0.smaskDepth = 0;
                 g0.ocgBase = 0;  // the Instance command carries the enclosing group
+                knockoutDepth_ += group && gi.knockout;
                 runForm(so.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, fm);
+                knockoutDepth_ -= group && gi.knockout;
                 formCache_.emplace(ck, sub);
             }
             DL& dl = out_.dls[c.dl];
@@ -2483,26 +2840,142 @@ private:
                 out_.groups.push_back(gi);
                 gidx = uint32_t(out_.groups.size());
             }
-            if (opt_.text) opt_.text->instance(c.dl, sub, c.gs.ctm, xocg, c.depth == 0 && c.dl == 0 ? c.mcid : -1);
+            if (opt_.text)
+                opt_.text->instance(c.dl, sub, c.gs.ctm, xocg, c.depth == 0 && c.dl == 0 ? c.mcid : -1, coveredFlag(c));
             Cmd cmd{Op::Instance, uint8_t(group ? kGroup : 0), xocg, gidx, mi, sub, 0, {}};
             { float tb[4]; transformBox(fm.mul(c.gs.ctm), bb[0], bb[1], bb[2], bb[3], tb); dl.setBox(cmd, tb); }
-            dl.cmds.push_back(cmd);
-            out_.st.instances++;
+            if (!repeatsLast(c, dl, cmd)) {
+                dl.cmds.push_back(cmd);
+                out_.st.instances++;
+            }
         } else {
-            GState g0 = c.gs;
+            GState& g0 = inner;  // c.gs: forms not instanced leave it as it is
             g0.ctm = fm.mul(c.gs.ctm);
             g0.clipDepth = c.gs.clipDepth;
             g0.clipLevel = c.gs.clipDepth;
             g0.ocgBase = xocg;
             int before = c.gs.clipDepth;
+            coverRun_ = coveredFlag(c) != 0;
             runForm(so.s, fres, c.dl, g0, c.depth + 1, hasBB ? bb : nullptr, g0.ctm);
+            coverRun_ = false;
             (void)before;
         }
         activeForms_.pop_back();
     }
 
+    // A form drawn again just as the instance before it, with nothing in between (same list, matrix, optional
+    // content, clip and frame): what it draws is opaque and in Normal blend, so a second pass changes nothing but
+    // the edges it darkens, and it is drawn once, as a shape over itself is. Not under a soft mask or in a
+    // knockout group, where drawing again does change the result, nor for a transparency group. Repeats nested
+    // this way (forms that each draw the next ten times) then cost one pass per level, not ten to the power.
+    int knockoutDepth_ = 0;
+    // Deep nesting: a form or Type 3 glyph placed at kMaxDepth or deeper is drawn into the placing list, so that
+    // lists nest no deeper than without it. Those levels stop once the page has run kDeepOps operators.
+    static constexpr uint64_t kDeepOps = uint64_t(1) << 27;
+    bool inlineDeep(const Ctx& c) const { return deep_ && c.depth >= kMaxDepth; }
+    bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > kDeepOps; }
+
+    // Text knockout (kStrictTextKnockout): from the first glyph of a text object painted with transparency (an
+    // opacity below 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own,
+    // drawn as a non-isolated knockout group. An operator other than text, colour or graphics state ends it.
+    const Ctx* knockCtx_ = nullptr;  // the run whose text object is in a group
+    uint32_t knockOuter_ = 0;        // the list the group is drawn in
+    uint32_t textDl(const Ctx& c) const { return knockCtx_ == &c ? knockOuter_ : c.dl; }
+    void knockText(Ctx& c) {
+        if (!(opt_.strict & kStrictTextKnockout) || knockCtx_ || !c.inText || mode_ != Mode::Normal ||
+            c.depth >= kMaxDepth || !c.gs.tk)
+            return;
+        const GState& g = c.gs;
+        const int tr = g.tr & 3;
+        const bool fill = tr == 0 || tr == 2, stroke = tr == 1 || tr == 2;
+        if (!((fill && g.fillAlpha < 1) || (stroke && g.strokeAlpha < 1) || g.paint.blend != kBlendNormal ||
+              g.smaskDepth > 0))
+            return;
+        const uint32_t sub = uint32_t(out_.dls.size());
+        out_.dls.emplace_back();
+        const DL& outer = out_.dls[c.dl];
+        DL& d = out_.dls[sub];
+        d.fcx = outer.fcx;
+        d.fcy = outer.fcy;
+        d.fs = outer.fs;
+        knockCtx_ = &c;
+        knockOuter_ = c.dl;
+        c.dl = sub;
+    }
+    void endTextGroup(Ctx& c) {
+        const uint32_t sub = c.dl;
+        c.dl = knockOuter_;
+        knockCtx_ = nullptr;
+        const DL& g = out_.dls[sub];
+        if (g.cmds.empty() || !(g.ext[0] <= g.ext[2] && g.ext[1] <= g.ext[3])) return;
+        GroupInfo gi;
+        gi.knockout = 1;
+        out_.groups.push_back(gi);
+        const uint32_t gidx = uint32_t(out_.groups.size());
+        const uint32_t mi = matIndex(c.dl, Mat());
+        Cmd cmd{Op::Instance, kGroup, 0, gidx, mi, sub, 0, {}};
+        const float e[4] = {g.ext[0], g.ext[1], g.ext[2], g.ext[3]};
+        DL& dl = out_.dls[c.dl];
+        dl.setBox(cmd, e);
+        dl.cmds.push_back(cmd);
+        out_.st.instances++;
+    }
+    // Operators that leave a text object's group open.
+    bool keepsTextGroup(const Ctx& c, uint32_t k) {
+        switch (k) {
+            case K("Tj"): case K("TJ"): case K("'"): case K("\""): case K("Tc"): case K("Tw"): case K("Tz"):
+            case K("TL"): case K("Ts"): case K("Tr"): case K("Tf"): case K("Td"): case K("TD"): case K("Tm"):
+            case K("T*"): case K("ET"):
+            case K("G"): case K("g"): case K("RG"): case K("rg"): case K("K"): case K("k"):
+            case K("CS"): case K("cs"): case K("SC"): case K("SCN"): case K("sc"): case K("scn"):
+            case K("w"): case K("J"): case K("j"): case K("M"): case K("d"): case K("ri"): case K("i"):
+            case K("BMC"): case K("BDC"): case K("EMC"): case K("MP"): case K("DP"): case K("BX"): case K("EX"):
+                return true;
+            case K("gs"): return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
+            default: return false;
+        }
+    }
+    std::vector<int8_t> opaqueDL_;  // per DL: 0 not known, 1 opaque, -1 not, 2 being looked at
+    bool opaqueDL(uint32_t i) {
+        if (opaqueDL_.size() < out_.dls.size()) opaqueDL_.resize(out_.dls.size(), 0);
+        if (opaqueDL_[i]) return opaqueDL_[i] == 1;
+        opaqueDL_[i] = 2;
+        bool ok = true;
+        for (const Cmd& k : out_.dls[i].cmds) {
+            if (k.op == Op::Path || k.op == Op::Glyphs) {
+                const Paint& p = out_.paints[k.paint];
+                const bool fill = k.op == Op::Glyphs || (k.flags & kFill), stroke = k.op == Op::Path && (k.flags & kStroke);
+                ok = p.blend == kBlendNormal && !(k.flags & kPatternFill) && p.fillShade == 0 &&
+                     p.strokeShade == 0 && (!fill || (p.fill >> 24) == 255) && (!stroke || (p.stroke >> 24) == 255);
+            } else if (k.op == Op::ClipPush) {
+                ok = !(k.flags & kSoftMask);
+            } else if (k.op == Op::Instance) {
+                ok = !(k.flags & kGroup) && k.b < out_.dls.size() && opaqueDL_.size() > k.b && opaqueDL_[k.b] != 2 &&
+                     opaqueDL(k.b);
+            } else {
+                ok = k.op == Op::ClipPop;  // images and shadings: not looked into
+            }
+            if (!ok) break;
+        }
+        opaqueDL_[i] = ok ? 1 : -1;
+        return ok;
+    }
+    bool repeatsLast(const Ctx& c, const DL& dl, const Cmd& cmd) {
+        if (dl.cmds.empty() || cmd.flags != 0 || c.gs.smaskDepth > 0 || knockoutDepth_ > 0) return false;
+        const Cmd& l = dl.cmds.back();
+        return l.op == Op::Instance && l.flags == 0 && l.ocg == cmd.ocg && l.paint == cmd.paint && l.a == cmd.a &&
+               l.b == cmd.b && std::equal(l.bb, l.bb + 4, cmd.bb) && opaqueDL(cmd.b);
+    }
+
     void runForm(const Stream* s, const Dict* res, uint32_t dl, const GState& g0, int depth, const double* bb,
                  const Mat& bbm, bool uncolored = false) {
+        if (stackSpent()) {
+            // A segment's worker leaves it to the page's thread, which cuts it from the same origin as an
+            // interpretation without workers: the page does not depend on the number of threads.
+            if (mode_ == Mode::Worker) abort_ = true;
+            else out_.dropped |= kDropFormDepth;
+            return;
+        }
         std::vector<uint8_t> buf;
         auto t0 = std::chrono::steady_clock::now();
         bool damaged = false;
@@ -2510,8 +2983,8 @@ private:
         if (damaged) problem(kProblemStreamData);
         out_.st.decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         out_.st.contentBytes += buf.size();
-        GState g = g0;
-        int baseDepth = g.clipDepth;
+        // No copy of g0 here: every byte of this frame is taken again at each level of nesting.
+        const int baseDepth = g0.clipDepth;
         if (bb) {  // clip to BBox
             DL& d = out_.dls[dl];
             uint32_t v0 = uint32_t(d.verbs.size()), p0 = uint32_t(d.pts.size() / 2);
@@ -2525,17 +2998,21 @@ private:
             Cmd cmd{Op::ClipPush, 0, 0, 0, v0, 5, p0, {}};
             { float tb[4]; transformBox(bbm, bb[0], bb[1], bb[2], bb[3], tb); d.setBox(cmd, tb); }
             d.cmds.push_back(cmd);
-            g.clipDepth++;
         }
-        run(buf.data(), buf.size(), res, dl, g, depth, baseDepth, uncolored);
+        run(buf.data(), buf.size(), res, dl, g0, depth, baseDepth, uncolored, nullptr, bb != nullptr);
     }
 
-    // An "EI" keyword after p (inline image end), as a whole word.
-    LEYENDA_NOINLINE static bool hasEI(const uint8_t* p, const uint8_t* end) {
-        for (const uint8_t* q = p; q + 2 <= end; ++q)
-            if (q[0] == 'E' && q[1] == 'I' && isWs(q[-1]) && (q + 2 == end || !isRegular(q[2]))) return true;
-        return false;
-    }
+    // The last scan of asciiDataEnd over the content being read: from 'from', every byte the filter's up to 'stop'
+    // (its marker, a byte it cannot hold, or the end). Forgotten when the content or its window changes.
+    struct AsciiScan {
+        const uint8_t* end = nullptr;
+        const uint8_t* from = nullptr;
+        const uint8_t* stop = nullptr;
+        const uint8_t* ret = nullptr;
+        int kind = 0;
+        bool ascii = false;
+    };
+    AsciiScan asciiScan_;
 
     // An inline image whose first filter is ASCII hex or ASCII base-85 (from just after BI): its data ends at the
     // filter's end-of-data marker, which may be followed by white space and EI only. Returns that marker's end
@@ -2565,40 +3042,63 @@ private:
         if (!kind) return nullptr;
         // The data runs until the end-of-data marker; a byte the filter cannot hold first means there is none
         // (ascii false: no marker to wait for). In base 85 '~' ends the data even without its '>'.
-        ascii = true;
+        // Content where the filter's bytes run on for long (base 85 holds most operators) would be read again for
+        // every inline image in it: a scan that starts where an earlier one went through ends where that one did.
+        AsciiScan& m = asciiScan_;
+        if (m.end == end && m.kind == kind && m.from <= ps.p && ps.p <= m.stop) {
+            ascii = m.ascii;
+            return m.ret;
+        }
+        auto done = [&](const uint8_t* stop, const uint8_t* ret, bool a) {
+            m = AsciiScan{end, ps.p, stop, ret, kind, a};
+            ascii = a;
+            return ret;
+        };
         for (const uint8_t* t = ps.p; t < end; ++t) {
             const uint8_t b = *t;
             if (isWs(b)) continue;
             if (kind == 1) {
-                if (b == '>') return t + 1;
+                if (b == '>') return done(t, t + 1, true);
                 if ((b >= '0' && b <= '9') || ((b | 0x20) >= 'a' && (b | 0x20) <= 'f')) continue;
             } else {
                 if (b == '~') {
                     const uint8_t* u = t + 1;
                     while (u < end && isWs(*u)) ++u;
-                    return u < end && *u == '>' ? u + 1 : t + 1;
+                    return done(t, u < end && *u == '>' ? u + 1 : t + 1, true);
                 }
                 if ((b >= '!' && b <= 'u') || b == 'z') continue;
             }
-            ascii = false;
-            return nullptr;
+            return done(t, nullptr, false);
         }
-        return nullptr;
+        return done(end, nullptr, true);
     }
 
-    void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
+    // Where an inline image's parts are (from just after BI).
+    struct InlineImage {
+        const uint8_t *dictBeg, *dictEnd, *data, *dataEnd, *after;  // 'after': past its EI
+        bool cut = false;  // what follows 'end' could change them: to be found again with more bytes
+    };
+
+    // With 'more', the content goes on after 'end', and the search stops as soon as it is known to be cut.
+    LEYENDA_NOINLINE InlineImage findInline(const uint8_t* p, const uint8_t* end, bool more) {
+        constexpr ptrdiff_t kAhead = 32;  // bytes looked at from an EI on
+        InlineImage r{p, p, end, end, end};
+        // Whether what follows the data (white space, EI and what comes after it) is not all there.
+        auto cutAfter = [&](const uint8_t* at) {
+            if (!more) return false;
+            while (at < end && isWs(*at)) ++at;
+            return end - at < kAhead;
+        };
         bool ascii;
         const uint8_t* eod = asciiDataEnd(p, end, ascii);
         Parser ps{p, end, &tmp_};
-        const uint8_t* dictBeg = p;
-        const uint8_t* dictEnd = p;
-        int64_t w = 0, h = 0, bpc = 8, comps = 1;
-        bool filtered = false, mask = false;
+        int64_t w = 0, h = 0, bpc = 8, comps = 1, len = -1;
+        bool filtered = false, mask = false, flate = false;
         for (;;) {
             ps.skipWs();
             if (ps.p >= end) break;
             if (ps.p + 2 <= end && ps.p[0] == 'I' && ps.p[1] == 'D' && (ps.p + 2 == end || !isRegular(ps.p[2]))) {
-                dictEnd = ps.p;
+                r.dictEnd = ps.p;
                 ps.p += 2;
                 break;
             }
@@ -2613,7 +3113,11 @@ private:
             if (kn == "W" || kn == "Width") w = whole(v.num());
             else if (kn == "H" || kn == "Height") h = whole(v.num());
             else if (kn == "BPC" || kn == "BitsPerComponent") bpc = whole(v.num(8));
-            else if (kn == "F" || kn == "Filter") filtered = !v.isNull();
+            else if (kn == "F" || kn == "Filter") {
+                filtered = !v.isNull();
+                const Obj first = v.t == ObjType::Arr && !v.a->v.empty() ? v.a->v[0] : v;
+                flate = first.t == ObjType::Name && (first.str() == "Fl" || first.str() == "FlateDecode");
+            } else if (kn == "L" || kn == "Length") len = v.isNum() ? whole(v.num()) : -1;
             else if (kn == "IM" || kn == "ImageMask") mask = v.t == ObjType::Bool && v.b;
             else if (kn == "CS" || kn == "ColorSpace") {
                 std::string_view cn = v.str();
@@ -2621,6 +3125,10 @@ private:
             }
         }
         const uint8_t* q = ps.p;
+        if (more && (end - q < kAhead || (ascii && !eod))) {
+            r.cut = true;
+            return r;
+        }
         if (q < end && isWs(*q)) ++q;
         if (mask) {
             comps = 1;
@@ -2629,13 +3137,49 @@ private:
         const uint8_t* stop = nullptr;
         if (!filtered && w > 0 && h > 0 && w <= (int64_t(1) << 31) && bpc > 0 && bpc <= 32) {
             const uint64_t row = (uint64_t(w) * uint64_t(comps) * uint64_t(bpc) + 7) / 8;
-            if (q <= end && uint64_t(h) <= uint64_t(end - q) / row) {
+            const bool held = q <= end && uint64_t(h) <= uint64_t(end - q) / row;
+            if (more && (!held || cutAfter(q + size_t(uint64_t(h) * row)))) {
+                r.cut = true;
+                return r;
+            }
+            if (held) {
                 Parser chk{q + size_t(uint64_t(h) * row), end, &tmp_};
                 if (chk.keyword("EI")) stop = chk.p;
             }
         }
         const uint8_t* dataEnd = stop ? stop - 2 : nullptr;
+        // Where the data says it ends, when EI follows there: the length given (/L, PDF 2.0), or the end of the
+        // zlib stream of Flate data (whose bytes may hold " EI " anywhere, in stored blocks as they are).
+        auto endsAt = [&](const uint8_t* at) {
+            if (stop || at < q || at > end) return;
+            Parser chk{at, end, &tmp_};
+            if (chk.keyword("EI")) {
+                stop = chk.p;
+                dataEnd = at;
+            }
+        };
+        if (len >= 0 && !stop) {
+            const bool held = uint64_t(len) <= uint64_t(end - q);
+            if (more && (!held || cutAfter(q + size_t(len)))) {
+                r.cut = true;
+                return r;
+            }
+            if (held) endsAt(q + size_t(len));
+        }
+        if (flate && !stop && q < end) {
+            bool cut = false;
+            const size_t n = zlibStreamLength(q, size_t(end - q), kMaxDecoded, &cut);
+            if (more && (cut || (n && cutAfter(q + n)))) {
+                r.cut = true;
+                return r;
+            }
+            if (n) endsAt(q + n);
+        }
         if (!stop && eod) {  // ASCII data: EI only after its end-of-data marker
+            if (cutAfter(eod)) {
+                r.cut = true;
+                return r;
+            }
             Parser chk{eod, end, &tmp_};
             if (chk.keyword("EI")) {
                 stop = chk.p;
@@ -2659,11 +3203,19 @@ private:
                     dataEnd = s;
                     break;
                 }
+            if (more && (!stop || end - dataEnd < kAhead)) {
+                r.cut = true;
+                return r;
+            }
         }
-        p = stop ? stop : end;
-        if (!dataEnd) dataEnd = end;
-        if (dataEnd < q) dataEnd = q;
-        const Stream* is = doc_.internInline(dictBeg, dictEnd, q, size_t(dataEnd - q), c.res);
+        r.data = q;
+        r.after = stop ? stop : end;
+        r.dataEnd = std::max(dataEnd ? dataEnd : end, q);
+        return r;
+    }
+
+    void inlineImage(Ctx& c, const InlineImage& im) {
+        const Stream* is = doc_.internInline(im.dictBeg, im.dictEnd, im.data, size_t(im.dataEnd - im.data), c.res);
         emitImage(c, is, uint32_t(reinterpret_cast<uintptr_t>(is)), c.ocg);
         out_.st.inlineImages++;
     }
@@ -2674,8 +3226,8 @@ private:
         Obj o;
         if (props.k == 1 && c.res) {
             if (const Obj* pr = c.res->get("Properties"))
-                if (const Dict* pd = doc_.dictOf(*pr))
-                    if (const Obj* e = pd->get(props.s)) d = doc_.dictOf(*e);
+                if (const Dict* pd = doc_.resourceDictOf(*pr))
+                    if (const Obj* e = pd->get(props.s)) d = doc_.resourceDictOf(*e);
         } else if (props.k == 5) {
             d = doc_.dictOf(props.obj);
         }
@@ -2683,6 +3235,28 @@ private:
         if (!m) return -1;
         o = doc_.resolve(*m);
         return o.isNum() && o.num() >= 0 && o.num() < 2147483647.0 ? int32_t(o.num()) : -1;
+    }
+
+    static uint8_t coveredFlag(const Ctx& c) { return c.atDepth >= 0 || c.covered ? kTextCovered : 0; }
+
+    // Whether a BDC property list (inline or named in /Properties) holds /ActualText; its text in 'out'.
+    bool actualTextFor(const Ctx& c, const Operand& props, std::u32string& out) {
+        const Dict* d = nullptr;
+        if (props.k == 1 && c.res) {
+            if (const Obj* pr = c.res->get("Properties"))
+                if (const Dict* pd = doc_.resourceDictOf(*pr))
+                    if (const Obj* e = pd->get(props.s)) d = doc_.resourceDictOf(*e);
+        } else if (props.k == 5) {
+            d = doc_.dictOf(props.obj);
+        }
+        const Obj* a = d ? d->get("ActualText") : nullptr;
+        if (!a) return false;
+        const Obj o = doc_.resolve(*a);
+        if (o.t != ObjType::Str && o.t != ObjType::HexStr) return false;
+        const std::string u8 = textString(o);
+        out = utf8ToUtf32(u8.data(), u8.size());
+        out.erase(std::remove(out.begin(), out.end(), char32_t(0xFEFF)), out.end());  // a byte order mark written twice
+        return true;
     }
 
     void setMcid(Ctx& c, int32_t id) {
@@ -2851,6 +3425,11 @@ private:
     // it, the loop does no bookkeeping at all (a separate instance keeps the common case as fast as it can be).
     template <bool kWindow, class Chain = ContentChain>
     void lex(Ctx& c, const uint8_t* p, const uint8_t* end, Chain* chain) {
+        asciiScan_ = {};
+        struct Forget {  // the content read after this (an enclosing stream's) is another
+            AsciiScan& m;
+            ~Forget() { m = {}; }
+        } forget{asciiScan_};
         // start of the token being read and the operands before it
         const uint8_t* tok = p;
         int tokN = nops_;
@@ -2863,8 +3442,11 @@ private:
                 p = tok;
                 nops_ = tokN;
                 arr_.resize(tokA);
-                const auto w = chain->refill(tok, p, end, size_t(end - p) + ContentChain::kPiece,
+                // The window at least doubles: a token longer than it (a string of many MB) is read again
+                // from its start only as many times as its size doubles.
+                const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece,
                                              nops_ > 0 || !arr_.empty());
+                asciiScan_ = {};
                 tok = w.from, p = w.p, end = w.end;
                 win = chain->partial();
                 continue;
@@ -2909,7 +3491,7 @@ private:
                     while (p < end && isRegular(*p)) ++p;
                     if (nops_ < 64) {
                         ops_[nops_].k = 1;
-                        ops_[nops_].s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                        ops_[nops_].s = keptName(s, p, &tmp_);
                         ++nops_;
                     }
                     continue;
@@ -3001,7 +3583,7 @@ private:
                             while (p < end && isRegular(*p)) ++p;
                             Operand o{};
                             o.k = 1;
-                            o.s = {reinterpret_cast<const char*>(s), size_t(p - s)};
+                            o.s = keptName(s, p, &tmp_);
                             arr_.push_back(o);
                         } else if (e == '%') {  // a comment, up to the end of the line
                             while (p < end && *p != '\n' && *p != '\r') ++p;
@@ -3045,14 +3627,17 @@ private:
                 uint32_t k = 0;
                 for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
                 if (k == K("BI")) {
-                    // the whole inline image (up to EI) must be in the window
-                    bool ascii = false;
-                    while (kWindow && win && (!hasEI(p, end) || (!asciiDataEnd(p, end, ascii) && ascii))) {
+                    // the whole inline image (up to EI) must be in the window: its data may hold " EI " too
+                    InlineImage im = findInline(p, end, kWindow && win);
+                    while (kWindow && im.cut) {
                         const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
+                        asciiScan_ = {};
                         tok = w.from, p = w.p, end = w.end;
                         win = chain->partial();
+                        im = findInline(p, end, win);
                     }
-                    inlineImage(c, p, end);
+                    p = im.after;
+                    inlineImage(c, im);
                 } else if (!g_lexOnly) {
                     exec(c, k);
                 }
@@ -3079,6 +3664,7 @@ private:
                 // nothing read from the window is pending now: move it on before reaching its end
                 if (size_t(end - p) < ContentChain::kMargin) {
                     const auto w = chain->refill(tok, p, end, ContentChain::kPiece, false);
+                    asciiScan_ = {};
                     tok = w.from, p = w.p, end = w.end;
                     win = chain->partial();
                 }
@@ -3090,8 +3676,7 @@ private:
     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
     // ---- parallel interpretation (see Mode) ------------------------------------------------------------------
     static bool deviceSpaceName(std::string_view n) {
-        return n == "DeviceGray" || n == "G" || n == "CalGray" || n == "DeviceRGB" || n == "RGB" || n == "CalRGB" ||
-               n == "DeviceCMYK" || n == "CMYK";
+        return n == "DeviceGray" || n == "DeviceRGB" || n == "DeviceCMYK";  // abbreviations may name resources
     }
     static bool isDeviceCS(const CSInfo* cs) { return cs == &g_gray || cs == &g_rgb || cs == &g_cmyk; }
     bool nameOperand() const {
@@ -3102,8 +3687,8 @@ private:
     // An ExtGState with a soft mask: it draws the mask's group and pushes a clip.
     bool gsMasks(const Ctx& c, std::string_view name) {
         const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
-        const Dict* egd = eg ? doc_.dictOf(*eg) : nullptr;
-        const Dict* d = egd && egd->get(name) ? doc_.dictOf(*egd->get(name)) : nullptr;
+        const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
+        const Dict* d = egd && egd->get(name) ? doc_.resourceDictOf(*egd->get(name)) : nullptr;
         return d && d->get("SMask");
     }
 
@@ -3124,7 +3709,8 @@ private:
             case K("BMC"): case K("EMC"): case K("BX"): case K("EX"):
                 return true;
             case K("Tr"): return num(0) >= 0 && num(0) < 4;
-            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3);
+            // text that clips is the page thread's: the scan does not follow the clip ET pushes
+            case K("Tj"): case K("TJ"): case K("'"): case K("\""): return !(g.font && g.font->t3) && !(g.tr & 4);
             case K("CS"): case K("cs"): return nops_ > 0 && ops_[0].k == 1 && deviceSpaceName(ops_[0].s);
             case K("SC"): case K("SCN"): return isDeviceCS(g.strokeCS) && !nameOperand();
             case K("sc"): case K("scn"): return isDeviceCS(g.fillCS) && !nameOperand();
@@ -3159,7 +3745,7 @@ private:
             case K("Td"): case K("Tm"): case K("T*"):
                 return true;
             case K("Tj"): case K("TJ"): case K("'"):
-                return !(c.gs.font && c.gs.font->t3);
+                return !(c.gs.font && c.gs.font->t3) && !(c.gs.tr & 4);
             case K("BT"):
                 c.inText = true;
                 return true;
@@ -3173,10 +3759,16 @@ private:
                 c.scanPath = false;
                 return true;
             case K("W"): case K("W*"):
+                // Above a soft mask the page's thread keeps a copy of each clip, to push it again when the mask is
+                // replaced: it draws them itself, unless the segments hand them over.
+                if (c.gs.smaskDepth > 0 && !(opt_.fastPaths & kFastMaskClips)) return false;
                 c.clipPending = true;
                 c.clipEO = g.op == K("W*");
                 return true;
             case K("Q"):  // the clips it pops are popped by the segment
+                // Back to a state whose soft mask was replaced: its mask and clips are pushed again, from and to
+                // copies the page's thread keeps.
+                if (!c.stack.empty() && c.stack.back().rebuild) return false;
                 if (!c.stack.empty()) {
                     c.gs = c.stack.back();
                     c.stack.pop_back();
@@ -3234,11 +3826,13 @@ private:
         bool contIn = false, contOut = false, tailExtends = false;
         SysVec<uint8_t> tailVerbs;
         SysVec<float> tailPts;
-        void add(const ParallelLexer::Chunk* ch, uint32_t gi) {
+        std::vector<double> tailWide;  // see Ctx::wide
+        MaskClipCopies maskClips;  // the clips above a soft mask it leaves on the stack
+        void add(const ParallelLexer::Chunk* ch, uint32_t gi, uint32_t n = 1) {
             if (pieces.empty()) keep = ch->start;
-            if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + 1;
-            else pieces.push_back({ch, gi, gi + 1});
-            ++ops;
+            if (!pieces.empty() && pieces.back().ch == ch && pieces.back().g1 == gi) pieces.back().g1 = gi + n;
+            else pieces.push_back({ch, gi, gi + n});
+            ops += n;
         }
     };
     struct SegPool {
@@ -3273,6 +3867,7 @@ private:
     // thread when it runs a segment the placer left to it or no segment waits.
     SysVec<uint8_t> carryVerbs_;
     SysVec<float> carryPts_;
+    std::vector<double> carryWide_;
     uint64_t placedSeq_ = 0;  // segments in place (under SegPool::mu)
     uint64_t segSeq_ = 0;     // segments given out
     Interp* parent_ = nullptr;  // Worker: the page's interpreter
@@ -3291,6 +3886,7 @@ private:
     bool parInterp_ = false;  // segments may be cut
     uint32_t segOps_ = 32768;  // operators per segment
     uint32_t serialRun_ = 0;   // operators run here since the last segment
+    MaskClipCopies maskClips_;  // left by the segments in place, until the page's thread takes them
     int aborts_ = 0;           // segments in a row that had to be run here
     size_t maxSegs_ = 4;
 
@@ -3400,7 +3996,8 @@ private:
         Stats& a = out_.st;
         const Stats& b = placed_.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
-        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
+        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
+        a.fillRuns += b.fillRuns;
         out_.problems |= placed_.problems;
         out_.dropped |= placed_.dropped;
         out_.overprint |= placed_.overprint;
@@ -3437,7 +4034,8 @@ private:
             lk.unlock();
             try {
                 place(s);
-                carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts);
+                carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts, s.tailWide);
+                maskClips_.append(s.maskClips);
             } catch (...) {  // out of memory, mostly: the page's thread throws it, and the placer stops
                 lk.lock();
                 pool.error = std::current_exception();
@@ -3493,6 +4091,7 @@ private:
         s.frag.dls.emplace_back();
         s.frag.dls[0].setFrame(pageFrame_[0], pageFrame_[1], pageFrame_[2], pageFrame_[3]);
         Interp w(doc_, s.frag, o);
+        w.stackTop_ = interpStackHere();  // this thread's own stack
         w.mode_ = Mode::Worker;
         w.parent_ = this;
         w.curSeg_ = &s;
@@ -3507,16 +4106,30 @@ private:
         };
         c.gs.font = mine(c.gs.font);
         for (GState& g : c.stack) g.font = mine(g.font);
+        const bool runs = opt_.fastPaths & kFastDotCloud, fills = opt_.fastPaths & kFastScanRuns;
         for (const Segment::Piece& pc : s.pieces)
-            for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_; ++i) w.replay(c, *pc.ch, pc.ch->groups[i]);
+            for (uint32_t i = pc.g0; i < pc.g1 && !w.abort_ && !w.cancelled_;) {
+                if (const uint32_t n = runs ? fastpath::ShapeRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
+                    i += n;
+                    continue;
+                }
+                if (const uint32_t n = fills ? fastpath::FillRun::draw(w, c, *pc.ch, i, pc.g1) : 0) {
+                    i += n;
+                    continue;
+                }
+                w.replay(c, *pc.ch, pc.ch->groups[i++]);
+            }
         s.aborted = w.abort_ || w.cancelled_;
         if (!s.aborted) {
             s.contOut = !c.verbs.empty() || c.contPath;
             s.tailExtends = c.contPath;
             s.tailVerbs = std::move(c.verbs);
             s.tailPts = std::move(c.pts);
+            s.tailWide = std::move(c.wide);
         }
-        if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece);
+        if (!s.aborted && c.gs.smaskDepth > 0) s.maskClips.keep(s.frag.dls[0], c.gs.smaskDepth, c.gs.clipDepth);
+        if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece,
+                                                               (opt_.fastPaths & kFastShortPaths) != 0);
     }
 
     // Puts a segment's display list after the page's so far: its paths, glyphs and clips, with its paints,
@@ -3552,20 +4165,33 @@ private:
         SysVec<uint8_t> v(p.carryVerbs_.begin(), p.carryVerbs_.end());
         SysVec<float> q(p.carryPts_.begin(), p.carryPts_.end());
         v.insert(v.end(), c.verbs.begin(), c.verbs.end());
+        std::vector<double> wide = p.carryWide_;
+        addWide(wide, q, c.wide, c.pts);
         q.insert(q.end(), c.pts.begin(), c.pts.end());
         c.verbs.swap(v);
         c.pts.swap(q);
+        c.wide.swap(wide);
         c.contPath = false;
+    }
+    // Puts the wide points of a path's next part ('w', of the points 'q') after those so far ('wide', of 'pts').
+    static void addWide(std::vector<double>& wide, const SysVec<float>& pts, const std::vector<double>& w, const SysVec<float>& q) {
+        if (wide.empty() && w.empty()) return;
+        if (wide.empty()) wide.assign(pts.begin(), pts.end());
+        if (w.empty()) wide.insert(wide.end(), q.begin(), q.end());
+        else wide.insert(wide.end(), w.begin(), w.end());
     }
     // The carry after a segment in place that ends inside a path ('out'), built as far as 'v' and 'q', which
     // continue the carry when 'extends'.
-    void carryOn(bool out, bool extends, const SysVec<uint8_t>& v, const SysVec<float>& q) {
+    void carryOn(bool out, bool extends, const SysVec<uint8_t>& v, const SysVec<float>& q,
+                 const std::vector<double>& wide) {
         if (!out || !extends) {
             carryVerbs_.clear();
             carryPts_.clear();
+            carryWide_.clear();
         }
         if (out) {
             carryVerbs_.insert(carryVerbs_.end(), v.begin(), v.end());
+            addWide(carryWide_, carryPts_, wide, q);
             carryPts_.insert(carryPts_.end(), q.begin(), q.end());
         }
     }
@@ -3650,7 +4276,8 @@ private:
         Stats& a = placed_.st;
         const Stats& b = f.st;
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
-        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps;
+        a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
+        a.fillRuns += b.fillRuns;
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
@@ -3672,14 +4299,22 @@ private:
         compat_ = s.compat;
         inContents_ = false;  // progress is reported by the scan
         Ctx c = s.start;
+        const uint32_t gen0 = clipGen_;
+        if (into) out_.st.maskClips += maskClips_.take(c.clipCopies, clipGen_);
         if (s.contIn) {  // every segment before is in place: the carry is the path so far
             c.verbs.assign(carryVerbs_.begin(), carryVerbs_.end());
             c.pts.assign(carryPts_.begin(), carryPts_.end());
+            c.wide = carryWide_;
             c.contPath = false;
         }
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !cancelled_; ++i) replay(c, *pc.ch, pc.ch->groups[i]);
-        if (!into) carryOn(!c.verbs.empty(), false, c.verbs, c.pts);
+        if (!into) {
+            carryOn(!c.verbs.empty(), false, c.verbs, c.pts, c.wide);
+            if (c.gs.smaskDepth > 0)  // the clips it leaves, for the state the scan follows
+                for (int d = c.gs.smaskDepth; d < c.gs.clipDepth && size_t(d) < c.clipCopies.size(); ++d)
+                    if (c.clipCopies[size_t(d)].gen > gen0) maskClips_.add(d, c.clipCopies[size_t(d)]);
+        }
         mode_ = m;
         if (!into) compat_ = compat;
         inContents_ = in;
@@ -3696,9 +4331,44 @@ private:
             closeSegment();
         }
         joinAll();
+        out_.st.maskClips += maskClips_.take(c.clipCopies, clipGen_);
         carryVerbs_ = {};
         carryPts_ = {};
+        carryWide_ = {};
         serialRun_ = 0;
+    }
+
+    // ---- what the scan of runs (fastpath::ScanRun) asks about the state
+    // No default colour space stands for a device one.
+    bool scanDevice(const Ctx& c) {
+        if (c.res != scanRes_ || scanDevice_ < 0) {
+            scanRes_ = c.res;
+            scanDevice_ = deviceDefault(c, &g_gray) == &g_gray && deviceDefault(c, &g_rgb) == &g_rgb &&
+                          deviceDefault(c, &g_cmyk) == &g_cmyk;
+        }
+        return scanDevice_ > 0;
+    }
+    const Dict* scanRes_ = nullptr;
+    int scanDevice_ = -1;
+    static int scanFillComps(const Ctx& c) {  // 0: not a device space
+        return c.gs.fillCS == &g_rgb ? 3 : c.gs.fillCS == &g_gray ? 1 : c.gs.fillCS == &g_cmyk ? 4 : 0;
+    }
+    static bool scanText(const Ctx& c) { return !(c.gs.font && c.gs.font->t3) && !(c.gs.tr & 4); }
+    bool scanSameFont(const Ctx& c, const uint8_t* name, size_t n) const {
+        return c.gs.font && c.gs.font == lastFont_ && c.res == lastFontRes_ && lastFontName_.size() == n &&
+               memcmp(lastFontName_.data(), name, n) == 0;
+    }
+    // Scans a run of groups from i on into the open segment, short of filling it; returns how many.
+    uint32_t stepRun(Ctx& c, const ParallelLexer::Chunk& ch, size_t i) {
+        if (!seg_ || seg_->ops + 1 >= segOps_) return 0;
+        mode_ = Mode::Scan;
+        const uint32_t n = fastpath::ScanRun::scan(*this, c, ch, i, std::min(segOps_ - 1 - seg_->ops, 4096u));
+        mode_ = Mode::Normal;
+        if (n == 0) return 0;
+        seg_->add(&ch, uint32_t(i), n);
+        cancelTick_ += n;
+        if (poll(ch.endOf(ch.groups[i + n - 1]))) cancelled_ = true;
+        return n;
     }
 
     // One group of the contents, in order: scanned into the open segment, or run here.
@@ -3717,13 +4387,15 @@ private:
                     if (clean || canCutPath(c)) {
                         resolvePoints(c);
                         closeSegment();
-                        if (parInterp_) {
+                        if (parInterp_ || !clean) {
                             openSegment(c);
                             if (!clean) {
                                 seg_->contIn = true;
                                 seg_->start.contPath = true;
                             }
                         }
+                        // No more cuts (see rerun): this thread draws from here on, after every segment given out.
+                        if (!parInterp_) settleSegments(c);
                     }
                 }
                 return;
@@ -3738,7 +4410,8 @@ private:
     }
 
     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
-        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr);
+        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr,
+                         (opt_.fastPaths & kFastNumbers) != 0, (opt_.fastPaths & kFastFlateBytes) != 0);
         ParWindow win(pl);
         Ctx c;
         c.uncolored = false;
@@ -3764,6 +4437,7 @@ private:
             if (n > 0) pool.threads.emplace_back([this, &pool] { placer(pool); });
             parInterp_ = n > 0;
         }
+        const bool scanRuns = opt_.fastPaths & kFastScanRuns;
         uint64_t cur = 0;
         bool trailing = false;
         while (!cancelled_) {
@@ -3777,6 +4451,11 @@ private:
                 bool looked = false, moved = false;
                 size_t i = size_t(gi);
                 for (; i < ch->groups.size() && !cancelled_; ++i) {
+                    if (const uint32_t n = scanRuns ? stepRun(c, *ch, i) : 0) {
+                        i += n - 1;  // all of them end inside the chunk's own part
+                        cur = ch->endOf(ch->groups[i]);
+                        continue;
+                    }
                     step(c, *ch, i);
                     cur = ch->endOf(ch->groups[i]);
                     if (cur >= chEnd && !ch->last) {  // into the next chunk: go on with its reading where it agrees
@@ -3851,6 +4530,10 @@ private:
         auto view = [base](PL::Tok t) {
             return std::string_view(reinterpret_cast<const char*>(base + PL::offOf(t)), PL::lenOf(t));
         };
+        auto name = [&](PL::Tok t) {
+            const uint8_t* s = base + PL::offOf(t);
+            return keptName(s, s + PL::lenOf(t), &tmp_);
+        };
         arr_.clear();
         for (uint32_t i = 0; i < g.tn; ++i) {
             const PL::Tok t = ch.toks[g.t0 + i];
@@ -3869,7 +4552,7 @@ private:
                         Operand eo{};
                         eo.k = ch.elemKinds[e];
                         if (eo.k == 0) eo.n = ch.elems[e].n;
-                        else eo.s = view(ch.elems[e]);
+                        else eo.s = eo.k == 1 ? name(ch.elems[e]) : view(ch.elems[e]);
                         arr_.push_back(eo);
                     }
                     break;
@@ -3879,6 +4562,9 @@ private:
                     o.obj = ps.parse();
                     break;
                 }
+                case 1:
+                    o.s = name(t);
+                    break;
                 default:
                     o.s = view(t);
                     break;
@@ -3887,15 +4573,19 @@ private:
         nops_ = g.tn;
     }
 
+    // clipped: a clip was pushed for this content (a form's BBox), one level above g0's.
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,
-             bool uncolored = false, ContentChain* chain = nullptr) {
+             bool uncolored = false, ContentChain* chain = nullptr, bool clipped = false) {
         Ctx c;
         c.uncolored = uncolored;
         c.glyph = glyphRun_;
         glyphRun_ = false;
+        c.covered = coverRun_;
+        coverRun_ = false;
         c.dl = dl;
         c.res = res;
         c.gs = g0;
+        c.gs.clipDepth += clipped;
         c.baseCtm = g0.ctm;
         c.ocg = g0.ocgBase;
         c.depth = depth;
@@ -3903,17 +4593,22 @@ private:
         const uint8_t* end = p + n;
         // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
         // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
+        // A few operands are kept in place (a Do has one); more go to the heap: a nested run is a level of
+        // recursion, and every byte of this frame is taken again at each level.
         struct OperandScope {
             Interp& in;
             int n;
-            Operand saved[64];
+            Operand few[4];
+            std::vector<Operand> many;
             std::vector<Operand> arr;
             explicit OperandScope(Interp& i) : in(i), n(i.nops_) {
-                std::copy(i.ops_, i.ops_ + n, saved);
+                if (n <= 4) std::copy(i.ops_, i.ops_ + n, few);
+                else many.assign(i.ops_, i.ops_ + n);
                 arr.swap(i.arr_);
             }
             ~OperandScope() {
-                std::copy(saved, saved + n, in.ops_);
+                if (n <= 4) std::copy(few, few + n, in.ops_);
+                else std::copy(many.begin(), many.end(), in.ops_);
                 in.nops_ = n;
                 in.arr_.swap(arr);
             }
@@ -3933,6 +4628,7 @@ private:
             }
         }
         if ((nops_ > 0 || !arr_.empty()) && !cancelled_) problem(kProblemSyntax);  // operands without an operator
+        if (knockCtx_ == &c) endTextGroup(c);
         // unwind
         while (!c.stack.empty()) {
             int d = c.stack.back().clipDepth;
@@ -3984,6 +4680,7 @@ private:
             nops_ = 0;
             return;
         }
+        if (knockCtx_ == &c && !keepsTextGroup(c, k)) endTextGroup(c);
         GState& g = c.gs;
         if (plane_ >= 0 && g.intent != inkIntent_) syncIntent(g);
         if (c.uncolored)
@@ -4132,17 +4829,17 @@ private:
             case K("gs"): extGState(c, nops_ > 0 ? ops_[0].s : std::string_view()); break;
             // ---- color
             case K("CS"):
-                g.strokeCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
+                g.strokeCS = deviceDefault(c, colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray"));
                 noteSpots(g.strokeCS);
-                g.paint.stroke = withAlpha(initialColor(g.strokeCS), g.strokeAlpha);
+                g.paint.stroke = withAlpha(initialColor(g.strokeCS), marksNothing(g.strokeCS) ? 0 : g.strokeAlpha);
                 g.strokePattern = g.strokeCS->kind == CSKind::Pattern;
                 g.paint.strokeShade = 0;
                 setInks(g, false);
                 break;
             case K("cs"):
-                g.fillCS = colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray");
+                g.fillCS = deviceDefault(c, colorSpace(c, nops_ > 0 ? ops_[0].s : "DeviceGray"));
                 noteSpots(g.fillCS);
-                g.paint.fill = withAlpha(initialColor(g.fillCS), g.fillAlpha);
+                g.paint.fill = withAlpha(initialColor(g.fillCS), marksNothing(g.fillCS) ? 0 : g.fillAlpha);
                 g.fillPattern = g.fillCS->kind == CSKind::Pattern;
                 g.paint.fillShade = 0;
                 setInks(g, true);
@@ -4172,7 +4869,12 @@ private:
                 break;
             }
             case K("G"):
+                if (CSInfo* d = deviceDefault(c, &g_gray); d != &g_gray) {
+                    setDefaultColor(c, d, false);
+                    break;
+                }
                 g.strokePattern = false;
+                g.paint.strokeShade = 0;
                 g.strokeCS = &g_gray;
                 g.paint.stroke = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.strokeAlpha)
                                                                      : deviceColor(&g_gray, g.strokeAlpha);
@@ -4183,8 +4885,13 @@ private:
                 setInks(g, false);
                 break;
             case K("g"):
+                if (CSInfo* d = deviceDefault(c, &g_gray); d != &g_gray) {
+                    setDefaultColor(c, d, true);
+                    break;
+                }
                 g.fillCS = &g_gray;
                 g.fillPattern = false;
+                g.paint.fillShade = 0;
                 g.paint.fill = plane_ < 0 && !color_->grayAsInk() ? packRGBA(num(0), num(0), num(0), g.fillAlpha)
                                                                  : deviceColor(&g_gray, g.fillAlpha);
                 if (plane_ < 0) {
@@ -4194,7 +4901,12 @@ private:
                 setInks(g, true);
                 break;
             case K("RG"):
+                if (CSInfo* d = deviceDefault(c, &g_rgb); d != &g_rgb) {
+                    setDefaultColor(c, d, false);
+                    break;
+                }
                 g.strokePattern = false;
+                g.paint.strokeShade = 0;
                 g.strokeCS = &g_rgb;
                 g.paint.stroke = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.strokeAlpha) : deviceColor(&g_rgb, g.strokeAlpha);
                 if (plane_ < 0) {
@@ -4204,8 +4916,13 @@ private:
                 setInks(g, false);
                 break;
             case K("rg"):
+                if (CSInfo* d = deviceDefault(c, &g_rgb); d != &g_rgb) {
+                    setDefaultColor(c, d, true);
+                    break;
+                }
                 g.fillCS = &g_rgb;
                 g.fillPattern = false;
+                g.paint.fillShade = 0;
                 g.paint.fill = plane_ < 0 ? packRGBA(num(0), num(1), num(2), g.fillAlpha) : deviceColor(&g_rgb, g.fillAlpha);
                 if (plane_ < 0) {
                     const float v[3] = {float(num(0)), float(num(1)), float(num(2))};
@@ -4214,17 +4931,27 @@ private:
                 setInks(g, true);
                 break;
             case K("K"): {
+                if (CSInfo* d = deviceDefault(c, &g_cmyk); d != &g_cmyk) {
+                    setDefaultColor(c, d, false);
+                    break;
+                }
                 bool pat;
                 g.strokePattern = false;
+                g.paint.strokeShade = 0;
                 g.strokeCS = &g_cmyk;
                 g.paint.stroke = colorFromOperands(&g_cmyk, g.strokeAlpha, pat);
                 setInks(g, false);
                 break;
             }
             case K("k"): {
+                if (CSInfo* d = deviceDefault(c, &g_cmyk); d != &g_cmyk) {
+                    setDefaultColor(c, d, true);
+                    break;
+                }
                 bool pat;
                 g.fillCS = &g_cmyk;
                 g.fillPattern = false;
+                g.paint.fillShade = 0;
                 g.paint.fill = colorFromOperands(&g_cmyk, g.fillAlpha, pat);
                 setInks(g, true);
                 break;
@@ -4239,6 +4966,7 @@ private:
                 break;
             case K("ET"):
                 c.inText = false;
+                if (knockCtx_ == &c) endTextGroup(c);
                 if (c.clipText) clipToText(c);
                 break;
             case K("Tc"): g.tc = float(num(0)); break;
@@ -4246,7 +4974,7 @@ private:
             case K("Tz"): g.th = float(num(0) / 100.0); break;
             case K("TL"): g.tl = float(num(0)); break;
             case K("Ts"): g.ts = float(num(0)); break;
-            case K("Tr"): g.tr = int(num(0)); break;
+            case K("Tr"): g.tr = toInt(num(0)); break;
             case K("Tf"):
                 if (nops_ >= 2) {
                     g.font = font(c, ops_[0].s);
@@ -4311,7 +5039,7 @@ private:
             case K("sh"): {
                 if (nops_ < 1 || ops_[0].k != 1) break;
                 const Obj* so = c.res ? c.res->get("Shading") : nullptr;
-                const Dict* sd = so ? doc_.dictOf(*so) : nullptr;
+                const Dict* sd = so ? doc_.resourceDictOf(*so) : nullptr;
                 const Obj* e = sd ? sd->get(ops_[0].s) : nullptr;
                 if (!e) {
                     problem(kProblemResource);
@@ -4348,11 +5076,26 @@ private:
                 uint16_t o = 0;
                 if (nops_ >= 2 && ops_[0].k == 1 && ops_[0].s == "OC") o = ocgFor(c, ops_[1]);
                 const int32_t id = nops_ >= 2 ? mcidFor(c, ops_[1]) : -1;
+                std::u32string at;
+                const bool span = opt_.text && nops_ >= 2 && c.atDepth < 0 && !c.covered && actualTextFor(c, ops_[1], at);
                 pushMarked(c, o, id);
                 if (id >= 0) setMcid(c, id);
+                if (span) {  // the outermost span's text wins
+                    c.atDepth = int(c.mc.size()) - 1;
+                    if (mode_ != Mode::Scan) {
+                        Quad q{};
+                        const int32_t m = c.depth == 0 && textDl(c) == 0 ? c.mcid : -1;
+                        for (size_t i = 0; i == 0 || i < at.size(); i += 255) {
+                            const int n = int(std::min<size_t>(255, at.size() - i));
+                            opt_.text->glyph(textDl(c), q, 0, at.data() + i, n, uint8_t(i ? kTextActual | kTextCovered : kTextActual),
+                                             c.ocg, 0, m);
+                        }
+                    }
+                }
                 break;
             }
             case K("EMC"): {
+                if (c.atDepth >= 0 && int(c.mc.size()) - 1 == c.atDepth) c.atDepth = -1;
                 if (!c.mc.empty()) {
                     c.mc.pop_back();
                     c.mcOcg.pop_back();
@@ -4462,28 +5205,33 @@ private:
         out_.st.clips++;
     }
 
-    // A soft mask set while the one it replaces has clips pushed after it (q, W n, then gs): the old mask is
-    // taken out of the clip stack, those clips pushed again, so that the two masks are not combined. States
-    // saved since keep what they had, pushed again at their Q. Left as it is where that cannot be done.
+    // A soft mask set or ended (/None) while another is active: the old mask is taken out of the clip stack and
+    // the clips pushed after it (q, W n, then gs) pushed again, so that the two masks are not combined and /None
+    // ends it under clips too. States saved since it was set keep it, pushed again at their Q: without that, a
+    // Q would come back to a state that counts a mask no longer on the stack. Left as it is where that cannot be
+    // done.
     void replaceBuriedMask(Ctx& c) {
         GState& g = c.gs;
         const int S = g.smaskDepth, D = g.clipDepth;
-        if (mode_ != Mode::Normal || S <= 0 || S >= D || S <= c.baseClip || c.clipCopies.size() < size_t(D)) return;
+        if (mode_ != Mode::Normal || S <= 0 || S > D || S <= c.baseClip || (D > S && c.clipCopies.size() < size_t(D)))
+            return;
         for (int k = S; k < D; ++k)
             if (c.clipCopies[size_t(k)].gen <= g.smaskGen) return;  // pushed in a way not kept
         // (a state rebuilt from the same depth already stays right: what is below it does not change)
         for (const GState& e : c.stack)
-            if (e.clipDepth >= S && ((e.rebuild && e.rebuild->from != S - 1) || e.smaskDepth != S || e.smaskGen != g.smaskGen))
+            if (e.clipDepth >= S && (e.clipDepth > D || (e.rebuild && e.rebuild->from != S - 1) || e.smaskDepth != S ||
+                                     e.smaskGen != g.smaskGen))
                 return;
         for (GState& e : c.stack) {
             if (e.clipDepth < S || e.rebuild) continue;
             auto rb = std::make_shared<ClipRebuild>();
             rb->from = S - 1;
             rb->smask = e.smaskCmd;
-            rb->clips.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + e.clipDepth);
+            if (e.clipDepth > S) rb->clips.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + e.clipDepth);
             e.rebuild = std::move(rb);
         }
-        std::vector<ClipCopy> above(c.clipCopies.begin() + S, c.clipCopies.begin() + D);
+        std::vector<ClipCopy> above;
+        if (D > S) above.assign(c.clipCopies.begin() + S, c.clipCopies.begin() + D);
         popClips(c, S - 1);
         for (const ClipCopy& k : above) pushCopy(c, k);
         g.smaskDepth = 0;
@@ -4495,7 +5243,11 @@ private:
             if (g.smaskDepth > 0 && g.smaskDepth == g.clipDepth) popClips(c, g.clipDepth - 1);
             g.smaskDepth = 0;
         };
-        if (v.t == ObjType::Name) { endActive(); return; }
+        if (v.t == ObjType::Name) {  // /None, also under clips pushed while the mask was active
+            replaceBuriedMask(c);
+            endActive();
+            return;
+        }
         if (v.t != ObjType::Dct) return;
         const Dict* md = v.d;
         const Obj* go = md->get("G");
@@ -4503,7 +5255,7 @@ private:
         uint64_t key = go->t == ObjType::Ref ? go->ref.num : 0;
         Obj gs = doc_.resolve(*go);
         if (gs.t != ObjType::Strm) return;
-        if (c.depth > 20) {
+        if (c.depth > maxDepth_) {
             out_.dropped |= kDropMaskDepth;
             return;
         }
@@ -4608,8 +5360,8 @@ private:
 
     void extGState(Ctx& c, std::string_view name) {
         const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
-        const Dict* egd = eg ? doc_.dictOf(*eg) : nullptr;
-        const Dict* d = egd && egd->get(name) ? doc_.dictOf(*egd->get(name)) : nullptr;
+        const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
+        const Dict* d = egd && egd->get(name) ? doc_.resourceDictOf(*egd->get(name)) : nullptr;
         if (!d) {
             problem(kProblemResource);
             return;
@@ -4633,6 +5385,10 @@ private:
                 g.opm = v.num(0) != 0 ? 1 : 0;
                 continue;
             }
+            if (k == "TK") {
+                g.tk = !(v.t == ObjType::Bool && !v.b);
+                continue;
+            }
             if (k == "Font") {  // [font size], as Tf sets them (ISO 32000-1 table 58), by reference
                 if (v.t == ObjType::Arr && v.a->v.size() >= 2)
                     if (const Dict* fd = doc_.dictOf(v.a->v[0])) {
@@ -4649,10 +5405,10 @@ private:
             else if (k == "ML") g.paint.miter = std::max(1.f, float(v.num(10)));
             else if (k == "CA") {
                 g.strokeAlpha = v.num(1);
-                g.paint.stroke = withAlpha(g.paint.stroke, g.strokeAlpha);
+                g.paint.stroke = withAlpha(g.paint.stroke, marksNothing(g.strokeCS) ? 0 : g.strokeAlpha);
             } else if (k == "ca") {
                 g.fillAlpha = v.num(1);
-                g.paint.fill = withAlpha(g.paint.fill, g.fillAlpha);
+                g.paint.fill = withAlpha(g.paint.fill, marksNothing(g.fillCS) ? 0 : g.fillAlpha);
             } else if (k == "RI" && v.t == ObjType::Name) {
                 setIntent(g, v.str());
             } else if (k == "BM") {
@@ -4674,11 +5430,48 @@ private:
 
 }  // namespace
 
+namespace {
+
+// Deep nesting: the stack of the thread that interprets the page, and what is kept free of the budget.
+constexpr size_t kDeepStack = sizeof(void*) >= 8 ? size_t(256) << 20 : size_t(32) << 20;
+constexpr size_t kDeepMargin = size_t(1) << 20;
+
+struct DeepRun {
+    Document& doc;
+    const Page& page;
+    PageDL& out;
+    const InterpOptions& opt;
+    bool cancelled = false;
+    std::exception_ptr err;
+};
+
+void deepRun(void* p) {
+    DeepRun& r = *static_cast<DeepRun*>(p);
+    try {
+        Interp in(r.doc, r.out, r.opt);
+        in.stackTop_ = interpStackHere();
+        in.stackBudget_ = ptrdiff_t(kDeepStack - kDeepMargin);
+        in.maxDepth_ = INT_MAX;
+        in.deep_ = true;
+        in.runPage(r.page);
+        r.cancelled = in.cancelled();
+    } catch (...) {
+        r.err = std::current_exception();
+    }
+}
+
+}  // namespace
+
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
     bool cancelled;
-    {
+    DeepRun deep{doc, page, out, opt, false, nullptr};
+    if ((opt.strict & kStrictDeepNesting) && runOnLargeStack(kDeepStack, deepRun, &deep)) {
+        if (deep.err) std::rethrow_exception(deep.err);
+        cancelled = deep.cancelled || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
+    } else {
         Interp in(doc, out, opt);
+        in.stackTop_ = interpStackHere();
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }

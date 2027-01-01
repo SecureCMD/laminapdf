@@ -5,6 +5,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include "sign/der.h"
 #include "sign/x509.h"
@@ -22,6 +23,11 @@ enum class Result : uint8_t {
 // certificate gives as 'keyAlgorithm' and 'publicKey' (its subject public key's bits). 'algorithm' may name the
 // digest itself (sha256WithRSAEncryption, ecdsa-with-SHA384, RSASSA-PSS parameters), which must then be 'hash',
 // or only the key type (rsaEncryption, ecPublicKey), as CMS signer infos often do. ECDSA values are DER.
+// The digest a signature algorithm names (sha256WithRSAEncryption, ecdsa-with-SHA384, the hash of RSASSA-PSS
+// parameters); none for algorithms that name only the key type (rsaEncryption, ecPublicKey), digests not
+// handled here, or unreadable PSS parameters.
+std::optional<crypto::Hash::Algorithm> namedDigest(const x509::AlgorithmId& algorithm);
+
 Result verify(const x509::AlgorithmId& keyAlgorithm, const der::Bytes& publicKey, const x509::AlgorithmId& algorithm,
               crypto::Hash::Algorithm hash, const uint8_t* digest, size_t digestSize, const uint8_t* signature,
               size_t signatureSize);

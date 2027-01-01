@@ -28,13 +28,13 @@ uint8_t swapBlend(uint8_t b) {
 struct MappedFunc final : Shading::Func {
     std::shared_ptr<const Shading::Func> f;
     ColorLook look;
-    uint32_t color(const float* in) const override { return look.map(f->color(in)); }
-    void colors(const float* in, int n, uint32_t* out) const override {
+    uint32_t color(const double* in) const override { return look.map(f->color(in)); }
+    void colors(const double* in, int n, uint32_t* out) const override {
         f->colors(in, n, out);
         for (int i = 0; i < n; ++i) out[i] = look.map(out[i]);
     }
     double cost() const override { return f->cost(); }
-    bool colorsAccel(const float* in, int n, uint32_t* out) const override {
+    bool colorsAccel(const double* in, int n, uint32_t* out) const override {
         if (!f->colorsAccel(in, n, out)) return false;
         for (int i = 0; i < n; ++i) out[i] = look.map(out[i]);
         return true;

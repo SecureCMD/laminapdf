@@ -130,6 +130,26 @@ TEST_CASE("function: PostScript calculator") {
     CHECK(near(out[1], 0.f));
 }
 
+TEST_CASE("function: PostScript constants and double inputs keep their precision") {
+    // (x - 0.1) x 1e9: zero for the input 0.1 only if neither the constant nor the input was rounded to a float
+    // (0.1f is 1.49e-9 away from 0.1).
+    Fixture fx(withFunctions({streamObj("/FunctionType 4 /Domain [0 1] /Range [-10 10]", "{ 0.1 sub 1000000000 mul }")}));
+    CHECK(fx.doc != nullptr);
+    if (!fx.doc) return;
+    auto f = fx.fn(4);
+    CHECK(f != nullptr);
+    if (!f) return;
+    const double in[3] = {0.1, 0.1, 0.1};
+    float one = 9, batch[3] = {9, 9, 9};
+    f->evalD(in, &one);
+    f->evalBatchD(in, batch, 3);
+    CHECK(std::fabs(one) < 1e-3f);
+    for (float v : batch) CHECK(std::fabs(v) < 1e-3f);
+    const float inF = 0.1f;
+    f->eval(&inF, &one);  // a float input is the float's own value
+    CHECK(std::fabs(one - 1.49f) < 0.01f);
+}
+
 TEST_CASE("function: sampled") {
     // 1-in 1-out, 3 samples of 8 bits: 0, 255, 0 (a tent).
     std::string samples = std::string("\x00\xff\x00", 3);

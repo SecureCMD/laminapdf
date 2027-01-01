@@ -35,6 +35,7 @@ Target platforms: Android, iOS, iPadOS, Windows, macOS and Linux.
 | Metadata (§14.3) | Document information dictionary, XMP packet |
 | Forms (§12.7) | Fields as data: names, types, flags, values, options, widgets and their pages; XFA (hybrid or XFA-only), calculation and other scripts reported (no filling yet) |
 | Digital signatures (§12.8) | Signing as an incremental update (PAdES baseline B-B, B-T, B-LT and B-LTA) in two steps, the key staying with its owner: RSA, RSA-PSS and ECDSA with SHA-256, SHA-384 or SHA-512, the Spanish government's AGE signature policy, approval and certification signatures, visible signatures (text from a template with dates and masked tax identifiers in an embedded font subset, an image, rotation, on chosen pages or a page added), sessions stored and resumed; time-stamp requests and replies, validation data (what is missing, OCSP requests, answers checked against it, the document security store) and document time-stamps, the network left to the application; checks before signing (certification, digests of earlier signatures, changes they do not allow); signatures as data: fields, signers, certificates, byte ranges, revisions and what later revisions changed; certificate summaries: holder, tax identifier (Spanish public-sector and citizen profiles), validity, key, uses, qualified-certificate statements |
+| Signature containers (ETSI EN 319 162-1) | ASiC-S and ASiC-E read from their ZIP archive with limits for untrusted input: data objects, manifests and their digests, CAdES signatures, counter-signatures and time-stamp tokens checked over what they sign (message digest, signature value, signing certificate, signature time-stamp), baseline level, certificates and the objects each signature covers; XAdES signatures, evidence records and legacy BDOC containers listed |
 | Embedded files (§7.11.4) | Document attachments with names, descriptions, dates and contents |
 | Page tree (§7.7.3) | Pages deleted, moved, copied, rotated and extracted to a new file; blank, lined, grid and dotted pages inserted; pages inserted from another document (with their resources, annotations and layers) and documents merged; margins beyond a page, its content and trim box kept; links, outline, open action and page labels kept consistent; undo and incremental saves |
 
@@ -101,8 +102,9 @@ In a client's configuration:
 
 ## Building
 
-CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors. Third-party components are fetched at
-configure time from pinned releases verified by SHA-256 (see [third_party](third_party/README.md)).
+CMake 3.24+, a C++20 compiler (Clang, GCC or MSVC), warnings as errors; for x86 and x86-64 targets also
+[NASM](https://www.nasm.us) (or Yasm), on `PATH` or given as `CMAKE_ASM_NASM_COMPILER`. Third-party components are
+fetched at configure time from pinned releases verified by SHA-256 (see [third_party](third_party/README.md)).
 
 ```sh
 cmake --preset release && cmake --build --preset release
@@ -123,6 +125,7 @@ build/release/tools/render-cli/leyenda-render file.pdf --page 1 --width 2000 --t
 | `LEYENDA_INSTALL` | `ON` | Install rules, CMake package and pkg-config file |
 | `LEYENDA_DOTNET` | `OFF` | Tests of the .NET bindings (.NET 10 SDK, shared build) |
 | `BUILD_SHARED_LIBS` | `OFF` | `libleyendapdf` as a shared library |
+| `LEYENDA_REQUIRE_JPEG_SIMD` | `ON` | On x86 and x86-64, fail to configure without NASM; `OFF` builds the JPEG decoder without SIMD |
 
 `cmake --install build/release --prefix /opt/leyendapdf` installs the header, the library (a static build gives
 one archive with everything it uses), a CMake package and a pkg-config file:

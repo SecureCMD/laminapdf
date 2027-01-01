@@ -99,16 +99,23 @@ public:
     // The stores of planes 0-2 give all three of cyan, magenta and yellow, as red, green and blue, so that
     // the blend modes that mix components see them together (the plane's own is the one kept).
     // 'base' is used for what must keep its colour (soft masks); it must outlive the store.
+    // With 'blend' (a page blending in a CMYK ICC space, drawn so only for that: no overprint), the inks are that
+    // space's, whose profile 'blend' converts at the end: colour in that profile ('blendKey', as profileKey) gives its
+    // components as inks, DeviceGray black ink, and any other colour the inks 'blend' turns into its own colour.
     static std::unique_ptr<ColorStore> plane(Document& doc, ColorStore& base,
-                                             std::shared_ptr<const std::vector<std::string>> spots, int plane);
+                                             std::shared_ptr<const std::vector<std::string>> spots, int plane,
+                                             std::shared_ptr<const CmykGrid> blend = nullptr, uint64_t blendKey = 0);
     int planeIndex() const { return plane_; }  // -1: an ordinary store
     // The rendering intent (as CmykGrid::fromRGB) of colour turned into inks from here on; for a plane's store,
     // which one interpreter uses at a time.
     void setInkIntent(int intent) { inkIntent_ = intent; }
     ColorStore& plain() { return base_ ? *base_ : *this; }
     const std::vector<std::string>* spots() const { return spots_.get(); }
-    // sRGB to the inks that the document's CMYK conversion turns back into it.
+    // sRGB to the inks that the document's CMYK conversion (a plane's blending space's) turns back into it.
     void rgbToCmyk(float r, float g, float b, float* cmyk) const;
+    // A CMYK ICC space's grid, and a key of its profile's bytes: null and 0 for any other space.
+    static std::shared_ptr<const CmykGrid> profileGrid(const CSInfo* cs);
+    static uint64_t profileKey(const CSInfo* cs);
 
 private:
     ColorStore(Document& doc, const ColorOptions& opt, ColorStore* base);
@@ -117,6 +124,14 @@ private:
     bool takeIntent(const Obj& ois, bool pdfxOnly);
     void makeMaskView();
     uint32_t planeGray(const CSInfo* cs, const float* v) const;
+    // A plane's blending space (see plane): whether cs gives its inks as they are, and the grid that turns the inks
+    // of 'src' (kept alive by 'keep', if it is not the base's) into this plane's grey through that space.
+    bool inBlendSpace(const CSInfo* cs) const;
+    const CmykGrid& throughBlend(const CmykGrid* src, std::shared_ptr<const CmykGrid> keep) const;
+    const CmykGrid& inkGrid() const;  // the grid whose inks colours are turned into
+    // The intent colours are turned into inks with: a blending space's profile is read back as ICC spaces are read
+    // (perceptually), so that a colour it holds comes back as it was.
+    int inkIntentNow() const { return blend_ ? 0 : inkIntent_; }
     std::shared_ptr<IccLink> link(const Stream* s, int n);
     void tintOf(const std::pmr::vector<Obj>& v, size_t k, CSInfo& info, int depth);
 
@@ -133,6 +148,10 @@ private:
     ColorStore* base_ = nullptr;
     std::shared_ptr<const std::vector<std::string>> spots_;
     std::shared_ptr<CmykGrid> planeGrid_;  // DeviceCMYK -> this plane's grey
+    std::shared_ptr<const CmykGrid> blend_;  // the blending space's profile (see plane), or null
+    uint64_t blendKey_ = 0;
+    mutable std::mutex throughMu_;
+    mutable std::map<std::pair<const CmykGrid*, int>, std::shared_ptr<CmykGrid>> through_;  // by source and intent
     bool grayAsInk_ = false;
     std::unique_ptr<ColorStore> maskView_;  // gray as gray, for soft masks (when grayAsInk_)
 };

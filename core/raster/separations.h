@@ -25,6 +25,9 @@ struct Separations {
     // Without overprint the cyan, magenta and yellow planes are the same page (each holds all three inks, as
     // RGB): only plane 0 is interpreted and drawn, and the other two are read from it.
     bool cmyOnce = false;
+    // What converts the inks to RGB when it is not the document's DeviceCMYK conversion: the profile of the page's
+    // CMYK blending space, when the page is drawn so only to blend in it.
+    std::shared_ptr<const CmykGrid> toRGB;
 };
 
 // Interprets the page once per plane: the process inks, then the spots 'pd' (the page in full colour) uses.

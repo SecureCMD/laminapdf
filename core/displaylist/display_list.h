@@ -26,6 +26,7 @@ class FontStore;
 class ImageEntry;
 class ImageStore;
 class ColorStore;
+class CmykGrid;
 
 struct Mat {
     double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
@@ -519,6 +520,10 @@ struct PageDL {
     // A blend mode other than Normal used where the blending colour space is CMYK (11.3.4): the page group's
     // or a transparency group's /CS. Such blending is done on the inks, which the separations give.
     bool cmykBlend = false;
+    // The page group's blending space when it is an ICC-based CMYK one: its profile's grid, which converts the
+    // separations, and the key of its profile (ColorStore::profileGrid, profileKey).
+    std::shared_ptr<const CmykGrid> cmykBlendGrid;
+    uint64_t cmykBlendKey = 0;
     // And one used where it is not (the page's default space, or an RGB or grey group's): the page then mixes
     // both, which the separations cannot, and is blended in colour throughout.
     bool rgbBlend = false;

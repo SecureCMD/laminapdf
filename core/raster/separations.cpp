@@ -30,13 +30,15 @@ bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const I
     out.index.resize(size_t(planes));
     // Planes differ in what they knock out only when overprint is simulated.
     out.cmyOnce = !base.overprint;
+    // Drawn only to blend in the page's CMYK space: that space's inks, converted by its profile.
+    if (!base.overprint) out.toRGB = pd.cmykBlendGrid;
     std::vector<int> todo;
     for (int p = 0; p < planes; ++p)
         if (!(out.cmyOnce && (p == 1 || p == 2))) todo.push_back(p);
     // The planes draw the same images: JPX samples are decoded once for all of them.
     const auto share = ImageStore::makeJpxShare(int(todo.size()));
     for (int p = 0; p < planes; ++p) {
-        out.colors.push_back(ColorStore::plane(doc, *plain, out.spots, p));
+        out.colors.push_back(ColorStore::plane(doc, *plain, out.spots, p, out.toRGB, pd.cmykBlendKey));
         auto is = std::make_unique<ImageStore>();
         is->color = out.colors.back().get();
         is->jpxShare = share;

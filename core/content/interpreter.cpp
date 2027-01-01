@@ -813,7 +813,7 @@ public:
     // .NET threads): 1 MB is ample, 512 KB enough.
     const char* stackTop_ = nullptr;
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;
-    // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64, as PDFium). The stack guard
+    // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64). The stack guard
     // above cuts sooner when the frames on the way are larger.
     static constexpr int kMaxDepth = 64;
     // Deep nesting (kStrictDeepNesting, on a thread with a large stack): the budget of that stack, no depth

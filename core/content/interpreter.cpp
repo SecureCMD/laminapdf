@@ -1607,7 +1607,7 @@ private:
     // Tiling pattern (8.7.3): the cell content becomes a sub-DL in pattern space. Uncoloured cells
     // (PaintType 2) are drawn in the current colour with colour operators ignored.
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, uint32_t>, uint16_t> tileIdx_;
-    static constexpr int kMaxTileDepth = 64;  // tiling patterns nested in tiling patterns
+    static constexpr int kMaxTileDepth = 256;  // tiling patterns nested in tiling patterns
     int tileDepth_ = 0;                       // of the cell being interpreted
     struct PendingTile {
         const Stream* s;

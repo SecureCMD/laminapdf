@@ -4418,6 +4418,26 @@ TEST_CASE("render: an iterated function shading gets each pixel centre's exact d
     CHECK(bad * 100 <= edge * 17);
 }
 
+TEST_CASE("render: tiling patterns nested 200 deep") {
+    // The innermost cell is green, and all the others paint is the next pattern: cells larger than the page, then
+    // cells far smaller than a pixel.
+    for (const bool large : {true, false}) {
+        std::vector<std::string> objs;
+        const int levels = 200;
+        for (int k = 0; k < levels; ++k) {
+            const bool last = k == levels - 1;
+            const std::string side = large || k == 0 ? "100" : ".06", step = large ? "150" : side;
+            objs.push_back(streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 " + side + " " + side +
+                                     "] /XStep " + step + " /YStep " + step + " /Resources << " +
+                                         (last ? std::string() : "/Pattern << /P " + std::to_string(6 + k) + " 0 R >>") + " >>",
+                                     (last ? "0 1 0 rg 0 0 " : "/Pattern cs /P scn 0 0 ") + side + " " + side + " re f"));
+        }
+        const Rendered r = render(onePage("1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "", objs));
+        CHECK(r.ok && r.pd.dropped == 0 && r.st.dropped == 0);
+        for (const int at : {3, 50, 96}) CHECK(near(r.at(at, at), 0, 255, 0));
+    }
+}
+
 TEST_CASE("render: tiling patterns nested 40 deep") {
     // Each cell is nine tenths the next level's pattern, scaled down tenfold, and one tenth black; the deepest is
     // white. Every level counts: the page's mean is 0.9^40 of white, about 4 / 255.

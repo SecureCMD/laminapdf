@@ -4452,10 +4452,17 @@ TEST_CASE("render: JPEG images by their /ColorTransform") {
     CHECK(near(drawJpeg(ycc, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50), 200, 30, 30));
     // 0: the samples are the colour as stored: the YCbCr values of (200, 30, 30)
     CHECK(near(drawJpeg(ycc, rgbSpace + " /DecodeParms << /ColorTransform 0 >>").at(50, 50), 81, 99, 213));
-    // 1 over RGB samples: read as YCbCr
-    const uint32_t asYcc = drawJpeg(rgb, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50);
-    CHECK(!near(asYcc, 200, 30, 30, 20));
+    // Adobe's marker, when there, says the transform: /ColorTransform is not read.
+    CHECK(near(drawJpeg(rgb, rgbSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50), 200, 30, 30));
     CHECK(near(drawJpeg(rgb, rgbSpace + " /DecodeParms [<< /ColorTransform 0 >>]").at(50, 50), 200, 30, 30));
+    const std::string ycck = jpegOf(16, 16, 4, {20, 200, 40, 10}, JCS_CMYK, JCS_YCCK);  // Adobe marker: YCCK
+    const std::string cmykSpace = "/Width 16 /Height 16 /ColorSpace /DeviceCMYK";
+    const uint32_t cmyk = drawJpeg(ycck, cmykSpace).at(50, 50);
+    CHECK(drawJpeg(ycck, cmykSpace + " /DecodeParms << /ColorTransform 0 >>").at(50, 50) == cmyk);
+    CHECK(drawJpeg(ycck, cmykSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50) == cmyk);
+    const std::string plainCmyk = jpegOf(16, 16, 4, {20, 200, 40, 10}, JCS_CMYK, JCS_CMYK);  // Adobe marker: none
+    CHECK(drawJpeg(plainCmyk, cmykSpace + " /DecodeParms << /ColorTransform 1 >>").at(50, 50) ==
+          drawJpeg(plainCmyk, cmykSpace).at(50, 50));
 }
 
 TEST_CASE("render: a colour-key /Mask applies to JPEG samples, and a soft mask overrides it") {

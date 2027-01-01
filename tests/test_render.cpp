@@ -358,6 +358,54 @@ std::string tenTimes(int levels, const std::string& group, const std::string& le
     return onePage(page, "/XObject << /F 5 0 R >> " + res, "", objs);
 }
 
+TEST_CASE("render: round caps at the edge of covering the clip's rows come out as with no fast path") {
+    // kFastCoverRows takes a corner of the rows beyond a round cap when it lies within hw cos(pi / 2 segs) less a
+    // pixel of the end: inside the fan of 'segs' pieces the cap is drawn as. Segments pointing away from the page
+    // whose start cap reaches its farthest corner by 2% and 2 px more or less than that, for half widths from 16
+    // to 400 px (segs 10 to 32), pages of 40 to 240 px and several band heights: the same pixels either way.
+    const std::string under = "0.2 0.3 0.8 rg 10.3 10.3 m 50.5 80.2 l 90.1 20.7 l h f ";
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&] {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        return double(seed >> 11) / double(1ull << 53);
+    };
+    int taken = 0, cases = 0;
+    for (int i = 0; i < 160; ++i) {
+        const int widths[] = {40, 64, 100, 240};
+        const int px = widths[i % 4];
+        const double s = px / 100.0;  // device px per unit
+        const double hwPx = 16 + rnd() * 384;
+        const int segs = std::clamp(int(2.5f * std::sqrt(float(hwPx))), 4, 32);
+        const double accept = hwPx * std::cos(3.14159265358979 / (2 * segs)) - 1;  // device px
+        const double reach = (accept + (2 * rnd() - 1) * (0.02 * hwPx + 2)) / s;      // units
+        // the end at t along u from the page's centre, where its farthest corner lies at 'reach'
+        const double ang = rnd() * 6.28318530717959, ux = std::cos(ang), uy = std::sin(ang);
+        auto farthest = [&](double t) {
+            double m = 0;
+            for (double cx : {0.0, 100.0})
+                for (double cy : {0.0, 100.0}) m = std::max(m, std::hypot(cx - 50 - ux * t, cy - 50 - uy * t));
+            return m;
+        };
+        if (!(reach > farthest(0))) continue;
+        double lo = 0, hi = 1e6;
+        for (int k = 0; k < 100; ++k) (farthest((lo + hi) / 2) < reach ? lo : hi) = (lo + hi) / 2;
+        const double ex = 50 + ux * lo, ey = 50 + uy * lo;
+        char seg[200];
+        snprintf(seg, sizeof seg, "0.1 0.6 0.9 RG 1 J %.4f w %.4f %.4f m %.4f %.4f l S", 2 * hwPx / s, ex, ey, ex + ux * 30, ey + uy * 30);
+        RenderSetup on, off;
+        on.width = off.width = px;
+        on.bandH = off.bandH = (i % 3) * 7;
+        off.fastPaths = kFastAll & ~uint32_t(kFastCoverRows);
+        const std::string pdf = onePage(under + seg);
+        const Rendered a = render(pdf, on), b = render(pdf, off);
+        CHECK_MSG(a.px == b.px, std::string(seg) + " at " + std::to_string(px) + " px");
+        taken += a.st.coverRows > 0;
+        ++cases;
+    }
+    CHECK(taken > cases / 8);  // the cap taken often enough to tell
+    CHECK(taken < cases);      // and refused too
+}
+
 TEST_CASE("render: shapes covering the clip's rows whole come out as with no fast path") {
     // kFastCoverRows: a rectangle or one wide stroke segment (its caps too) holding every pixel of the clip's rows in a band is
     // drawn without its edges. The page is the one the general path draws, in bands of a few rows, with shared

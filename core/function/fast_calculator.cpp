@@ -394,14 +394,14 @@ public:
                     const std::vector<int>& prevPins) const;
 
     void eval(const float* in, float* out) const override {
-        double x[16];
+        double x[kMaxIn];
         for (int i = 0; i < nIn; ++i) x[i] = in[i];
         evalBatchD(x, out, 1);
     }
     void evalD(const double* in, float* out) const override { evalBatchD(in, out, 1); }
     void evalBatch(const float* in, float* out, int n) const override {
         constexpr int kChunk = 256;
-        double x[kChunk * 16];
+        double x[kChunk * kMaxIn];
         for (int i = 0; i < n; i += kChunk) {
             const int m = std::min(kChunk, n - i);
             for (size_t k = 0; k < size_t(m) * size_t(nIn); ++k) x[k] = in[size_t(i) * size_t(nIn) + k];

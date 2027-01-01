@@ -1146,6 +1146,9 @@ Obj Document::parseIndirectAt(uint64_t off, int64_t expect) {
         return o;
     }
     const uint8_t* q = look.p;
+    const uint8_t* eol = q;  // blanks between the keyword and its end of line are not data
+    while (eol < ps.end && (*eol == ' ' || *eol == '\t')) ++eol;
+    if (eol < ps.end && (*eol == '\r' || *eol == '\n')) q = eol;
     if (q < ps.end && *q == '\r') ++q;
     if (q < ps.end && *q == '\n') ++q;
     size_t len = 0;

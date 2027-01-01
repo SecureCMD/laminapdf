@@ -4433,6 +4433,36 @@ TEST_CASE("render: tiling patterns nested 40 deep") {
     CHECK(near(r.at(5, 50), 0, 0, 0));  // level 0's own black tenth
 }
 
+TEST_CASE("render: blend modes inside a pattern act on the page under it") {
+    // Over yellow (255, 255, 0): Multiply with cyan is green, Difference with cyan (255, 0, 255).
+    const auto cell = [](const std::string& box, const std::string& step, const std::string& mode, const std::string& ops) {
+        return streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [" + box + "] /XStep " + step + " /YStep " + step +
+                             " /Resources << /ExtGState << /M << /BM /" + mode + " >> >> >>", ops);
+    };
+    const auto draw = [](const std::string& obj, const std::string& ops) {
+        return render(onePage("1 1 0 rg 0 0 100 100 re f /Pattern cs /P scn " + ops, "/Pattern << /P 5 0 R >>", "", {obj}));
+    };
+    const std::string all = "0 0 100 100 re f";
+    // One mode for the whole cell: small cells, and a stroke and a part of the page as well.
+    const Rendered a = draw(cell("0 0 2 2", "2", "Difference", "/M gs 0 1 1 rg 0 0 2 2 re f"), all);
+    CHECK(a.ok && near(a.at(50, 50), 255, 0, 255) && near(a.at(3, 96), 255, 0, 255));
+    const Rendered b = draw(cell("0 0 10 10", "10", "Multiply", "/M gs 0 1 1 rg 0 0 10 10 re f"), "/Pattern CS /P SCN 20 w 50 0 m 50 100 l S");
+    CHECK(b.ok && near(b.at(50, 50), 0, 255, 0) && near(b.at(20, 50), 255, 255, 0));
+    // Two modes: blue in Normal on the left half of each cell, cyan in Multiply on the right; a hole in the fill.
+    const Rendered c = draw(cell("0 0 20 20", "20", "Multiply", "0 0 1 rg 0 0 10 20 re f /M gs 0 1 1 rg 10 0 10 20 re f"),
+                            "0 0 100 100 re 40 40 20 20 re f*");
+    CHECK(c.ok && c.pd.dropped == 0);
+    for (const int y : {5, 30, 90}) CHECK(near(c.at(5, y), 0, 0, 255) && near(c.at(15, y), 0, 255, 0) && near(c.at(85, y), 0, 0, 255));
+    CHECK(near(c.at(50, 50), 255, 255, 0));
+    // A shading pattern with a mode in its own graphics state; the same shading without it stays Normal.
+    const std::string sh = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] "
+                           "/Function << /FunctionType 2 /Domain [0 1] /N 1 /C0 [0 1 1] /C1 [0 1 1] >> >>";
+    const Rendered d = render(onePage("1 1 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 50 100 re f /Q scn 50 0 50 100 re f",
+                                      "/Pattern << /P << /PatternType 2 /Shading 5 0 R /ExtGState << /BM /Multiply >> >> "
+                                      "/Q << /PatternType 2 /Shading 5 0 R >> >>", "", {sh}));
+    CHECK(d.ok && near(d.at(25, 50), 0, 255, 0) && near(d.at(75, 50), 0, 255, 255));
+}
+
 TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     // One cell is red on its left half and blue on its right; at 1e12 times, the page centre sits on the line
     // between them. (PDF numbers have no exponent: the matrix is written out.)

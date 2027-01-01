@@ -51,9 +51,21 @@ FontQuery parseFontName(const std::string& baseName, bool bold, bool italic) {
     std::string fam = baseName;
     const size_t comma = fam.find(',');
     const size_t dash = fam.find('-');
-    if (comma != std::string::npos) fam.resize(comma);
-    else if (dash != std::string::npos) fam.resize(dash);
-    else
+    const size_t cut = comma != std::string::npos ? comma : dash;
+    if (cut != std::string::npos) {
+        // Only words of style there: "Helvetica-Narrow" and "Arial-Light" are not faces of Helvetica and Arial.
+        std::string style = normName(fam.substr(cut));
+        for (bool more = true; more;) {
+            more = false;
+            for (const char* w : {"bold", "italic", "oblique", "regular", "roman", "normal", "psmt", "ps", "mt"})
+                if (style.rfind(w, 0) == 0) {
+                    style.erase(0, std::char_traits<char>::length(w));
+                    more = true;
+                    break;
+                }
+        }
+        if (style.empty()) fam.resize(cut);
+    } else
         for (const char* w : {"BoldItalic", "BoldOblique", "Bold", "Italic", "Oblique", "Regular"})
             if (endsWith(fam, w)) {
                 fam.resize(fam.size() - std::string(w).size());

@@ -543,6 +543,7 @@ TEST_CASE("signing: visible signatures: text in an embedded subset, image, rotat
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/sign-visible.pdf";
@@ -650,6 +651,7 @@ TEST_CASE("signing: an existing field shows the signature; Helvetica without fon
         lp_context_options co;
         lp_context_options_init(&co);
         co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context* withFonts = nullptr;
         REQUIRE(lp_context_create(&co, &withFonts) == LP_OK);
         lp_document* fresh = nullptr;

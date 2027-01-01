@@ -94,7 +94,7 @@ public sealed class LeyendaContext : IDisposable
     /// <param name="systemFonts">Draw a font that is not embedded with the same font installed on the device when there
     /// is one, before the substitutes; off, the output is the same on every device.</param>
     public LeyendaContext(int threads = 0, string? fontDirectory = null, long cacheBudget = 0, string? diskCacheDirectory = null,
-                         long diskCacheLimit = 0, bool systemFonts = false)
+                         long diskCacheLimit = 0, bool systemFonts = true)
     {
         ContextOptions o = default;
         Native.lp_context_options_init(ref o);

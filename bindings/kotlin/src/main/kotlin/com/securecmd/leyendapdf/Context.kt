@@ -42,7 +42,7 @@ class Context(
     cacheBudget: Long = 0,
     diskCacheDir: String? = null,
     diskCacheLimit: Long = 0,
-    systemFonts: Boolean = false,
+    systemFonts: Boolean = true,
 ) : NativeObject(
     Native.contextCreate(threads, fontDir?.cString(), cacheBudget, diskCacheDir?.cString(), diskCacheLimit, systemFonts),
     "Context",

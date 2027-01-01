@@ -542,6 +542,7 @@ DiskRun diskRun(const std::string& pdf, const std::string& dir, uint64_t limit, 
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = fontDir;
+    co.system_fonts = 0;  // the same output on every machine
     co.disk_cache_dir = dir.c_str();
     co.disk_cache_limit = limit;
     lp_context* ctx = nullptr;

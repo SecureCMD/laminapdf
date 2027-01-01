@@ -1135,6 +1135,7 @@ void lp_context_options_init(lp_context_options* o) {
     if (!o) return;
     std::memset(o, 0, sizeof *o);
     o->size = sizeof *o;
+    o->system_fonts = 1;
 }
 
 lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
@@ -1145,7 +1146,7 @@ lp_status lp_context_create(const lp_context_options* o, lp_context** out) {
     const int cores = int(std::max(1u, std::thread::hardware_concurrency()));
     c->threads = o && o->threads > 0 ? std::min(o->threads, 256) : cores;
     if (o && o->font_dir) c->fontDir = o->font_dir;
-    c->systemFonts = o && o->system_fonts != 0;
+    c->systemFonts = !o || o->system_fonts != 0;
     {
         namespace fs = std::filesystem;
         std::error_code ec;

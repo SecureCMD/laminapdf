@@ -4,7 +4,7 @@
 //
 //   leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]
 //                          [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]
-//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]
+//                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--no-system-fonts]
 //                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]
 //                          [--strict all|none|knockout,defaults,type3,nesting,pointblend] [--compat ignore-defaults]
 //
@@ -90,7 +90,7 @@ int usage() {
     fprintf(stderr,
             "usage: leyenda-render file.pdf [--page N] [--width W] [--zoom Z] [--threads N] [--repeat N] [--out page.png]\n"
             "                     [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]\n"
-            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]\n"
+            "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--no-system-fonts]\n"
             "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n"
             "                     [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]\n"
             "                     [--strict all|none|knockout,defaults,type3,nesting,pointblend] [--compat ignore-defaults]\n");
@@ -144,7 +144,7 @@ static int run(int argc, char** argv) {
     double zoom = 0;
     const char* out = nullptr;
     std::string password, fontDir = LEYENDA_DEFAULT_FONT_DIR;
-    bool compact = true, overprint = false, systemFonts = false, coldGlyphs = false;
+    bool compact = true, overprint = false, systemFonts = true, coldGlyphs = false;
     RasterOptions ropt;
     ropt.threads = 4;
     GlyphCache glyphCache;
@@ -156,7 +156,7 @@ static int run(int argc, char** argv) {
         if (a == "--no-annotations") { iopt.annotations = false; continue; }
         if (a == "--no-compact") { compact = false; continue; }
         if (a == "--overprint") { overprint = true; continue; }
-        if (a == "--system-fonts") { systemFonts = true; continue; }
+        if (a == "--system-fonts" || a == "--no-system-fonts") { systemFonts = a == "--system-fonts"; continue; }
         if (a == "--strict-jpx") { ropt.strictJpx = true; continue; }
         if (a == "--no-fast-paths") { ropt.fastPaths = iopt.fastPaths = 0; continue; }
         if (a == "--no-simd") { ropt.simd = false; continue; }

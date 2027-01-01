@@ -842,7 +842,7 @@ public struct DocumentFont: Sendable, Equatable {
     public var encoding: String
     /// The first page that refers to it; nil when only the form's default resources do.
     public var page: Int?
-    /// The substitute is a font installed on the device (`Context(systemFonts: true)`).
+    /// The substitute is a font installed on the device (`Context(systemFonts:)`).
     public var substituteInstalled: Bool = false
 }
 

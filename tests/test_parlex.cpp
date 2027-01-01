@@ -133,6 +133,7 @@ TEST_CASE("parallel lexing: the same page as read on one thread, wherever the co
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     leyenda::g_parLexMode = 2;
@@ -228,6 +229,7 @@ TEST_CASE("parallel interpretation: the same page as interpreted on one thread, 
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     leyenda::g_parLexMode = 1;
@@ -281,6 +283,7 @@ TEST_CASE("parallel lexing: a string of many MB, across many windows, reads as o
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     leyenda::g_parLexMode = 2;
@@ -415,6 +418,7 @@ void sameHoweverCut(const std::string& pdf, const char* name, bool whole = false
         lp_context_options co;  // a context each time: its fonts start with no glyph loaded
         lp_context_options_init(&co);
         co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context* ctx = nullptr;
         CHECK(lp_context_create(&co, &ctx) == LP_OK);
         leyenda::g_parLexMode = whole && mode == 2 ? 2 : 1;
@@ -485,6 +489,7 @@ TEST_CASE("text without a font draws nothing, on one thread or several") {
         lp_context_options co;
         lp_context_options_init(&co);
         co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context* ctx = nullptr;
         CHECK(lp_context_create(&co, &ctx) == LP_OK);
         uint32_t problems = 0;

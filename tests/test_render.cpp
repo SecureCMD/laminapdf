@@ -5471,6 +5471,11 @@ TEST_CASE("fonts: this platform's installed fonts answer by name") {
             CHECK((normName(f.psName) == q.psKey || normName(f.family) == q.familyKey));
             CHECK(!f.path.empty());
             ++found;
+            // Asked for by its own PostScript name, the same face comes back.
+            const FontQuery own = parseFontName(f.psName, f.bold, f.italic);
+            const std::vector<SystemFace> again = src->candidates(own);
+            const SystemFace* p = pickFace(again, own);
+            CHECK((p && p->psName == f.psName));
         }
     }
     std::printf("  installed fonts: %d faces for common names\n", found);

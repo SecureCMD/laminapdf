@@ -1,11 +1,15 @@
 #include "font/system_fonts.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <map>
 #include <mutex>
+#include <tuple>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_TRUETYPE_TABLES_H
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -98,40 +102,56 @@ private:
     std::vector<SystemFace> faces_;
 };
 
+// The font files right inside a folder.
+void fontFilesIn(const std::string& dir, std::vector<std::string>& files) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path root(std::u8string(reinterpret_cast<const char8_t*>(dir.data()), dir.size()));
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        std::string ext = it->path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        if (ext == ".ttf" || ext == ".otf" || ext == ".ttc" || ext == ".otc") {
+            const std::u8string p = it->path().u8string();
+            files.emplace_back(p.begin(), p.end());
+        }
+    }
+}
+
+// The faces of a font file, by the names the file gives.
+// With 'plain', also whether each one is a single face whose bold mark agrees with its weight.
+void facesIn(FT_Library lib, const std::string& path, std::vector<SystemFace>& out, std::vector<bool>* plain = nullptr) {
+    FT_Long count = 1;
+    for (FT_Long i = 0; i < count; ++i) {
+        FT_Face face = nullptr;
+        if (FT_New_Face(lib, path.c_str(), i, &face) != 0) break;
+        count = face->num_faces;
+        const char* ps = FT_Get_Postscript_Name(face);
+        if (ps && face->family_name) {
+            const bool bold = (face->style_flags & FT_STYLE_FLAG_BOLD) != 0;
+            out.push_back({path, ps, face->family_name, bold, (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0});
+            if (plain) {
+                auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
+                const int w = os2 && os2->version != 0xFFFF ? os2->usWeightClass : 0;
+                const bool instances = (face->style_flags >> 16) != 0;  // a variable font: more faces than these
+                plain->push_back(!instances && (bold ? w == 700 : w == 400 || w == 500));
+            }
+        }
+        FT_Done_Face(face);
+    }
+}
+
 class FolderSource : public ListedSource {
 public:
     explicit FolderSource(std::string dir) : dir_(std::move(dir)) {}
 
 protected:
     void list(std::vector<SystemFace>& out) override {
-        namespace fs = std::filesystem;
         FT_Library lib = nullptr;
         if (FT_Init_FreeType(&lib) != 0) return;
-        std::error_code ec;
         std::vector<std::string> files;
-        const fs::path root(std::u8string(reinterpret_cast<const char8_t*>(dir_.data()), dir_.size()));
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            std::string ext = it->path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-            if (ext == ".ttf" || ext == ".otf" || ext == ".ttc" || ext == ".otc") {
-                const std::u8string p = it->path().u8string();
-                files.emplace_back(p.begin(), p.end());
-            }
-        }
+        fontFilesIn(dir_, files);
         std::sort(files.begin(), files.end());  // the same order on every run
-        for (const std::string& path : files) {
-            FT_Long count = 1;
-            for (FT_Long i = 0; i < count; ++i) {
-                FT_Face face = nullptr;
-                if (FT_New_Face(lib, path.c_str(), i, &face) != 0) break;
-                count = face->num_faces;
-                const char* ps = FT_Get_Postscript_Name(face);
-                if (ps && face->family_name)
-                    out.push_back({path, ps, face->family_name, (face->style_flags & FT_STYLE_FLAG_BOLD) != 0,
-                                   (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0});
-                FT_Done_Face(face);
-            }
-        }
+        for (const std::string& path : files) facesIn(lib, path, out);
         FT_Done_FreeType(lib);
     }
 
@@ -149,7 +169,85 @@ std::string utf8(CFStringRef s) {
     return out;
 }
 
+// Asking CoreText for anything about fonts costs a process tens of milliseconds the first time. Most fonts are in a
+// file named after their family, so those files are tried first, and CoreText only when they do not settle it.
 class CoreTextSource : public ListedSource {
+public:
+    std::vector<SystemFace> candidates(const FontQuery& q) override {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = byFile_.find({q.psKey, q.familyKey, q.bold, q.italic});
+            if (it == byFile_.end()) {
+                if (byFile_.size() >= 256) byFile_.clear();
+                it = byFile_.emplace(Key{q.psKey, q.familyKey, q.bold, q.italic}, fromFiles(q)).first;
+            }
+            if (!it->second.empty()) return it->second;
+        }
+        return ListedSource::candidates(q);
+    }
+
+private:
+    using Key = std::tuple<std::string, std::string, bool, bool>;
+    static constexpr size_t kMaxFiles = 16;
+
+    // The one face that answers the query among the files named after its family; none when there is no such face,
+    // more than one, or a family of other styles than regular, bold and italic (the files' marks do not tell its
+    // faces apart as CoreText does).
+    std::vector<SystemFace> fromFiles(const FontQuery& q) {
+        if (q.familyKey.size() < 3) return {};
+        if (!listed_) {
+            listed_ = true;
+            std::vector<std::string> files;
+            if (const char* home = std::getenv("HOME")) fontFilesIn(std::string(home) + "/Library/Fonts", files);
+            for (const char* dir : {"/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental"})
+                fontFilesIn(dir, files);
+            for (std::string& f : files) {
+                const size_t slash = f.rfind('/') + 1;
+                std::string key = normName(f.substr(slash, f.rfind('.') - slash));
+                files_.emplace_back(std::move(key), std::move(f));
+            }
+        }
+        std::vector<const std::string*> exact, named;
+        for (const auto& [key, path] : files_)
+            if (key.compare(0, q.familyKey.size(), q.familyKey) == 0)
+                (key.size() == q.familyKey.size() ? exact : named).push_back(&path);
+        if (exact.size() + named.size() > kMaxFiles) return {};
+        FT_Library lib = nullptr;
+        if ((exact.empty() && named.empty()) || FT_Init_FreeType(&lib) != 0) return {};
+        std::vector<SystemFace> faces, out;
+        std::vector<bool> plain;
+        auto byName = [&] {
+            for (const SystemFace& f : faces)
+                if (normName(f.psName) == q.psKey) out.push_back(f);
+            return !out.empty();
+        };
+        for (const std::string* path : exact) facesIn(lib, *path, faces, &plain);
+        if (!byName()) {
+            for (const std::string* path : named) facesIn(lib, *path, faces, &plain);
+            if (!byName()) {
+                bool classic = true;
+                int styles = 0;  // the styles seen, a bit for each
+                for (size_t i = 0; i < faces.size(); ++i) {
+                    const SystemFace& f = faces[i];
+                    if (normName(f.family) != q.familyKey) continue;
+                    const int style = 1 << (int(f.bold) + 2 * int(f.italic));
+                    classic = classic && plain[i] && !(styles & style);
+                    styles |= style;
+                    if (f.bold == q.bold && f.italic == q.italic) out.push_back(f);
+                }
+                if (!classic || (styles & 3) != 3) out.clear();  // regular and bold both there
+            }
+        }
+        FT_Done_FreeType(lib);
+        if (out.size() != 1) out.clear();
+        return out;
+    }
+
+    std::mutex mu_;
+    bool listed_ = false;
+    std::vector<std::pair<std::string, std::string>> files_;  // (key of the file's name, path)
+    std::map<Key, std::vector<SystemFace>> byFile_;
+
 protected:
     void list(std::vector<SystemFace>& out) override {
         CTFontCollectionRef all = CTFontCollectionCreateFromAvailableFonts(nullptr);

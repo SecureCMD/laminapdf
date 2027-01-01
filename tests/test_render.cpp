@@ -716,6 +716,64 @@ TEST_CASE("render: nonzero and even-odd fill rules") {
     CHECK(near(eo.at(15, 50), 0, 0, 255));
 }
 
+// Text stroked with a pen as wide as its size: the stroke reaches further above the baseline than an em (cap height
+// plus half the width), past the outlines' box.
+static const std::string kWideStrokeFont = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+TEST_CASE("render: wide strokes of text are drawn whole whatever bands and views hold them") {
+    const std::string text = "0 0 1 RG 10 w 0 j 1 Tr BT /F1 10 Tf 8 64.5 Td (HEH) Tj ET";
+    const std::string page = onePage(text, kWideStrokeFont);
+    RenderSetup one;
+    one.width = 300, one.threads = 1, one.bandH = 300;
+    const Rendered whole = render(page, one);
+    CHECK(whole.ok);
+    int ink = 0;
+    for (uint32_t p : whole.px) ink += p != 0xffffffffu;
+    CHECK(ink > 2000);
+    // Bands of a few rows: the strokes' tops lie in bands their outlines' box does not reach.
+    for (int bandH : {1, 3, 5, 16}) {
+        RenderSetup rs = one;
+        rs.bandH = bandH;
+        const Rendered r = render(page, rs);
+        CHECK_MSG(r.px == whole.px, "band height " + std::to_string(bandH));
+    }
+    // A view of the page's top-left corner, zoomed twelve times (x 0 to 8.3, y 91.7 to 100): its bottom edge
+    // crosses the strokes' tops, above their outlines' box (y 91); drawn through the page index and without it.
+    const std::string high = onePage("0 0 1 RG 10 w 0 j 1 Tr BT /F1 10 Tf 1 81 Td (HEH) Tj ET", kWideStrokeFont);
+    RenderSetup zoomed = one;
+    zoomed.width = 100, zoomed.zoom = 12, zoomed.bandH = 0;
+    zoomed.index = false;
+    const Rendered all = render(high, zoomed);
+    zoomed.index = true;
+    const Rendered viaIndex = render(high, zoomed);
+    CHECK(all.ok);
+    int seen = 0;
+    for (uint32_t p : all.px) seen += p != 0xffffffffu;
+    CHECK(seen > 100);  // the strokes' tops are in view
+    CHECK(viaIndex.px == all.px);
+}
+
+TEST_CASE("render: a shape that the wide stroke of text drawn later reaches is not taken for alone") {
+    // An opaque bar just above the strokes' tops, beyond the outlines' box, at sub-pixel steps: at some of them
+    // its bottom edge and the stroke's top share a pixel. The same page inside a clip that is not a rectangle but
+    // holds the whole page, where nothing is known alone, gives the same pixels.
+    for (int step = 0; step <= 40; ++step) {
+        const double y = 75.6 + step * 0.05;
+        char bar[96];
+        std::snprintf(bar, sizeof bar, "0 0 1 rg 5 %.2f 40 6 re f ", y);
+        const std::string content = std::string(bar) + "0 0 1 RG 10 w 0 j 1 Tr BT /F1 10 Tf 8 64.5 Td (HEH) Tj ET ";
+        const std::string page = onePage(content, kWideStrokeFont),
+                          sampled = onePage("q -50 -50 m 150 -50 l 160 150 l -50 150 l h W n " + content + "Q", kWideStrokeFont);
+        RenderSetup rs;
+        rs.width = 300, rs.threads = 1;
+        const Rendered a = render(page, rs), b = render(sampled, rs);
+        CHECK(a.ok);
+        int differ = 0;
+        for (size_t k = 0; k < a.px.size(); ++k) differ += a.px[k] != b.px[k];
+        CHECK_MSG(differ == 0, "bar at step " + std::to_string(step) + ": " + std::to_string(differ) + " pixels differ");
+    }
+}
+
 TEST_CASE("render: a rectangular clip thinner than a pixel across a pixel edge keeps what it holds") {
     // 0.7 units tall, across the edge between rows 48 and 49: the page filled inside it leaves the ink of the
     // rectangle filled alone, and the same rectangle filled inside it shows.

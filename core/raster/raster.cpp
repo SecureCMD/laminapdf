@@ -7601,7 +7601,7 @@ private:
             if (!validBox(d.box(c))) return false;  // anywhere: nothing is known alone
             float pad = 0;
             // The box holds the stroke and its joins already; a stroke thinner than a pixel is drawn a pixel wide.
-            if (c.op == Op::Path && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * (p->cap == 2 ? 1.4143f : 1.f);
+            if ((c.op == Op::Path || c.op == Op::Glyphs) && stroke && p) pad = std::max(p->width * sc, 1.f) * 0.5f * (p->cap == 2 ? 1.4143f : 1.f);
             if (!(pad < 1e6f)) return false;
             DevBox bx = xfBox(M, d.box(c));
             if (!(bx.x0 == bx.x0 && bx.x1 == bx.x1 && bx.y0 == bx.y0 && bx.y1 == bx.y1)) return false;
@@ -8466,7 +8466,7 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
         if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
         if (!validBox(d.box(c))) { ix.always.push_back(i); continue; }
         // Strokes may extend beyond the bbox by half their width.
-        float pad = (c.op == Op::Path && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
+        float pad = ((c.op == Op::Path || c.op == Op::Glyphs) && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
         int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
         int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
         if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
@@ -8737,7 +8737,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             int b0 = 0, b1 = nb - 1;
             if (validBox(d.box(c))) {
                 float pad = 2;
-                if (c.op == Op::Path && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
+                if ((c.op == Op::Path || c.op == Op::Glyphs) && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
                 DevBox bx = xfBox(vp.m, d.box(c));
                 if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
                 if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths

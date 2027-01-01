@@ -5693,6 +5693,36 @@ TEST_CASE("render: an embedded CFF font's built-in Expert encoding") {
     CHECK(near(r.at(45, 50), 0, 0, 0, 3));
 }
 
+TEST_CASE("render: a glyph name holding a '#', escaped in the differences, finds its glyph") {
+    // A CFF font whose only glyph besides .notdef, a square, is named "a#b", with the Standard encoding built in
+    // (code 'a' is "a", which the font lacks). The differences name it with '#' escaped as 7.3.5 requires.
+    auto index = [](const std::vector<std::string>& items) {
+        std::string s{'\0', char(items.size()), '\x01', '\x01'};
+        size_t off = 1;
+        for (const std::string& i : items) s += char(off += i.size());
+        for (const std::string& i : items) s += i;
+        return s;
+    };
+    auto i32 = [](size_t v) { return std::string{'\x1d', '\0', '\0', char(v >> 8), char(v & 0xff)}; };
+    const std::string head("\x01\x00\x04\x01", 4), name = index({"Hash"}), strings = index({"a#b"});
+    const std::string gsubrs(2, '\0'), charset("\x00\x01\x87", 3);  // format 0: glyph 1 is SID 391, "a#b"
+    const std::string charstrings = index({"\x0e", std::string("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13)});
+    const size_t topLen = 5 + 23, charsetAt = head.size() + name.size() + topLen + strings.size() + gsubrs.size();
+    const size_t charstringsAt = charsetAt + charset.size(), privateAt = charstringsAt + charstrings.size();
+    const std::string top = i32(charsetAt) + "\x0f" + i32(charstringsAt) + "\x11" + i32(0) + i32(privateAt) + "\x12";
+    const std::string cff = head + name + index({top}) + strings + gsubrs + charset + charstrings;
+    const std::string pdf = onePage(
+        "BT /F1 50 Tf 20 30 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Hash /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [97 /a#" "23b] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Hash /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 "
+         "/Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", cff)});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
 TEST_CASE("render: a CFF glyph that runs hundreds of thousands of operations is not drawn") {
     // Global subroutines 4 to 1 each call the one below ten times; subroutine 0 pushes and drops a number ten
     // times. The square that calls subroutine 4 runs some two hundred thousand numbers and operators that draw

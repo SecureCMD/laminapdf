@@ -21,6 +21,7 @@
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
 #include "syntax/filters.h"
+#include "syntax/lexer.h"
 
 namespace leyenda {
 
@@ -622,6 +623,23 @@ int FontProgram::unicode(uint32_t code, char32_t* out, int cap) const {
     return 0;
 }
 
+// A glyph name as a font program spells it: an encoding's names keep '#' and irregular bytes as #xx, as name
+// objects are compared (7.3.5).
+static std::string programGlyphName(std::string_view n) {
+    std::string out;
+    out.reserve(n.size());
+    for (size_t i = 0; i < n.size(); ++i) {
+        int hi, lo;
+        if (n[i] == '#' && i + 2 < n.size() && (hi = hexValue(n[i + 1])) >= 0 && (lo = hexValue(n[i + 2])) >= 0) {
+            out.push_back(char(hi << 4 | lo));
+            i += 2;
+        } else {
+            out.push_back(n[i]);
+        }
+    }
+    return out;
+}
+
 uint32_t FontProgram::gidFor(uint32_t code) {
     FT_Face f = FT_Face(face_);
     if (cid_ && substituted_) {  // the substitute is a Unicode TrueType font
@@ -646,7 +664,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         // those bits mark the fallback face's glyphs
         return cid < kFallbackGid ? cid : 0;
     }
-    std::string nm = code < 256 ? names_[code] : std::string();
+    std::string nm = code < 256 ? programGlyphName(names_[code]) : std::string();
     if (substituted_) {  // our substitute is a Unicode TrueType font
         if (nm == ".notdef") {  // the base encoding's glyph for the code (a space mapped to .notdef still spaces)
             nm = baseName(baseEnc_ ? baseEnc_ : 2, code);

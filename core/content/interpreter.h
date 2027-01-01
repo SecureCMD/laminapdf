@@ -19,7 +19,7 @@ enum : uint32_t {
     kStrictTextKnockout = 1,        // TK (9.3.8): the glyphs of one text object do not composite with each other
     kStrictDefaultColorSpaces = 2,  // DefaultGray, DefaultRGB, DefaultCMYK replace the device spaces (8.6.5.6),
                                     // even with InterpOptions::defaultColorSpaces off (they are on by default)
-    kStrictType3RenderModes = 4,    // Type 3 glyphs are painted in every text rendering mode
+    kStrictType3RenderModes = 4,    // no effect: Type 3 glyphs follow mode 3 only (9.3.6); the bit is still accepted
     kStrictDeepNesting = 8,         // forms, Type 3 glyphs and soft masks nest without the depth limit
     kStrictPointBlend = 16,         // nonlinear blend modes over detail finer than a pixel: blended point by point
                                     // (11.3.5) rather than from each pixel's mean colour (RasterOptions::pointGroups)

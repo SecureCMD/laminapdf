@@ -9453,22 +9453,27 @@ TEST_CASE("render: ICC-based default colour spaces resolved by many segments at 
     leyenda::g_parInterpOps = 0;
 }
 
-TEST_CASE("render: strict Type 3 render modes paint Type 3 glyphs in every mode") {
+TEST_CASE("render: Type 3 glyphs follow the invisible text rendering mode only") {
+    // 9.3.6: only mode 3 applies to Type 3 glyphs. In every other mode the glyph is painted as its content
+    // stream says, and the clipping modes do not clip: a square drawn after ET shows. The retired strict bit
+    // changes nothing.
     const std::string glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
-    for (const char* mode : {"3 Tr", "7 Tr"}) {
-        const std::string pdf = type3Page(std::string(mode) + " 0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", glyph);
-        const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictType3RenderModes));
-        CHECK(near(plain.at(30, 70), 255, 255, 255));  // invisible
-        CHECK(near(strict.at(30, 70), 0, 0, 255));      // painted
-        CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictType3RenderModes)).px == plain.px);
+    for (int mode = 0; mode < 8; ++mode) {
+        const std::string pdf = type3Page(std::to_string(mode) + " Tr 1 0 0 rg 2 w BT /F1 40 Tf 10 10 Td (a) Tj ET "
+                                          "0 1 0 rg 60 60 30 30 re f", glyph);
+        const std::string about = std::to_string(mode) + " Tr";
+        const Rendered plain = render(pdf);
+        CHECK_MSG(plain.ok, about);
+        if (mode == 3) CHECK_MSG(near(plain.at(30, 70), 255, 255, 255), about);  // invisible
+        else CHECK_MSG(near(plain.at(30, 70), 255, 0, 0), about);                 // the glyph's own fill
+        CHECK_MSG(near(plain.at(75, 25), 0, 255, 0), about);                       // not clipped
+        CHECK_MSG(render(pdf, strictSetup(kStrictType3RenderModes)).px == plain.px, about);
     }
-    // Other fonts keep mode 3 invisible; mode 0 is drawn alike either way.
+    // Other fonts keep mode 3 invisible.
     const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
-    const std::string hidden = onePage("3 Tr 0 g BT /F1 60 Tf 10 20 Td (H) Tj ET", font);
-    CHECK(darkest(render(hidden, strictSetup(kStrictType3RenderModes))) == 255);
-    const std::string shown = type3Page("0 0 1 rg BT /F1 40 Tf 10 10 Td (a) Tj ET", glyph);
-    CHECK(render(shown).px == render(shown, strictSetup(kStrictType3RenderModes)).px);
+    CHECK(darkest(render(onePage("3 Tr 0 g BT /F1 60 Tf 10 20 Td (H) Tj ET", font))) == 255);
 }
+
 
 TEST_CASE("render: strict deep nesting draws three hundred nested forms whole") {
     for (int n : {300, 1000}) {

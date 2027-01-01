@@ -958,6 +958,7 @@ private:
         bool inText = false;
         // Text render modes 4-7: the outlines of the glyphs shown, in DL space, added to the clip at ET.
         bool clipText = false;
+        bool clipTextLost = false;  // a glyph of it has no outline though its character is not a space
         decltype(verbs) clipTextVerbs;
         decltype(pts) clipTextPts;
         Mat tm, tlm;
@@ -1273,8 +1274,12 @@ private:
 
     static constexpr size_t kMaxClipTextPts = size_t(1) << 24;
     // ET after text shown in a clipping render mode: the glyphs' outlines, unioned (nonzero), intersect the
-    // clip (9.3.6). Text in such a mode that showed no glyph clips everything away.
+    // clip (9.3.6). Text in such a mode that showed no glyph, or only spaces, does not clip; letters whose outlines
+    // are missing clip everything away.
     void clipToText(Ctx& c) {
+        c.clipText = false;
+        const bool lost = std::exchange(c.clipTextLost, false);
+        if (c.clipTextVerbs.empty() && !lost) return;
         auto verbs = std::move(c.verbs);  // no path is under construction in a text object, but keep whatever is there
         auto pts = std::move(c.pts);
         auto wide = std::move(c.wide);
@@ -1293,7 +1298,6 @@ private:
         c.wide = std::move(wide);
         c.clipTextVerbs.clear();
         c.clipTextPts.clear();
-        c.clipText = false;
     }
 
     void popClips(Ctx& c, int toDepth) {
@@ -2534,6 +2538,14 @@ private:
                                              : uint16_t(code));
             if (clipMode && prog) {  // the outline as placed: the run's matrix, then the glyph's origin
                 const GlyphOutline& o = prog->outline(dl.glyphs.back());
+                if (o.verbs.empty() && !c.clipTextLost) {
+                    char32_t u[8];
+                    const int nu = prog->unicode(code, u, 8);
+                    bool blank = nu > 0 || code == 32;
+                    for (int j = 0; j < nu; ++j)
+                        blank = blank && (u[j] == 0x20 || u[j] == 0xa0 || (u[j] >= 0x2000 && u[j] <= 0x200b) || u[j] == 0x3000);
+                    c.clipTextLost = !blank;
+                }
                 if (c.clipTextPts.size() + o.pts.size() <= kMaxClipTextPts) {
                     c.clipTextVerbs.insert(c.clipTextVerbs.end(), o.verbs.begin(), o.verbs.end());
                     for (size_t j = 0; j + 1 < o.pts.size(); j += 2) {
@@ -5046,7 +5058,7 @@ private:
             case K("BT"):
                 c.inText = true;
                 c.tm = c.tlm = Mat();
-                c.clipText = false;
+                c.clipText = c.clipTextLost = false;
                 c.clipTextVerbs.clear();
                 c.clipTextPts.clear();
                 break;

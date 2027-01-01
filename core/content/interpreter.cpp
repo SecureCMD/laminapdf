@@ -2516,6 +2516,8 @@ private:
         // Outlines lie within [-reach, reach]^2 em of their origin: their image under run within reach times the
         // sums of its rows' magnitudes (a rotated glyph's corner reaches further than an em from its origin).
         sz = std::max(sz, reach * float(std::max(std::fabs(run.a) + std::fabs(run.c), std::fabs(run.b) + std::fabs(run.d))));
+        // A stroked run reaches half its line width past its outlines, further at its joins (as a path's box does).
+        if (fl & kStroke) sz += std::max(p.width, 0.f) * 0.5f * strokeReach(p);
         dl.setBox(cmd, x0 - sz, y0 - sz, x1 + sz, y1 + sz);
         dl.cmds.push_back(cmd);
         out_.st.glyphs += n;

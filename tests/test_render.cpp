@@ -3635,6 +3635,72 @@ TEST_CASE("render: forms and pattern cells with points very far away draw as cut
     }
 }
 
+namespace {
+
+// A page of many small fills, on and past its edges, a few large ones, strokes and nested clips.
+std::string scattered() {
+    std::string c;
+    uint32_t seed = 7;
+    auto next = [&seed](int n) { seed = seed * 1103515245u + 12345u; return int((seed >> 16) % uint32_t(n)); };
+    for (int i = 0; i < 900; ++i) {
+        const std::string at = std::to_string(next(1200) / 10.0 - 10) + " " + std::to_string(next(1200) / 10.0 - 10) + " ";
+        c += "0." + std::to_string(next(10)) + " 0." + std::to_string(next(10)) + " 0.5 rg ";
+        if (i % 90 == 50) c += "q " + at + "40 30 re W n ";
+        if (i % 90 == 80) c += "Q ";
+        if (i % 7 == 3) c += std::to_string(next(4)) + " w " + at + "m " + std::to_string(next(100)) + " 50 l S ";
+        else if (i % 101 == 5) c += at + "70 60 re f ";
+        else c += at + std::to_string(next(90) / 10.0) + " " + std::to_string(next(90) / 10.0) + " re f ";
+    }
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("render: the page index lists in each cell the commands that touch it, in order") {
+    const Rendered r = render(onePage(scattered()), RenderSetup{});
+    CHECK(r.ok);
+    PageIndex ix;
+    buildIndex(r.pd, ix);
+    const DL& d = r.pd.dls[0];
+    auto cell = [&ix](double v) { return std::clamp(int(std::floor(v)), 0, ix.g - 1); };
+    CHECK_EQ(ix.from.size(), size_t(ix.g) * size_t(ix.g) + 1);
+    CHECK(ix.from.front() == 0 && ix.from.back() == ix.items.size());
+    size_t listed = 0;
+    int bad = 0;
+    for (int y = 0; y < ix.g; ++y)
+        for (int x = 0; x < ix.g; ++x) {
+            std::vector<uint32_t> want;  // fills, found by looking at every command (a stroke also takes its width)
+            for (uint32_t i = 0; i < d.cmds.size(); ++i) {
+                const Cmd& c = d.cmds[i];
+                if (c.op != Op::Path || (c.flags & kStroke) || !(d.box(c)[0] <= d.box(c)[2])) continue;
+                const int x0 = cell((d.box(c)[0] - ix.x0) / ix.cw), x1 = cell((d.box(c)[2] - ix.x0) / ix.cw);
+                const int y0 = cell((d.box(c)[1] - ix.y0) / ix.ch), y1 = cell((d.box(c)[3] - ix.y0) / ix.ch);
+                if ((x1 - x0 + 1) * (y1 - y0 + 1) * 4 > ix.g * ix.g) continue;  // in 'always'
+                if (x0 <= x && x <= x1 && y0 <= y && y <= y1) want.push_back(i);
+            }
+            const size_t k = size_t(y) * size_t(ix.g) + size_t(x);
+            std::vector<uint32_t> got;
+            for (size_t j = ix.from[k]; j < ix.from[k + 1]; ++j) {
+                bad += j > ix.from[k] && ix.items[j] <= ix.items[j - 1];
+                if (!(d.cmds[ix.items[j]].flags & kStroke)) got.push_back(ix.items[j]);
+            }
+            bad += got != want;
+            listed += got.size();
+        }
+    CHECK(bad == 0);
+    CHECK(listed > 2000);
+    CHECK(!ix.always.empty());
+    for (double zoom : {2.0, 3.0, 7.0}) {  // part of the page: the same pixels through the index or not
+        RenderSetup on, off;
+        on.width = off.width = 200;
+        on.zoom = off.zoom = zoom;
+        off.index = false;
+        const Rendered a = render(onePage(scattered()), on), b = render(onePage(scattered()), off);
+        CHECK(a.ok && b.ok);
+        CHECK(a.px == b.px);
+    }
+}
+
 TEST_CASE("render: images are cached at the needed level, evicted by budget and decoded again on zoom") {
     // 400 x 400 RGB with a fine checker (2-sample squares), Flate: drawn at 100 px it needs a quarter of it.
     std::string raw;

@@ -117,7 +117,9 @@ struct RasterStats {
 struct PageIndex {
     int g = 64;
     double x0 = 0, y0 = 0, cw = 1, ch = 1;
-    std::vector<std::vector<uint32_t>> cells;
+    // The commands touching each cell, in order: those of cell k are items[from[k]] .. items[from[k + 1] - 1].
+    std::vector<size_t> from;
+    std::vector<uint32_t> items;
     std::vector<uint32_t> always;   // commands without a usable bbox
     std::vector<uint32_t> clips;    // ClipPush/ClipPop, in order
     std::vector<uint32_t> popOf;    // for each command: matching ClipPop index if it is a ClipPush

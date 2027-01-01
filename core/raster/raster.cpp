@@ -8451,10 +8451,12 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
     ix.x0 = pd.box[0]; ix.y0 = pd.box[1];
     ix.cw = std::max(1e-6, (pd.box[2] - pd.box[0]) / ix.g);
     ix.ch = std::max(1e-6, (pd.box[3] - pd.box[1]) / ix.g);
-    ix.cells.assign(size_t(ix.g) * ix.g, {});
+    ix.from.assign(size_t(ix.g) * ix.g + 1, 0);
     ix.always.clear(); ix.clips.clear();
     ix.popOf.assign(d.cmds.size(), 0);
     std::vector<uint32_t> open;
+    struct Span { uint32_t cmd; uint16_t x0, x1, y0, y1; };  // the cells a command touches
+    std::vector<Span> spans;
     for (uint32_t i = 0; i < d.cmds.size(); ++i) {
         const Cmd& c = d.cmds[i];
         if (c.op == Op::ClipPush) { ix.clips.push_back(i); open.push_back(i); continue; }
@@ -8473,9 +8475,18 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
             ix.always.push_back(i);
             continue;
         }
+        spans.push_back({i, uint16_t(cx0), uint16_t(cx1), uint16_t(cy0), uint16_t(cy1)});
         for (int y = cy0; y <= cy1; ++y)
-            for (int x = cx0; x <= cx1; ++x) ix.cells[size_t(y) * ix.g + x].push_back(i);
+            for (int x = cx0; x <= cx1; ++x) ++ix.from[size_t(y) * ix.g + x];
     }
+    // Counted, then placed: each count becomes where its cell ends, and filling from the last command back leaves it
+    // where the cell starts.
+    size_t total = 0;
+    for (size_t& n : ix.from) n = total += n;
+    ix.items.resize(total);
+    for (size_t k = spans.size(); k-- > 0;)
+        for (int y = spans[k].y0; y <= spans[k].y1; ++y)
+            for (int x = spans[k].x0; x <= spans[k].x1; ++x) ix.items[--ix.from[size_t(y) * ix.g + x]] = spans[k].cmd;
     for (uint32_t o : open) ix.popOf[o] = uint32_t(d.cmds.size());  // unbalanced: runs to the end
 }
 
@@ -8497,8 +8508,8 @@ static bool queryIndex(const PageDL& pd, const PageIndex& ix, const Viewport& vp
     out.clear();
     for (int y = cy0; y <= cy1; ++y)
         for (int x = cx0; x <= cx1; ++x) {
-            const auto& cell = ix.cells[size_t(y) * ix.g + x];
-            out.insert(out.end(), cell.begin(), cell.end());
+            const size_t k = size_t(y) * ix.g + x;
+            out.insert(out.end(), ix.items.begin() + ptrdiff_t(ix.from[k]), ix.items.begin() + ptrdiff_t(ix.from[k + 1]));
         }
     out.insert(out.end(), ix.always.begin(), ix.always.end());
     out.insert(out.end(), ix.clips.begin(), ix.clips.end());

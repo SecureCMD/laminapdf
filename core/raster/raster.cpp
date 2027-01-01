@@ -5493,7 +5493,7 @@ private:
     // made: it stays within the budget.
     void planInstanceTiles(const Mat& M, InstancePlan& plan) {
         if (pd_.dls.empty()) return;
-        std::unordered_set<uint64_t> met, direct;  // forms and scales met; and walked into, drawn directly
+        std::unordered_set<uint64_t> met, direct;  // forms and scales met; copies walked into, drawn directly
         size_t bytes = 0;
         int visits = 0;
         std::function<void(uint32_t, const Mat&, double, int)> walk = [&](uint32_t dl, const Mat& Mx, double f, int depth) {
@@ -5523,12 +5523,25 @@ private:
                         continue;
                     }
                 }
-                if (direct.insert(key).second) walk(c.b, M2, f, depth + 1);
+                // A copy drawn directly is walked once per placement that differs in more than its offset: copies of
+                // one form and scale bin placed a little larger or turned hold their own copies at other bins.
+                if (direct.insert(placementKey(c.b, M2, f)).second) walk(c.b, M2, f, depth + 1);
             }
         };
         walk(0, M, 1, 0);
     }
     static constexpr int kPlanVisits = 1 << 20;  // forms looked at by planInstanceTiles at most
+    // A form placed by M in a band of f px per device px, but for where: what decides the copies it holds.
+    static uint64_t placementKey(uint32_t dl, const Mat& M, double f) {
+        uint64_t h = 1469598103934665603ull ^ dl;
+        for (double v : {double(M.a), double(M.b), double(M.c), double(M.d), f}) {
+            uint64_t bits;
+            std::memcpy(&bits, &v, sizeof bits);
+            h = (h ^ bits) * 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
 
     bool tinyInstance(uint32_t dl, const Mat& M2, const GroupInfo* gi) {
         Band& owner = cacheOwner();

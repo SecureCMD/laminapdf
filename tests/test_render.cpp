@@ -1212,6 +1212,28 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     }
 }
 
+TEST_CASE("render: small forms held by copies of a larger one placed a little larger all get their tiles") {
+    // A form of 60 small copies of a three-square form, too large for a tile itself, placed twice: at scale 1, and 3 % larger. The
+    // two placements fall in one scale bin, but the small copies in them in two: each gets its tile, drawn once,
+    // as when either placement is drawn alone; missed, the second's 60 copies would draw their squares one by one.
+    const std::string leaf = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+                                       "0 0 1 rg 0 0 40 40 re f 1 0 0 rg 60 0 40 40 re f 0 1 0 rg 0 60 100 40 re f");
+    std::string held;
+    for (int i = 0; i < 60; ++i)
+        held += "q 0.0296 0 0 0.0296 " + std::to_string(i % 10 * 9) + " " + std::to_string(i / 10 * 8) + " cm /L Do Q ";
+    const std::string mid = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Resources << /XObject << /L 6 0 R >> >>", held);
+    const auto page = [&](const std::string& content) {
+        RenderSetup rs;
+        rs.threads = 1;
+        return render(onePage(content, "/XObject << /M 5 0 R >>", "", {mid, leaf}), rs);
+    };
+    const Rendered a = page("q 1 0 0 1 2 2 cm /M Do Q"), b = page("q 1.03 0 0 1.03 2 50 cm /M Do Q"),
+                   ab = page("q 1 0 0 1 2 2 cm /M Do Q q 1.03 0 0 1.03 2 50 cm /M Do Q");
+    CHECK((a.ok && b.ok && ab.ok));
+    CHECK(a.st.pathsDrawn < 60 * 3);  // the copies come from a tile
+    CHECK(ab.st.pathsDrawn <= a.st.pathsDrawn + b.st.pathsDrawn);
+}
+
 TEST_CASE("render: small forms past the budget of their tiles are drawn the same by any threads and bands") {
     // 40 forms, each a triangle and a thin line of its own colours, 7 units (42 px) across and each placed twice:
     // every one would be drawn once into a tile of 256 px a side (about 480 KB with its reductions), 19 MB in

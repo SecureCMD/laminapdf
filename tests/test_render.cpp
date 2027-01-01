@@ -343,6 +343,34 @@ TEST_CASE("render: a form drawn again just as before is drawn once, not under a 
     CHECK(R(mTwice.at(50, 50)) + 20 < R(mOnce.at(50, 50)));
 }
 
+TEST_CASE("render: a form drawn again under another dash or line cap draws with the state it inherits") {
+    // A line across the page; drawn first solid, 30 units lower, and then with a dash of 10 on, 10 off.
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 50 m 100 50 l S");
+    const std::string res = "/XObject << /F 5 0 R >>";
+    Rendered r = render(onePage("20 w 1 0 0 RG q 1 0 0 1 0 -30 cm /F Do Q [10 10] 0 d /F Do", res, "", {form}));
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 80), 255, 0, 0, 2));    // the first, solid, in the gap of the dash
+    CHECK(near(r.at(5, 50), 255, 0, 0, 2));     // the second, in a dash
+    CHECK(near(r.at(15, 50), 255, 255, 255, 2));  // and in its gap
+    // The same line from x = 20 to 80: with a square cap the second reaches 10 units further.
+    const std::string shortLine = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "20 50 m 80 50 l S");
+    Rendered c = render(onePage("20 w 0 0 1 RG q 1 0 0 1 0 -30 cm /F Do Q 2 J /F Do", res, "", {shortLine}));
+    CHECK(c.ok);
+    CHECK(near(c.at(15, 80), 255, 255, 255, 2));  // butt cap: nothing before x = 20
+    CHECK(near(c.at(15, 50), 0, 0, 255, 2));      // square cap: up to x = 10
+    // A form that shows text with the font it inherits, drawn again after another font size.
+    const std::string font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    const std::string text = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "BT 10 60 Td (I) Tj ET");
+    Rendered t = render(onePage("0 g BT /H 10 Tf ET /F Do BT /H 60 Tf ET q 1 0 0 1 40 -60 cm /F Do Q",
+                                res + " /Font << /H 6 0 R >>", "", {text, font}));
+    CHECK(t.ok);
+    int small = 0, large = 0;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) (x < 40 ? small : large) += R(t.at(x, y)) < 128;
+    CHECK(large > 4 * small);  // the second I, six times the size
+    CHECK(small > 0);
+}
+
 // Forms in `levels` levels, each drawing the next ten times (`draws`), down to `leaf`; every form carries `group`.
 std::string tenTimes(int levels, const std::string& group, const std::string& leaf,
                      const std::string& draws = "/A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do /A Do",

@@ -140,39 +140,35 @@ void facesIn(FT_Library lib, const std::string& path, std::vector<SystemFace>& o
     }
 }
 
+// Every face in a folder's font files.
+void listFolder(const std::string& dir, std::vector<SystemFace>& out) {
+    FT_Library lib = nullptr;
+    if (FT_Init_FreeType(&lib) != 0) return;
+    std::vector<std::string> files;
+    fontFilesIn(dir, files);
+    std::sort(files.begin(), files.end());  // the same order on every run
+    for (const std::string& path : files) facesIn(lib, path, out);
+    FT_Done_FreeType(lib);
+}
+
 class FolderSource : public ListedSource {
 public:
     explicit FolderSource(std::string dir) : dir_(std::move(dir)) {}
 
 protected:
-    void list(std::vector<SystemFace>& out) override {
-        FT_Library lib = nullptr;
-        if (FT_Init_FreeType(&lib) != 0) return;
-        std::vector<std::string> files;
-        fontFilesIn(dir_, files);
-        std::sort(files.begin(), files.end());  // the same order on every run
-        for (const std::string& path : files) facesIn(lib, path, out);
-        FT_Done_FreeType(lib);
-    }
+    void list(std::vector<SystemFace>& out) override { listFolder(dir_, out); }
 
 private:
     std::string dir_;
 };
 
-#if defined(__APPLE__)
-std::string utf8(CFStringRef s) {
-    if (!s) return {};
-    const CFIndex n = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
-    std::string out(size_t(n), '\0');
-    if (!CFStringGetCString(s, out.data(), n, kCFStringEncodingUTF8)) return {};
-    out.resize(std::char_traits<char>::length(out.c_str()));
-    return out;
-}
-
-// Asking CoreText for anything about fonts costs a process tens of milliseconds the first time. Most fonts are in a
-// file named after their family, so those files are tried first, and CoreText only when they do not settle it.
-class CoreTextSource : public ListedSource {
+#if defined(__APPLE__) || defined(__ANDROID__)
+// Listing every installed font costs a process tens of milliseconds. Most fonts are in a file named after their family,
+// so those files are tried first, and the list only when they do not settle it.
+class NamedFileSource : public ListedSource {
 public:
+    explicit NamedFileSource(std::vector<std::string> folders) : folders_(std::move(folders)) {}
+
     std::vector<SystemFace> candidates(const FontQuery& q) override {
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -192,15 +188,13 @@ private:
 
     // The one face that answers the query among the files named after its family; none when there is no such face,
     // more than one, or a family of other styles than regular, bold and italic (the files' marks do not tell its
-    // faces apart as CoreText does).
+    // faces apart as the system does).
     std::vector<SystemFace> fromFiles(const FontQuery& q) {
         if (q.familyKey.size() < 3) return {};
         if (!listed_) {
             listed_ = true;
             std::vector<std::string> files;
-            if (const char* home = std::getenv("HOME")) fontFilesIn(std::string(home) + "/Library/Fonts", files);
-            for (const char* dir : {"/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental"})
-                fontFilesIn(dir, files);
+            for (const std::string& dir : folders_) fontFilesIn(dir, files);
             for (std::string& f : files) {
                 const size_t slash = f.rfind('/') + 1;
                 std::string key = normName(f.substr(slash, f.rfind('.') - slash));
@@ -243,10 +237,35 @@ private:
         return out;
     }
 
+    const std::vector<std::string> folders_;
     std::mutex mu_;
     bool listed_ = false;
     std::vector<std::pair<std::string, std::string>> files_;  // (key of the file's name, path)
     std::map<Key, std::vector<SystemFace>> byFile_;
+};
+
+#endif
+
+#if defined(__APPLE__)
+std::string utf8(CFStringRef s) {
+    if (!s) return {};
+    const CFIndex n = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+    std::string out(size_t(n), '\0');
+    if (!CFStringGetCString(s, out.data(), n, kCFStringEncodingUTF8)) return {};
+    out.resize(std::char_traits<char>::length(out.c_str()));
+    return out;
+}
+
+class CoreTextSource : public NamedFileSource {
+public:
+    CoreTextSource() : NamedFileSource(folders()) {}
+
+private:
+    static std::vector<std::string> folders() {
+        std::vector<std::string> out = {"/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental"};
+        if (const char* home = std::getenv("HOME")) out.push_back(std::string(home) + "/Library/Fonts");
+        return out;
+    }
 
 protected:
     void list(std::vector<SystemFace>& out) override {
@@ -318,55 +337,115 @@ std::string firstString(IDWriteLocalizedStrings* s) {
     return utf8(w.data(), n);
 }
 
-class DirectWriteSource : public ListedSource {
-protected:
-    void list(std::vector<SystemFace>& out) override {
-        Com<IDWriteFactory> factory;
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(&factory))))
-            return;
-        Com<IDWriteFontCollection> fonts;
-        if (FAILED(factory->GetSystemFontCollection(&fonts, FALSE))) return;
-        for (UINT32 i = 0, nf = fonts->GetFontFamilyCount(); i < nf; ++i) {
-            Com<IDWriteFontFamily> fam;
-            if (FAILED(fonts->GetFontFamily(i, &fam))) continue;
-            Com<IDWriteLocalizedStrings> famNames;
-            const std::string family = SUCCEEDED(fam->GetFamilyNames(&famNames)) ? firstString(famNames.p) : std::string();
-            for (UINT32 j = 0, n = fam->GetFontCount(); j < n; ++j) {
-                Com<IDWriteFont> font;
-                if (FAILED(fam->GetFont(j, &font)) || font->GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE) continue;
-                SystemFace f;
-                f.family = family;
-                f.bold = font->GetWeight() >= DWRITE_FONT_WEIGHT_SEMI_BOLD;
-                f.italic = font->GetStyle() != DWRITE_FONT_STYLE_NORMAL;
-                Com<IDWriteLocalizedStrings> ps;
-                BOOL has = FALSE;
-                if (SUCCEEDED(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME, &ps, &has)) && has)
-                    f.psName = firstString(ps.p);
-                Com<IDWriteFontFace> face;
-                UINT32 files = 1;
-                Com<IDWriteFontFile> file;
-                if (FAILED(font->CreateFontFace(&face)) || FAILED(face->GetFiles(&files, &file)) || !file) continue;
-                const void* key = nullptr;
-                UINT32 keySize = 0;
-                Com<IDWriteFontFileLoader> loader;
-                Com<IDWriteLocalFontFileLoader> local;
-                if (FAILED(file->GetReferenceKey(&key, &keySize)) || FAILED(file->GetLoader(&loader)) ||
-                    FAILED(loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader), reinterpret_cast<void**>(&local))))
-                    continue;  // not a file on this machine
-                UINT32 len = 0;
-                if (FAILED(local->GetFilePathLengthFromKey(key, keySize, &len))) continue;
-                std::wstring path(size_t(len) + 1, L'\0');
-                if (FAILED(local->GetFilePathFromKey(key, keySize, path.data(), len + 1))) continue;
-                f.path = utf8(path.data(), len);
-                // FreeType opens files by narrow name: only paths it can read that way.
-                const bool ascii = std::all_of(f.path.begin(), f.path.end(), [](char c) { return (unsigned char)c < 0x80; });
-                if (ascii && !f.psName.empty()) out.push_back(std::move(f));
+// The families are listed by name once. A query opens those its name could belong to, and the others only when none of
+// them has the face: opening every face takes far longer than reading the names.
+class DirectWriteSource : public SystemFontSource {
+public:
+    std::vector<SystemFace> candidates(const FontQuery& q) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!listed_) {
+            listed_ = true;
+            list();
+        }
+        std::vector<SystemFace> out;
+        for (const bool rest : {false, true}) {
+            for (Family& f : families_) {
+                const bool near = !f.key.empty() && ((!q.psKey.empty() && q.psKey.compare(0, f.key.size(), f.key) == 0) ||
+                                                     (!q.familyKey.empty() && f.key == q.familyKey));
+                if (near == rest) continue;
+                if (!f.opened) {
+                    f.opened = true;
+                    open(f);
+                }
+                for (const SystemFace& face : f.faces)
+                    if ((!q.psKey.empty() && normName(face.psName) == q.psKey) ||
+                        (!q.familyKey.empty() && normName(face.family) == q.familyKey))
+                        out.push_back(face);
             }
+            if (pickFace(out, q)) break;
+        }
+        return out;
+    }
+
+private:
+    struct Family {
+        UINT32 index = 0;
+        std::string name, key;
+        bool opened = false;
+        std::vector<SystemFace> faces;
+    };
+
+    void list() {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(&factory_))))
+            return;
+        if (FAILED(factory_->GetSystemFontCollection(&fonts_, FALSE))) return;
+        for (UINT32 i = 0, nf = fonts_->GetFontFamilyCount(); i < nf; ++i) {
+            Com<IDWriteFontFamily> fam;
+            if (FAILED(fonts_->GetFontFamily(i, &fam))) continue;
+            Com<IDWriteLocalizedStrings> names;
+            Family f;
+            f.index = i;
+            f.name = SUCCEEDED(fam->GetFamilyNames(&names)) ? firstString(names.p) : std::string();
+            f.key = normName(f.name);
+            families_.push_back(std::move(f));
         }
     }
+
+    void open(Family& family) {
+        Com<IDWriteFontFamily> fam;
+        if (FAILED(fonts_->GetFontFamily(family.index, &fam))) return;
+        for (UINT32 j = 0, n = fam->GetFontCount(); j < n; ++j) {
+            Com<IDWriteFont> font;
+            if (FAILED(fam->GetFont(j, &font)) || font->GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE) continue;
+            SystemFace f;
+            f.family = family.name;
+            f.bold = font->GetWeight() >= DWRITE_FONT_WEIGHT_SEMI_BOLD;
+            f.italic = font->GetStyle() != DWRITE_FONT_STYLE_NORMAL;
+            Com<IDWriteLocalizedStrings> ps;
+            BOOL has = FALSE;
+            if (SUCCEEDED(font->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME, &ps, &has)) && has)
+                f.psName = firstString(ps.p);
+            Com<IDWriteFontFace> face;
+            UINT32 files = 1;
+            Com<IDWriteFontFile> file;
+            if (FAILED(font->CreateFontFace(&face)) || FAILED(face->GetFiles(&files, &file)) || !file) continue;
+            const void* key = nullptr;
+            UINT32 keySize = 0;
+            Com<IDWriteFontFileLoader> loader;
+            Com<IDWriteLocalFontFileLoader> local;
+            if (FAILED(file->GetReferenceKey(&key, &keySize)) || FAILED(file->GetLoader(&loader)) ||
+                FAILED(loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader), reinterpret_cast<void**>(&local))))
+                continue;  // not a file on this machine
+            UINT32 len = 0;
+            if (FAILED(local->GetFilePathLengthFromKey(key, keySize, &len))) continue;
+            std::wstring path(size_t(len) + 1, L'\0');
+            if (FAILED(local->GetFilePathFromKey(key, keySize, path.data(), len + 1))) continue;
+            f.path = utf8(path.data(), len);
+            // FreeType opens files by narrow name: only paths it can read that way.
+            const bool ascii = std::all_of(f.path.begin(), f.path.end(), [](char c) { return (unsigned char)c < 0x80; });
+            if (ascii && !f.psName.empty()) family.faces.push_back(std::move(f));
+        }
+    }
+
+    std::mutex mu_;
+    bool listed_ = false;
+    Com<IDWriteFactory> factory_;
+    Com<IDWriteFontCollection> fonts_;
+    std::vector<Family> families_;
 };
-#elif !defined(__ANDROID__)
+#elif defined(__ANDROID__)
+class AndroidSource : public NamedFileSource {
+public:
+    AndroidSource() : NamedFileSource({kDir}) {}
+
+protected:
+    void list(std::vector<SystemFace>& out) override { listFolder(kDir, out); }
+
+private:
+    static constexpr const char* kDir = "/system/fonts";
+};
+#else
 // fontconfig, loaded when the program runs: a system without it has no installed fonts to offer.
 class FontconfigSource : public ListedSource {
 protected:
@@ -432,7 +511,7 @@ std::shared_ptr<SystemFontSource> platformFontSource() {
 #elif defined(_WIN32)
     static const std::shared_ptr<SystemFontSource> s = std::make_shared<DirectWriteSource>();
 #elif defined(__ANDROID__)
-    static const std::shared_ptr<SystemFontSource> s = folderFontSource("/system/fonts");
+    static const std::shared_ptr<SystemFontSource> s = std::make_shared<AndroidSource>();
 #else
     static const std::shared_ptr<SystemFontSource> s = std::make_shared<FontconfigSource>();
 #endif

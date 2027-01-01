@@ -28,6 +28,7 @@
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
 #include "cpu/thread_limit.h"
+#include "cpu/whole.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
 #include "raster/rkernels.h"
@@ -70,12 +71,9 @@ namespace leyenda {
 
 namespace {
 
-// Device-space float to int, saturating (NaN maps to INT_MIN): coordinates of hostile content can be huge.
-inline int satInt(double v) {
-    return v < 2147483647.0 ? (v > -2147483648.0 ? int(v) : INT_MIN) : INT_MAX;
-}
-inline int ifloor(double v) { return satInt(std::floor(v)); }
-inline int iceil(double v) { return satInt(std::ceil(v)); }
+// Device-space float to int, saturating: coordinates of hostile content can be huge.
+inline int ifloor(double v) { return floorIntSat(v); }
+inline int iceil(double v) { return ceilIntSat(v); }
 
 struct Pt {
     float x, y;
@@ -4042,8 +4040,8 @@ private:
     static LEYENDA_ALWAYS_INLINE void pieceInto(T* row, int off, float lo, float hi, float x, float xn, float d,
                                                 int& a, int& b) {
         float xa = std::clamp(std::min(x, xn), lo, hi), xb = std::clamp(std::max(x, xn), lo, hi);
-        float xaf = std::floor(xa), xbc = std::ceil(xb);
-        int xai = int(xaf), xbi = int(xbc);
+        const int xai = floorInt(xa), xbi = ceilInt(xb);
+        const float xaf = float(xai), xbc = float(xbi);
         row -= off;
         if (xbi <= xai + 1) {
             float xmf = std::clamp(0.5f * (x + xn) - xaf, 0.f, 1.f);
@@ -6883,7 +6881,7 @@ private:
                         if (!op.mk.empty()) {
                             const uint64_t m = op.mk[size_t(iy) * N + ix];
                             // the samples, where they match the texel's coverage (the paint's opacity taken out)
-                            if (m && std::fabs(float(std::popcount(m)) / 64.f - a / op.alpha) <= 0.25f) {
+                            if (m && std::fabs(float(bitsSet(m)) / 64.f - a / op.alpha) <= 0.25f) {
                                 const int sx = std::clamp(int((t.x - float(ix)) * 8.f), 0, 7), sy = std::clamp(int((t.y - float(iy)) * 8.f), 0, 7);
                                 if (!((m >> (8 * sy + sx)) & 1)) continue;
                                 a = op.alpha;
@@ -8057,8 +8055,8 @@ private:
         const float pf = float(pv) * (1.f / 255.f);
         float v = std::min(1.f, cv) * pf;
         if (o && p)  // the smaller area, by the share of its samples inside the other
-            v = std::min(std::min(1.f, cv), pf) * float(std::popcount(o & p)) /
-                float(std::min(std::popcount(o), std::popcount(p)));
+            v = std::min(std::min(1.f, cv), pf) * float(bitsSet(o & p)) /
+                float(std::min(bitsSet(o), bitsSet(p)));
         return uint8_t(v * 255.f + 0.5f);
     }
     // The samples of a shape on a pixel by its coverage: all of them where it is whole, none known (0) where
@@ -8066,7 +8064,7 @@ private:
     static uint64_t ownSamples(const uint64_t* mask, float cv) {
         if (cv >= 1.f - kMinCov) return ~0ull;
         if (!mask) return 0;
-        const int n = std::popcount(*mask);
+        const int n = bitsSet(*mask);
         return n == 0 || std::fabs(float(n) / 64.f - cv) > 0.25f ? 0 : *mask;
     }
     bool wideOp_ = false;  // the shape being composited is drawn wider than it is: no usable samples
@@ -8141,14 +8139,14 @@ private:
                     const bool edge = std::any_of(cs + 1, cs + 64, [&](uint32_t v) { return v != cs[0]; });
                     if (edge) {
                         const size_t k = size_t(r) * size_t(W_) + size_t(x);
-                        const float mv = mb->px[k] / 255.f, all = float(std::popcount(mb->smp[k]));
+                        const float mv = mb->px[k] / 255.f, all = float(bitsSet(mb->smp[k]));
                         for (uint64_t left = mb->smp[k]; left;) {  // the samples of each colour together
                             const uint32_t col = cs[std::countr_zero(left)];
                             uint64_t g = 0;
                             for (uint64_t t = left; t; t &= t - 1)
                                 if (cs[std::countr_zero(t)] == col) g |= 1ull << std::countr_zero(t);
                             left &= ~g;
-                            if (col >> 24) sharedPut(r, x, mv * float(std::popcount(g)) / all, &g, col, 1.f);
+                            if (col >> 24) sharedPut(r, x, mv * float(bitsSet(g)) / all, &g, col, 1.f);
                         }
                         continue;
                     }
@@ -8213,18 +8211,20 @@ private:
     // column at or right of it.
     void sampleEdge(float x0, float y0, float x1, float y1, float ys, float ye, int dir) {
         const float dxdy = (x1 - x0) / (y1 - y0);
-        const int k0 = int(std::ceil(ys * 8.f - 0.5f)), k1 = int(std::ceil(ye * 8.f - 0.5f));
+        const int k0 = ceilInt(ys * 8.f - 0.5f), k1 = ceilInt(ye * 8.f - 0.5f);
         const int16_t d = dir > 0 ? 1 : -1;
-        const float colMax = float(W_ * 8);
+        const int cols = W_ * 8;
+        const float colMax = float(cols);
         int lastRow = INT_MIN, rmn = INT_MAX, rmx = INT_MIN;
         int32_t* crow = nullptr;
         uint64_t* brow = nullptr;
         for (int k = std::max(k0, Y0_ * 8); k < std::min(k1, Y1_ * 8); ++k) {
             const float sy = (float(k) + 0.5f) * 0.125f;
             const float xx = x0 + (sy - y0) * dxdy;
-            const float cf = std::ceil(xx * 8.f - 0.5f);
-            if (!(cf < colMax)) continue;  // right of every sample
-            const int col = cf < 0 ? 0 : int(cf);
+            const float at = xx * 8.f - 0.5f;  // in sample columns; the first at or right of it takes the delta
+            if (!(at < colMax)) continue;
+            const int col = at <= 0 ? 0 : ceilInt(at);
+            if (col >= cols) continue;  // right of every sample
             const int rr = (k >> 3) - Y0_;
             if (rr != lastRow) {
                 lastRow = rr;
@@ -8358,7 +8358,7 @@ private:
         uint64_t m = mask ? *mask : 0;
         bool known = mask != nullptr;
         if (known && !full) {  // a mask far from the exact area is no shape to go by
-            const int nm = std::popcount(m);
+            const int nm = bitsSet(m);
             if (nm == 0 || std::fabs(float(nm) / 64.f - std::min(1.f, cv)) > 0.25f) known = false;
             else if (gi < 0) {  // the first shape on the pixel: what the general way below gives, more directly
                 const float c = std::min(1.f, cv);
@@ -8419,8 +8419,8 @@ private:
         // capped by each region's area.
         float tot = 0;
         for (int i = 0; i < n; ++i) {
-            const int gc = std::popcount(G.g[i].m);
-            if (gc) tot += G.g[i].a * float(std::popcount(G.g[i].m & m)) / float(gc);
+            const int gc = bitsSet(G.g[i].m);
+            if (gc) tot += G.g[i].a * float(bitsSet(G.g[i].m & m)) / float(gc);
         }
         const float scale = tot > 0 ? c / tot : 0.f;
         Region out[3 * kMaxRegions];
@@ -8429,7 +8429,7 @@ private:
         float placed = 0;
         for (int i = 0; i < n; ++i) {
             const Region& g = G.g[i];
-            const int in = std::popcount(g.m & m), gc = std::popcount(g.m);
+            const int in = bitsSet(g.m & m), gc = bitsSet(g.m);
             if (in == 0 || gc == 0 || scale == 0) {
                 hit[no] = false;
                 out[no++] = g;
@@ -8685,7 +8685,7 @@ Viewport fitViewport(const PageDL& pd, int rotate, int width, double zoom) {
     double s = width / (swap ? ph : pw);
     Viewport v;
     v.w = width;
-    v.h = satInt(std::lround(std::clamp((swap ? pw : ph) * s, -1e9, 1e9)));
+    v.h = int(std::lround(std::clamp((swap ? pw : ph) * s, -1e9, 1e9)));
     Mat m;
     switch (rot) {
         case 90: m = {0, s, s, 0, -y0 * s, -x0 * s}; break;    // px = (y - y0) s, py = (x - x0) s

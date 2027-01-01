@@ -5,6 +5,12 @@
 #include <string>
 #include <vector>
 
+#include <bit>
+#include <climits>
+#include <cmath>
+#include <limits>
+
+#include "cpu/whole.h"
 #include "check.h"
 #include "codec/ccitt.h"
 #include "codec/jbig2.h"
@@ -222,6 +228,31 @@ TEST_CASE("jpx: a decode keeps to the threads of the call it serves") {
         const ThreadLimit many(64);
         CHECK(leyenda::jpxThreads() == free);
     }
+}
+
+TEST_CASE("whole numbers: rounding and counting bits as the standard library does") {
+    using namespace leyenda;
+    std::vector<double> at = {0.0, -0.0, 0.5, -0.5, 1e-45, -1e-45, 0.49999997, 0.99999994, 8388607.5, -8388607.5, 16777216.0,
+                              2147483520.0, -2147483520.0, 2147483646.5, 2147483647.0, 2147483648.0, -2147483647.5, -2147483648.0, -2147483649.0};
+    uint64_t seed = 1;
+    const auto next = [&seed] { return seed = seed * 6364136223846793005ull + 1442695040888963407ull; };
+    for (int i = -3000; i <= 3000; ++i) at.push_back(i), at.push_back(std::nextafter(double(i), 1e9)), at.push_back(std::nextafter(double(i), -1e9)),
+        at.push_back(std::nextafter(float(i), 1e9f)), at.push_back(std::nextafter(float(i), -1e9f));
+    for (int i = 0; i < 200000; ++i) at.push_back((double(next() >> 11) / 9007199254740992.0 - 0.5) * std::ldexp(1.0, int(next() >> 59) + 1));
+    int wrong = 0;
+    for (const double v : at) {
+        const double lo = std::clamp(std::floor(v), -2147483648.0, 2147483647.0), hi = std::clamp(std::ceil(v), -2147483648.0, 2147483647.0);
+        wrong += floorIntSat(v) != int(lo) || ceilIntSat(v) != int(hi);
+        const float f = float(v);
+        if (f > -2147483648.f && f < 2147483648.f) wrong += floorInt(f) != int(std::floor(f)) || ceilInt(f) != int(std::ceil(f));
+        const uint64_t b = next() & next();
+        wrong += bitsSet(b) != std::popcount(b);
+    }
+    CHECK_EQ(wrong, 0);
+    const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(floorIntSat(inf) == INT_MAX && ceilIntSat(inf) == INT_MAX && floorIntSat(-inf) == INT_MIN && ceilIntSat(-inf) == INT_MIN);
+    CHECK(floorIntSat(nan) == INT_MAX && ceilIntSat(nan) == INT_MAX);
+    CHECK(bitsSet(0) == 0 && bitsSet(~uint64_t(0)) == 64);
 }
 
 TEST_CASE("jpx: read raw, the palette is left for the PDF's own colour space") {

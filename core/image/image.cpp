@@ -98,6 +98,20 @@ size_t sofHeightAt(const uint8_t* d, size_t n) {
     return 0;
 }
 
+// Whether the headers before the first scan hold Adobe's APP14 marker (at least its 12 bytes of data, as libjpeg
+// reads it). Its transform flag then decides the colour transform, and /ColorTransform is not read.
+bool hasAdobeMarker(const uint8_t* d, size_t n) {
+    for (size_t i = 2; i + 3 < n && d[i] == 0xFF;) {
+        const uint8_t m = d[i + 1];
+        if (m == 0xFF) { ++i; continue; }  // fill byte
+        if (m == 0xDA || m == 0xD9) break;
+        const size_t len = size_t(d[i + 2]) << 8 | d[i + 3];
+        if (m == 0xEE && len >= 14 && i + 9 <= n && std::memcmp(d + i + 4, "Adobe", 5) == 0) return true;
+        i += 2 + len;
+    }
+    return false;
+}
+
 // A baseline JPEG whose restart interval spans whole MCU rows is decoded in horizontal pieces on several threads:
 // every restart resets the decoder's state, so each piece, written as a JPEG of its own (the same headers, its
 // height, its segments with their markers renumbered), decodes to the same samples as the whole image (also at a
@@ -216,7 +230,8 @@ struct JpegErr {
 [[noreturn]] void jpegErrExit(j_common_ptr c) { std::longjmp(reinterpret_cast<JpegErr*>(c->err)->jb, 1); }
 void jpegNoMessage(j_common_ptr, int) {}
 
-// buf gets nc samples per pixel, w x h at 1/denom; transform: 0 none, 1 YCbCr/YCCK, -1 as the markers say.
+// buf gets nc samples per pixel, w x h at 1/denom; transform: 0 none, 1 YCbCr/YCCK, -1 as the markers say (also
+// when the data holds Adobe's marker).
 // No object with a destructor lives in this frame (buf is the caller's), so the error longjmp skips none.
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -237,6 +252,7 @@ bool jpegLibDecode(const uint8_t* p, size_t n, int denom, int transform, std::ve
     jpeg_mem_src(&ci, p, static_cast<unsigned long>(n));
     jpeg_read_header(&ci, TRUE);
     nc = ci.num_components;
+    if (ci.saw_Adobe_marker) transform = -1;
     if (nc == 3) {
         if (transform >= 0) ci.jpeg_color_space = transform ? JCS_YCbCr : JCS_RGB;
         ci.out_color_space = JCS_RGB;
@@ -298,8 +314,10 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
     int jw = tj3Get(tj, TJPARAM_JPEGWIDTH), jh = tj3Get(tj, TJPARAM_JPEGHEIGHT);
     int jcs = tj3Get(tj, TJPARAM_COLORSPACE);
     // /ColorTransform against what the markers say, or a component count turbojpeg does not take: libjpeg.
-    const bool against = (colorTransform_ == 0 && (jcs == TJCS_YCbCr || jcs == TJCS_YCCK)) ||
-                         (colorTransform_ == 1 && (jcs == TJCS_RGB || jcs == TJCS_CMYK));
+    // Adobe's marker, when there, says it and /ColorTransform is not read.
+    const int transform = hasAdobeMarker(raw.data(), raw.size()) ? -1 : colorTransform_;
+    const bool against = (transform == 0 && (jcs == TJCS_YCbCr || jcs == TJCS_YCCK)) ||
+                         (transform == 1 && (jcs == TJCS_RGB || jcs == TJCS_CMYK));
     if (!ok || jcs < 0 || against) {
         tj3Destroy(tj);
         return decodeJpegLib(raw.data(), raw.size(), denom, cx, cy, cw, ch, out);

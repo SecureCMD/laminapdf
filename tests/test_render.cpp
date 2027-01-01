@@ -9155,34 +9155,29 @@ int darkest(const Rendered& r) {  // the lowest red of any pixel
 }
 }  // namespace
 
-TEST_CASE("render: strict text knockout keeps overlapping glyphs of one text object from adding up") {
+TEST_CASE("render: text knockout keeps overlapping glyphs of one text object from adding up") {
     const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     const std::string gs = " /ExtGState << /GS0 << /ca 0.5 >> /GS1 << /ca 0.5 /TK false >> >>";
     // The same glyph twice in one place (the kern takes back its advance), black at half opacity.
     const std::string twice = "/GS0 gs 0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET";
     const std::string pdf = onePage(twice, font + gs);
-    const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictTextKnockout));
+    const Rendered plain = render(pdf);
     CHECK(plain.ok);
-    CHECK(strict.ok);
-    CHECK(darkest(plain) < 80);                               // 75 % where they overlap
-    CHECK(darkest(strict) > 115);                             // 50 %: one glyph's worth
-    CHECK(darkest(strict) < 140);
-    CHECK(strict.pd.groups.size() == 1);
-    // The whole page with every other strict behaviour is drawn as without strict: only knockout changes it.
-    CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictTextKnockout)).px == plain.px);
+    CHECK(darkest(plain) > 115);  // 50 %: one glyph's worth, not 75 % where they overlap
+    CHECK(darkest(plain) < 140);
+    CHECK(plain.pd.groups.size() == 1);
+    // The strict bit that asked for it changes nothing.
+    CHECK(render(pdf, strictSetup(kStrictTextKnockout)).px == plain.px);
     // Two text objects are two elements: they add up, as does a text object under TK false.
     const std::string two = "/GS0 gs 0 g BT /F1 60 Tf 10 20 Td (H) Tj ET BT /F1 60 Tf 10 20 Td (H) Tj ET";
-    CHECK(darkest(render(onePage(two, font + gs), strictSetup(kStrictTextKnockout))) < 80);
+    CHECK(darkest(render(onePage(two, font + gs))) < 80);
     const std::string off = "/GS1 gs 0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET";
-    CHECK(darkest(render(onePage(off, font + gs), strictSetup(kStrictTextKnockout))) < 80);
-    // Opaque text makes no group and the same pixels.
-    const std::string opaque = onePage("0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET", font);
-    const Rendered o0 = render(opaque), o1 = render(opaque, strictSetup(kStrictTextKnockout));
-    CHECK(o1.pd.groups.empty());
-    CHECK(o0.px == o1.px);
+    CHECK(darkest(render(onePage(off, font + gs))) < 80);
+    // Opaque text makes no group.
+    CHECK(render(onePage("0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET", font)).pd.groups.empty());
 }
 
-TEST_CASE("render: strict text knockout with Type 3 glyphs and a blend mode") {
+TEST_CASE("render: text knockout with Type 3 glyphs and a blend mode") {
     // Two square glyphs 40 wide overlapping by 20 (character spacing -20), in one text object.
     const std::string glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";
     auto page = [&](const std::string& gs) {
@@ -9194,16 +9189,16 @@ TEST_CASE("render: strict text knockout with Type 3 glyphs and a blend mode") {
                         streamObj("", glyph)});
     };
     for (const char* gs : {"/ca 0.5", "/ca 0.5 /BM /Multiply"}) {
-        const std::string pdf = page(gs);
-        const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictTextKnockout));
-        CHECK(plain.ok);
-        CHECK(near(plain.at(20, 70), 128, 128, 128, 4));   // one glyph
-        CHECK(near(plain.at(40, 70), 64, 64, 64, 4));      // both: they add up
-        CHECK(near(strict.at(20, 70), 128, 128, 128, 4));
-        CHECK(near(strict.at(40, 70), 128, 128, 128, 4));  // the second knocks the first out
-        CHECK(near(strict.at(60, 70), 128, 128, 128, 4));
-        CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictTextKnockout)).px == plain.px);
+        const Rendered r = render(page(gs));
+        CHECK(r.ok);
+        CHECK(near(r.at(20, 70), 128, 128, 128, 4));
+        CHECK(near(r.at(40, 70), 128, 128, 128, 4));  // the second knocks the first out
+        CHECK(near(r.at(60, 70), 128, 128, 128, 4));
     }
+    // Under TK false they add up.
+    const Rendered off = render(page("/ca 0.5 /TK false"));
+    CHECK(near(off.at(20, 70), 128, 128, 128, 4));
+    CHECK(near(off.at(40, 70), 64, 64, 64, 4));
 }
 
 namespace {

@@ -147,8 +147,9 @@ LP_API void lp_reader_init(lp_reader* reader);
 /* Strict specification profile: behaviours of ISO 32000 that are off by default, as bits of lp_open_options.strict
    and lp_document_set_strict. */
 enum {
-    LP_STRICT_TEXT_KNOCKOUT = 1,       /* text knockout (TK, true unless a graphics state sets it false): glyphs of  */
-                                       /* one text object painted with transparency do not add up where they overlap */
+    LP_STRICT_TEXT_KNOCKOUT = 1,       /* no effect: text knockout (TK, true unless a graphics state sets it false)  */
+                                       /* is always followed, so glyphs of one text object painted with transparency */
+                                       /* do not add up where they overlap. The bit is still accepted               */
     LP_STRICT_DEFAULT_COLORSPACES = 2, /* /DefaultGray, /DefaultRGB and /DefaultCMYK in the resources replace the    */
                                        /* device colour spaces they name: colours, images and shadings, in pages,    */
                                        /* forms, patterns and glyphs, each with its own resources. Now the default:  */

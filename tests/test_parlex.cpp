@@ -530,6 +530,22 @@ TEST_CASE("parallel interpretation: text that clips, in a mode set long before i
     sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >>"), "text-clips");
 }
 
+TEST_CASE("parallel interpretation: translucent text knocks out its own glyphs the same on any thread") {
+    // Each text object overlaps its own glyphs (negative character spacing) at half opacity, some under TK false,
+    // between opaque shapes, so segments start and end on both sides of them.
+    std::string s;
+    for (int i = 0; i < 80; ++i) {
+        const std::string x = std::to_string((i * 37) % 120), y = std::to_string((i * 53) % 240);
+        s += std::string(i % 4 == 3 ? "/Off" : "/Half") + " gs 0." + std::to_string(i % 10) + " 0.2 0.6 rg\n";
+        for (int k = 0; k < i % 7; ++k) s += std::to_string((i + k * 31) % 190) + " " + y + " 5 5 re f\n";
+        s += "BT /F2 36 Tf -12 Tc " + x + " " + y + " Td (WWMM) Tj ET\n";
+        s += "/Opaque gs 0.9 0." + std::to_string(i % 7) + " 0.1 rg " + y + " " + x + " 7 7 re f\n";
+    }
+    sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >> /ExtGState << /Half << /ca 0.5 >> "
+                             "/Off << /ca 0.5 /TK false >> /Opaque << /ca 1 >> >>"),
+                   "text-knockout");
+}
+
 TEST_CASE("inline images longer than the window contents are read through end where they do read whole") {
     // Samples full of " EI Q q ": only the size, /L or the zlib stream's end tell where the data ends. The last
     // image is small, and lies across a window's end or not depending on the filler before it.

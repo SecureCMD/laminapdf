@@ -549,7 +549,7 @@ public enum StrictSpec : uint
 {
     /// <summary>None (default).</summary>
     None = 0,
-    /// <summary>Text knockout: glyphs of one text object painted with transparency do not add up where they overlap.</summary>
+    /// <summary>No effect: text knockout is always followed, so glyphs of one text object painted with transparency do not add up where they overlap.</summary>
     TextKnockout = 1,
     /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name, even
     /// with <see cref="CompatSpec.IgnoreDefaultColorSpaces"/> (they do by default).</summary>

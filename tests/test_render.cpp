@@ -6029,6 +6029,22 @@ const std::string kBoxCff(
 
 }  // namespace
 
+TEST_CASE("render: sixty transparency groups one inside another keep the opacity of the innermost") {
+    // Forms 5..63 each place the next in Multiply (a layer each); form 64 places form 65 at half opacity.
+    const std::string grp = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> ";
+    std::vector<std::string> objs;
+    for (int i = 0; i < 59; ++i)
+        objs.push_back(streamObj(grp + "/Resources << /ExtGState << /M << /BM /Multiply >> >> /XObject << /F " +
+                                     std::to_string(6 + i) + " 0 R >> >>",
+                                 "/M gs /F Do"));
+    objs.push_back(streamObj(grp + "/Resources << /ExtGState << /A << /ca 0.5 >> >> /XObject << /F 65 0 R >> >>", "/A gs /F Do"));
+    objs.push_back(streamObj(grp, "1 0 0 rg 0 0 100 100 re f 0 0 1 rg 0 0 100 100 re f"));
+    const Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", objs));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 128, 128, 255, 3));
+    CHECK((r.st.dropped & kDropGroupDepth) == 0);
+}
+
 TEST_CASE("render: a CID font whose CFF is not CID-keyed maps CIDs through its CIDToGIDMap") {
     // CID 1 maps to glyph 2, the square; glyph 1 is empty.
     const std::string pdf = onePage(

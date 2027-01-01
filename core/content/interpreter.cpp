@@ -1665,7 +1665,8 @@ private:
     // ------------------------------------------------------------- shadings
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, bool>, uint16_t> shadeIdx_;
 
-    struct MeshV { float x, y; float c[8]; };
+    template <int N>
+    struct MeshV { float x, y; float c[N]; };
     struct MeshE { float x, y; uint32_t c; float t; };  // a mesh vertex as stored
     // Bit reader over mesh data: the whole decoded stream, or a window over a Flate stream inflated as read.
     struct MeshBits {
@@ -1765,13 +1766,14 @@ private:
         std::unique_ptr<PdfFunction> fn;
         if (const Obj* fo = d->get("Function")) {
             fn = PdfFunction::parse(doc_, *fo);
-            if (!fn) return 0;
+            // A shading's function takes one input (type 1: two). One of very many is a mistake, which draws nothing.
+            if (!fn || fn->nIn > 16) return 0;
             if (S.type == 1 && (opt_.fastPaths & kFastCalculator)) fn = fastCalculator(doc_, *fo, std::move(fn), opt_.fastPaths);
         }
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);
             // One input (t; type 1 has its own path); a function asking for more reads zeros.
-            float in[16] = {0}, out[PdfFunction::kMaxOut] = {0};
+            float in[PdfFunction::kMaxIn] = {0}, out[PdfFunction::kMaxOut] = {0};
             in[0] = comp[0];
             fn->eval(in, out);
             return csToRGB(&cs, out);
@@ -1850,7 +1852,8 @@ private:
             fillLut(S, colorOf, float(t01[0]), float(t01[1]));
         } else {
             if (sh.t != ObjType::Strm) return 0;
-            if (!decodeMesh(sh.s, d, S, cs, fn.get(), colorOf)) return 0;
+            if (!(fn || cs.comps <= 8 ? decodeMesh<8>(sh.s, d, S, cs, fn.get(), colorOf)
+                                      : decodeMesh<kMaxComps>(sh.s, d, S, cs, fn.get(), colorOf))) return 0;
             if (S.tri.empty() && S.lattice.empty()) return 0;
         }
         out_.shadings.push_back(std::move(S));
@@ -1867,14 +1870,15 @@ private:
     }
 
     // Types 4-7: vertex data -> triangles in shading space. Patches are tessellated on an N x N grid.
-    template <class F>
+    // N: room for the components of a vertex, at least as many as the space has (8 in all but rare files).
+    template <int N, class F>
     bool decodeMesh(const Stream* st, const Dict* d, Shading& S, const CSInfo& cs, PdfFunction* fn, F& colorOf) {
         auto inum = [&](const char* k) { const Obj* o = d->get(k); return o ? toInt(doc_.resolve(*o).num()) : 0; };
         int bpc = inum("BitsPerCoordinate"), bpcomp = inum("BitsPerComponent"), bpf = inum("BitsPerFlag");
         int nc = fn ? 1 : cs.comps;
-        if (bpc < 1 || bpc > 32 || bpcomp < 1 || bpcomp > 16 || nc < 1 || nc > 8) return false;
+        if (bpc < 1 || bpc > 32 || bpcomp < 1 || bpcomp > 16 || nc < 1 || nc > N) return false;
         if (S.type != 5 && bpf != 2 && bpf != 4 && bpf != 8) return false;
-        double dec[20];
+        double dec[4 + 2 * N];
         if (!numArray(d->get("Decode"), dec, 4 + 2 * nc)) return false;
         // A large Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
         // Smaller ones are decoded whole, about twice as fast: their vertices take more memory than the data.
@@ -1895,7 +1899,7 @@ private:
         float t0 = 0, t1 = 1;
         if (byT) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric (or tint) range of the vertex data
         if (byT) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
-        using V = MeshV;
+        using V = MeshV<N>;
         auto readV = [&](V& o) {
             o.x = float(dec[0] + B.get(bpc) * (dec[1] - dec[0]));
             o.y = float(dec[2] + B.get(bpc) * (dec[3] - dec[2]));
@@ -2033,7 +2037,7 @@ private:
             const bool tensor = S.type == 7;
             struct P { float x, y; };
             P pt[4][4] = {}, prevP[4][4] = {};
-            float col[4][8] = {}, prevC[4][8] = {};  // corners: 0 = p00, 1 = p03, 2 = p33, 3 = p30
+            float col[4][N] = {}, prevC[4][N] = {};  // corners: 0 = p00, 1 = p03, 2 = p33, 3 = p30
             bool havePrev = false;
             // stream order of the 12 boundary points and 4 interior points
             static const int ord[16][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 3}, {2, 3}, {3, 3}, {3, 2},
@@ -2058,8 +2062,8 @@ private:
                                                    {{3, 0}, {2, 0}, {1, 0}, {0, 0}}};
                     static const int ec[4][2] = {{0, 0}, {1, 2}, {2, 3}, {3, 0}};
                     for (int k = 0; k < 4; ++k) pt[0][k] = prevP[e[f][k][0]][e[f][k][1]];
-                    std::copy(prevC[ec[f][0]], prevC[ec[f][0]] + 8, col[0]);
-                    std::copy(prevC[ec[f][1]], prevC[ec[f][1]] + 8, col[1]);
+                    std::copy(prevC[ec[f][0]], prevC[ec[f][0]] + nc, col[0]);
+                    std::copy(prevC[ec[f][1]], prevC[ec[f][1]] + nc, col[1]);
                     first = 4;
                 }
                 for (int k = first; k < 12; ++k) readP(pt[ord[k][0]][ord[k][1]]);
@@ -2083,7 +2087,7 @@ private:
                 }
                 tessellate(pt, col, nc, prep, put, S);
                 std::copy(&pt[0][0], &pt[0][0] + 16, &prevP[0][0]);
-                std::copy(&col[0][0], &col[0][0] + 32, &prevC[0][0]);
+                std::copy(&col[0][0], &col[0][0] + 4 * N, &prevC[0][0]);
                 havePrev = true;
                 if (S.tri.size() / 2 >= maxV) break;
             }
@@ -2119,8 +2123,8 @@ private:
         }
     }
 
-    template <class P, class Prep, class Put>
-    void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, Prep& prep, Put& put, Shading& S) {
+    template <class P, int N, class Prep, class Put>
+    void tessellate(const P (&pt)[4][4], const float (&col)[4][N], int nc, Prep& prep, Put& put, Shading& S) {
         // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
         // the shading matrix): the patch on the other side of an edge works out the same number from the same
         // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
@@ -2159,7 +2163,7 @@ private:
             }
         }
         auto bern = [](float t, float* b) { float u = 1 - t; b[0] = u * u * u; b[1] = 3 * u * u * t; b[2] = 3 * u * t * t; b[3] = t * t * t; };
-        using V = MeshV;
+        using V = MeshV<N>;
         std::vector<V> g(size_t((NU + 1) * (NV + 1)));
         for (int j = 0; j <= NV; ++j)
             for (int i = 0; i <= NU; ++i) {

@@ -6239,6 +6239,72 @@ TEST_CASE("render: a list of functions takes as many inputs as the one that take
     CHECK(near(r.at(50, 50), 0, 0, 0, 3));
 }
 
+// A DeviceN space of n inks through the function 'fn', and that function: the last ink alone counts, white to blue.
+static std::string lastInkSpace(int n, const std::string& fn) {
+    std::string s = "[/DeviceN [";
+    for (int i = 0; i < n; ++i) s += "/I" + std::to_string(i) + " ";
+    return s + "] /DeviceRGB " + fn + "]";
+}
+static std::string lastInkFunction(int n) {
+    std::string domain, code = "{ " + std::to_string(n) + " 1 roll";
+    for (int i = 0; i < n; ++i) domain += "0 1 ";
+    for (int i = 1; i < n; ++i) code += " pop";
+    return streamObj("/FunctionType 4 /Domain [" + domain + "] /Range [0 1 0 1 0 1]", code + " 1 exch sub dup 1 }");
+}
+
+TEST_CASE("render: fills and images of up to thirty-two inks") {
+    for (int n : {16, 17, 20, 32}) {
+        const std::string cs = lastInkSpace(n, "5 0 R");
+        std::string ops, px = std::string(size_t(n - 1), '\0') + '\xff';
+        for (int i = 1; i < n; ++i) ops += "0 ";
+        // Two rows with a predictor: the first from the pixel on the left, the second from the one above.
+        const std::string rows = '\x01' + px + std::string(size_t(n), '\0') + '\x02' + std::string(size_t(2 * n), '\0');
+        const std::string head = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace " + cs;
+        const Rendered r = render(onePage(
+            "/C cs " + ops + "1 scn 0 0 30 100 re f q 30 0 0 100 30 0 cm /I Do Q q 40 0 0 100 60 0 cm /J Do Q",
+            "/ColorSpace << /C " + cs + " >> /XObject << /I 6 0 R /J 7 0 R >>", "",
+            {lastInkFunction(n), streamObj(head, px + px + px + px),
+             streamObj(head + " /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors " + std::to_string(n) + " /Columns 2 >>",
+                       zlibCompress(rows))}));
+        CHECK(r.ok);
+        for (int x : {15, 45, 70, 90})
+            for (int y : {20, 80}) CHECK(near(r.at(x, y), 0, 0, 255, 3));
+    }
+}
+
+TEST_CASE("render: meshes of many inks") {
+    for (int n : {8, 9, 20, 32}) {
+        const std::string blue = std::string(size_t(n - 1), '\0') + '\xff';
+        std::string dec = "/Decode [0 100 0 100";
+        for (int i = 0; i < n; ++i) dec += " 0 1";
+        const std::string head = "/ColorSpace " + lastInkSpace(n, "5 0 R") + " /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 " + dec + "]";
+        auto at = [](int x, int y) { return std::string{char(x), char(y)}; };
+        std::string tri, lattice, coons(1, '\0');
+        for (const std::string& p : {at(0, 0), at(255, 0), at(0, 255), at(255, 0), at(0, 255), at(255, 255)}) tri += '\0' + p + blue;
+        for (const std::string& p : {at(0, 0), at(255, 0), at(0, 255), at(255, 255)}) lattice += p + blue;
+        for (const std::string& p : {at(0, 0), at(0, 85), at(0, 170), at(0, 255), at(85, 255), at(170, 255), at(255, 255),
+                                     at(255, 170), at(255, 85), at(255, 0), at(170, 0), at(85, 0)}) coons += p;
+        coons += blue + blue + blue + blue;
+        for (const std::string& sh : {streamObj("/ShadingType 4 " + head, tri), streamObj("/ShadingType 5 /VerticesPerRow 2 " + head, lattice),
+                                      streamObj("/ShadingType 6 " + head, coons)}) {
+            const Rendered r = render(onePage("/S sh", "/Shading << /S 6 0 R >>", "", {lastInkFunction(n), sh}));
+            CHECK(r.ok);
+            for (int x : {10, 50, 90})
+                for (int y : {12, 52, 92}) CHECK(near(r.at(x, y), 0, 0, 255, 3));
+        }
+    }
+}
+
+TEST_CASE("render: a gradient whose function asks for very many inputs is not drawn") {
+    std::string domain, size;
+    for (int i = 0; i < 18; ++i) domain += "0 1 ", size += "1 ";
+    const Rendered r = render(onePage("/S sh", "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] "
+                                      "/Function 5 0 R >> >>", "",
+        {streamObj("/FunctionType 0 /Domain [" + domain + "] /Range [0 1] /Size [" + size + "] /BitsPerSample 8", "0")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 255, 255, 255, 1));
+}
+
 TEST_CASE("render: a TrueType glyph name nothing defines falls back to the code's ToUnicode text") {
     // Code 0x41 is named "g9999" (neither a standard name nor in the font) and its ToUnicode text is "B": the
     // font's Unicode cmap gives the B, as plain text "B" draws it.

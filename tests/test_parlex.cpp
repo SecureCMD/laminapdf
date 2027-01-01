@@ -167,7 +167,7 @@ std::string segmentContents() {
         s += "/P <</MCID " + std::to_string(i) + ">> BDC\n";
         s += "q 1 0 0 1 " + std::to_string(i % 5) + " 0 cm " + std::to_string(0.1 * (i % 7)) + " 0.3 0.6 rg\n";
         s += xs + " " + ys + " 20 9 re f\n";
-        switch (i % 10) {
+        switch (i % 11) {
             case 0: s += "/GS1 gs 0 0 1 RG [4 2] 1 d 3 w " + xs + " 0 m " + xs + " 280 l S\n"; break;
             case 1: s += "/GS2 gs 1 0 0 rg 10 " + ys + " 80 30 re f\n"; break;  // a soft mask
             case 2: s += "/Pattern cs /P1 scn " + xs + " " + ys + " 30 30 re f\n"; break;
@@ -181,6 +181,10 @@ std::string segmentContents() {
                      "20 20 l 180 90 l 30 250 140 270 v h B " + xs + " 5 m 190 5 l 150 270 l h W n 0 0 1 RG " + xs +
                      " 10 m 30 200 l /Fm1 Do 150 " + ys + " l 70 70 80 20 v S 40 40 l 90 " + ys +
                      " l 60 10 l f 30 30 70 70 v 10 " + ys + " l f\n";
+                break;
+            case 9:  // points very far away, before and after others of the same path
+                s += "3 w 0.8 0.4 0 RG " + xs + " 20 m 90 40 l 30000000001 " + ys + "00000000 l 170 " + ys + " l -7000000003 -7000000007 l " +
+                     "7000000003 7000000107 l 60 77 l S " + xs + " 30 m 60 90 l 100 9000000000 80 9000000000 120 50 c f\n";
                 break;
             default: s += xs + " " + ys + " m 40 50 90 10 " + ys + " 99 c h B*\n"; break;
         }

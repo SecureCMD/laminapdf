@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "content/far_path.h"
 #include "fastpath/fast_lattice.h"
 #include "fastpath/fast_mask_clips.h"
 #include "cpu/big_stack.h"
@@ -881,6 +882,7 @@ private:
         GState gs;
         SysVec<uint8_t> verbs;  // the path being built: from the system once large (see system_pages.h)
         SysVec<float> pts;
+        std::vector<double> wide;  // the same points as they were computed, once one of them is far (see far_path.h)
         double cx = 0, cy = 0, sx = 0, sy = 0;  // current & subpath start (user space)
         bool clipPending = false, clipEO = false;
         bool inText = false;
@@ -1006,8 +1008,47 @@ private:
     // ------------------------------------------------------------- paths
     void addPt(Ctx& c, double x, double y) {
         const Mat& m = c.gs.ctm;
-        c.pts.push_back(float(m.a * x + m.c * y + m.e));
-        c.pts.push_back(float(m.b * x + m.d * y + m.f));
+        const double px = m.a * x + m.c * y + m.e, py = m.b * x + m.d * y + m.f;
+        if (!(std::fabs(px) < FarPath::kFar && std::fabs(py) < FarPath::kFar) || !c.wide.empty()) [[unlikely]] addFar(c, px, py);
+        c.pts.push_back(float(px));
+        c.pts.push_back(float(py));
+    }
+    // The near coordinates as the floats they become, so the path is the same wherever it was first found far.
+    void addFar(Ctx& c, double x, double y) {
+        if (c.wide.size() != c.pts.size()) c.wide.assign(c.pts.begin(), c.pts.end());
+        for (const double v : {x, y}) c.wide.push_back(std::fabs(v) < FarPath::kFar ? double(float(v)) : v);
+    }
+
+    // Brings the path being built near the frame of its list (see FarPath). False: it is left as it was.
+    bool bringNear(Ctx& c, uint8_t flags, double far) {
+        const GState& gs = c.gs;
+        double reach = 0;
+        FarPath::Dashes dashes;
+        if (flags & kStroke) {
+            const Mat& m = gs.ctm;
+            double smax = m.scale();
+            anisotropic(m, &smax);
+            const float sharpest = gs.paint.join == 0 && gs.paint.miter > 100.f
+                                       ? miterRatio(c.verbs.data(), c.verbs.size(), c.pts.data()) : 0.f;
+            reach = std::max(0.0, double(gs.lineWidthUser)) * std::max(smax, m.scale()) * 0.5 * strokeReach(gs.paint, sharpest);
+            if (!(reach >= 0)) reach = 0;
+            double period = 0;
+            for (const float v : gs.dashUser) period += v;
+            const double det = m.a * m.d - m.b * m.c;
+            if (period > 0 && std::isfinite(period) && std::isfinite(1 / det))
+                dashes = {period, m.d / det, -m.b / det, -m.c / det, m.a / det};
+        }
+        FarPath path(out_.dls[c.dl], far, reach, dashes);
+        bool all = true;
+        for (size_t i = 0; i + 1 < c.pts.size() && all; i += 2) all = path.holds(c.pts[i], c.pts[i + 1]);
+        if (all) return false;
+        decltype(c.verbs) verbs;
+        decltype(c.pts) pts;
+        if (c.wide.size() == c.pts.size()) path.clip(c.verbs, c.wide.data(), verbs, pts);
+        else path.clip(c.verbs, c.pts.data(), verbs, pts);
+        c.verbs.swap(verbs);
+        c.pts.swap(pts);
+        return true;
     }
 
     void emitPath(Ctx& c, uint8_t flags) {
@@ -1019,9 +1060,23 @@ private:
             c.clipPending = false;
             c.verbs.clear();
             c.pts.clear();
+            c.wide.clear();
             return;
         }
         notePaint(c.gs, flags & kFill, flags & kStroke);
+        float x0, y0, x1, y1;
+        auto bounds = [&] {
+            x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
+            for (size_t i = 0; i + 1 < c.pts.size(); i += 2) {
+                x0 = std::min(x0, c.pts[i]);
+                x1 = std::max(x1, c.pts[i]);
+                y0 = std::min(y0, c.pts[i + 1]);
+                y1 = std::max(y1, c.pts[i + 1]);
+            }
+        };
+        bounds();
+        const double far = FarPath::farOf(dl, c.dl == 0);
+        if (std::max({-x0, -y0, x1, y1}) >= far && bringNear(c, flags, far)) bounds();
         int windsBothWays = -1;  // fillWindsBothWays, worked out once for the fill and the clip
         auto bothWays = [&] {
             if (windsBothWays < 0)
@@ -1034,13 +1089,6 @@ private:
         if (!knock || c.clipPending) {  // a knockout pair keeps its geometry in its own list
             dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
             dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
-        }
-        float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
-        for (size_t i = 0; i + 1 < c.pts.size(); i += 2) {
-            x0 = std::min(x0, c.pts[i]);
-            x1 = std::max(x1, c.pts[i]);
-            y0 = std::min(y0, c.pts[i + 1]);
-            y1 = std::max(y1, c.pts[i + 1]);
         }
         uint64_t segs = 0, curves = 0;
         for (uint8_t v : c.verbs) {
@@ -1148,6 +1196,7 @@ private:
         }
         c.verbs.clear();
         c.pts.clear();
+        c.wide.clear();
         if (opt_.compact && c.dl == 0 && out_.dls[0].pts.size() >= opt_.compactBatchPts) compactPartial(out_.dls[0]);
     }
 
@@ -1157,6 +1206,8 @@ private:
     void clipToText(Ctx& c) {
         auto verbs = std::move(c.verbs);  // no path is under construction in a text object, but keep whatever is there
         auto pts = std::move(c.pts);
+        auto wide = std::move(c.wide);
+        c.wide.clear();
         c.verbs = std::move(c.clipTextVerbs);
         c.pts = std::move(c.clipTextPts);
         if (c.verbs.empty()) {  // an empty clipping path: a degenerate one at the origin
@@ -1168,6 +1219,7 @@ private:
         emitPath(c, 0);
         c.verbs = std::move(verbs);
         c.pts = std::move(pts);
+        c.wide = std::move(wide);
         c.clipTextVerbs.clear();
         c.clipTextPts.clear();
         c.clipText = false;
@@ -3774,6 +3826,7 @@ private:
         bool contIn = false, contOut = false, tailExtends = false;
         SysVec<uint8_t> tailVerbs;
         SysVec<float> tailPts;
+        std::vector<double> tailWide;  // see Ctx::wide
         MaskClipCopies maskClips;  // the clips above a soft mask it leaves on the stack
         void add(const ParallelLexer::Chunk* ch, uint32_t gi, uint32_t n = 1) {
             if (pieces.empty()) keep = ch->start;
@@ -3814,6 +3867,7 @@ private:
     // thread when it runs a segment the placer left to it or no segment waits.
     SysVec<uint8_t> carryVerbs_;
     SysVec<float> carryPts_;
+    std::vector<double> carryWide_;
     uint64_t placedSeq_ = 0;  // segments in place (under SegPool::mu)
     uint64_t segSeq_ = 0;     // segments given out
     Interp* parent_ = nullptr;  // Worker: the page's interpreter
@@ -3980,7 +4034,7 @@ private:
             lk.unlock();
             try {
                 place(s);
-                carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts);
+                carryOn(s.contOut, s.tailExtends, s.tailVerbs, s.tailPts, s.tailWide);
                 maskClips_.append(s.maskClips);
             } catch (...) {  // out of memory, mostly: the page's thread throws it, and the placer stops
                 lk.lock();
@@ -4071,6 +4125,7 @@ private:
             s.tailExtends = c.contPath;
             s.tailVerbs = std::move(c.verbs);
             s.tailPts = std::move(c.pts);
+            s.tailWide = std::move(c.wide);
         }
         if (!s.aborted && c.gs.smaskDepth > 0) s.maskClips.keep(s.frag.dls[0], c.gs.smaskDepth, c.gs.clipDepth);
         if (!s.aborted && s.cq > 0) s.compacted = compactPiece(s.frag.dls[0], s.cq, s.cox, s.coy, s.piece,
@@ -4110,20 +4165,33 @@ private:
         SysVec<uint8_t> v(p.carryVerbs_.begin(), p.carryVerbs_.end());
         SysVec<float> q(p.carryPts_.begin(), p.carryPts_.end());
         v.insert(v.end(), c.verbs.begin(), c.verbs.end());
+        std::vector<double> wide = p.carryWide_;
+        addWide(wide, q, c.wide, c.pts);
         q.insert(q.end(), c.pts.begin(), c.pts.end());
         c.verbs.swap(v);
         c.pts.swap(q);
+        c.wide.swap(wide);
         c.contPath = false;
+    }
+    // Puts the wide points of a path's next part ('w', of the points 'q') after those so far ('wide', of 'pts').
+    static void addWide(std::vector<double>& wide, const SysVec<float>& pts, const std::vector<double>& w, const SysVec<float>& q) {
+        if (wide.empty() && w.empty()) return;
+        if (wide.empty()) wide.assign(pts.begin(), pts.end());
+        if (w.empty()) wide.insert(wide.end(), q.begin(), q.end());
+        else wide.insert(wide.end(), w.begin(), w.end());
     }
     // The carry after a segment in place that ends inside a path ('out'), built as far as 'v' and 'q', which
     // continue the carry when 'extends'.
-    void carryOn(bool out, bool extends, const SysVec<uint8_t>& v, const SysVec<float>& q) {
+    void carryOn(bool out, bool extends, const SysVec<uint8_t>& v, const SysVec<float>& q,
+                 const std::vector<double>& wide) {
         if (!out || !extends) {
             carryVerbs_.clear();
             carryPts_.clear();
+            carryWide_.clear();
         }
         if (out) {
             carryVerbs_.insert(carryVerbs_.end(), v.begin(), v.end());
+            addWide(carryWide_, carryPts_, wide, q);
             carryPts_.insert(carryPts_.end(), q.begin(), q.end());
         }
     }
@@ -4236,12 +4304,13 @@ private:
         if (s.contIn) {  // every segment before is in place: the carry is the path so far
             c.verbs.assign(carryVerbs_.begin(), carryVerbs_.end());
             c.pts.assign(carryPts_.begin(), carryPts_.end());
+            c.wide = carryWide_;
             c.contPath = false;
         }
         for (const Segment::Piece& pc : s.pieces)
             for (uint32_t i = pc.g0; i < pc.g1 && !cancelled_; ++i) replay(c, *pc.ch, pc.ch->groups[i]);
         if (!into) {
-            carryOn(!c.verbs.empty(), false, c.verbs, c.pts);
+            carryOn(!c.verbs.empty(), false, c.verbs, c.pts, c.wide);
             if (c.gs.smaskDepth > 0)  // the clips it leaves, for the state the scan follows
                 for (int d = c.gs.smaskDepth; d < c.gs.clipDepth && size_t(d) < c.clipCopies.size(); ++d)
                     if (c.clipCopies[size_t(d)].gen > gen0) maskClips_.add(d, c.clipCopies[size_t(d)]);
@@ -4265,6 +4334,7 @@ private:
         out_.st.maskClips += maskClips_.take(c.clipCopies, clipGen_);
         carryVerbs_ = {};
         carryPts_ = {};
+        carryWide_ = {};
         serialRun_ = 0;
     }
 

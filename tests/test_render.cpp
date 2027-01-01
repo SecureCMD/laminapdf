@@ -3510,6 +3510,183 @@ TEST_CASE("render: balanced thin lines fade where many separate strokes pack a r
     CHECK(render(sparse, bal).px == render(sparse).px);
 }
 
+namespace {
+
+// A coordinate as contents write it: no exponent.
+std::string plain(double v) {
+    char b[400];
+    snprintf(b, sizeof b, "%.4f", v);
+    return b;
+}
+
+// 'c' with {X} the far coordinate, {2X} twice it, and {Y} the height 5 + X / 2, the same line at every X.
+std::string farContents(std::string c, double x) {
+    auto all = [&c](const std::string& what, const std::string& with) {
+        for (size_t at; (at = c.find(what)) != std::string::npos;) c.replace(at, what.size(), with);
+    };
+    all("{2X}", plain(2 * x));
+    all("{X}", plain(x));
+    all("{Y}", plain(5 + x / 2));
+    return c;
+}
+
+int worstDifference(const Rendered& a, const Rendered& b) {
+    if (!a.ok || !b.ok || a.px.size() != b.px.size()) return 999;
+    int worst = 0;
+    for (size_t i = 0; i < a.px.size(); ++i)
+        for (int k = 0; k < 32; k += 8)
+            worst = std::max(worst, std::abs(int(a.px[i] >> k & 255) - int(b.px[i] >> k & 255)));
+    return worst;
+}
+
+// Powers of two, so that every dash pattern below repeats a whole number of times up to each.
+const double kFarAt[] = {std::ldexp(1, 20), std::ldexp(1, 21), std::ldexp(1, 24), std::ldexp(1, 30),
+                         std::ldexp(1, 34), std::ldexp(1, 40), std::ldexp(1, 50), std::ldexp(1, 67)};
+// So far away a whole dash is less than a double tells apart: where the dashes fall means nothing.
+bool dashesLost(const std::string& shape, double x) { return x > 1e15 && shape.find("] ") != std::string::npos; }
+
+const char* const kFarShapes[] = {
+    "3 w 10 10.5 m {X} 10.5 l S",                                            // level, upright, sloped
+    "3 w 10.5 10 m 10.5 {X} l S",
+    "3 w 10 10 m {X} {Y} l S",
+    "3 w -{X} 30.5 m {X} 30.5 l S",                                          // far at both ends
+    "3 w -{X} -{X} m {X} {X} l S",
+    "3 w 10 10 m {X} 10 l {X} {X} l 10 {X} l s",                             // joined far away
+    "10 10 m {X} 10 l {X} {Y} l f",                                          // filled: closed by the fill, or not
+    "{X} 10 m 10 10 l {X} {Y} l f",
+    "10 10 m {X} 10 l {X} {Y} l h f",
+    "{X} {Y} m {X} 10 l 10 10 l f",
+    "-{X} 10 {2X} 50 re f",
+    "-{X} -{X} {2X} {2X} re f 1 g 20 20 30 9 re f",
+    "-{X} -{X} {2X} {2X} re 30 20 30 50 re f*",                              // windings kept
+    "-{X} -{X} {2X} {2X} re 30 20 30 50 re f",
+    "3 w 0.9 0.2 0.1 RG -{X} 10 m {X} 10 l {X} {X} l -{X} {X} l B",          // filled and stroked
+    "3 w 0.9 0.2 0.1 RG 10 10 m {X} 10 l {X} {Y} l B",
+    "/G gs 9 w 0.9 0.2 0.1 RG 10 10 m {X} 10 l {X} {Y} l b",
+    "-{X} 10 {2X} 50 re W n 20 0 30 90 re f",                                // clips
+    "10 10 m {X} 10 l {X} {Y} l W n 0 0 100 100 re f",
+    "3 w [5 3] 0 d 10 10.5 m {X} 10.5 l S",                                  // dashes, from here and from there
+    "3 w [5 3] 1 d {X} 10.5 m 10 10.5 l S",
+    "3 w [5 3] 2 d {X} 20.5 m -{X} 20.5 l S",
+    "3 w [5 3] 0 d 20 20 m {X} 20 l {X} 60 l 20 60 l S",
+    "2 0 0 1 0 0 cm 3 w [5 3] 1 d {X} 10.5 m 10 10.5 l S",
+    "1 J 1 j 4 w 20 20 m 60 20 l {X} 20 l {X} 70 l 20 70 l S",               // caps and joins
+    "60 w 50 {X} m 50 50 l S",                                               // wide strokes, one from outside
+    "1850 w -{X} 1000 m {X} 1000 l S",
+    "500 M 2 w 10 50 m 80 52 l 10 54 l {X} 54 l S",                          // a sharp corner
+};
+
+}  // namespace
+
+TEST_CASE("render: a path with points very far away draws as cut by hand, and leaves the rest of the page alone") {
+    const std::string res = "/ExtGState << /G << /CA 0.5 /ca 0.5 >> >>";
+    const std::string rest = " [] 0 d 0.5 g 50.25 50 20 30 re f 1 w 0 G 5 90.5 m 95 88 l S";
+    for (const char* shape : kFarShapes) {
+        const std::string what = shape;
+        auto page = [&](double x) { return onePage("q " + farContents(shape, x) + " Q" + rest, res); };
+        for (const int mode : {0, 1, 2}) {  // compacted at the end, while interpreting, not at all
+            RenderSetup rs;
+            rs.compact = mode != 2;
+            rs.compactLive = mode == 1;
+            const Rendered hand = render(page(1024), rs);
+            CHECK(std::count_if(hand.px.begin(), hand.px.end(), [](uint32_t p) { return p != 0xffffffffu; }) > 600);
+            for (const double x : kFarAt) {
+                if (dashesLost(what, x)) continue;
+                const int d = worstDifference(render(page(x), rs), hand);
+                if (d > 1) printf("  %s, at %g, mode %d: off by %d\n", shape, x, mode, d);
+                CHECK(d <= 1);
+            }
+        }
+    }
+}
+
+TEST_CASE("render: what is drawn beside a path with points very far away is the same to the last bit") {
+    const std::string rest = "0.5 g 50.3 50.7 20 30 re f 1 w 5 90.5 m 95 88 l S 0 0 1 rg 20 70 m 30 95 45 60 47 81 c f";
+    const Rendered alone = render(onePage(rest));
+    for (const double x : kFarAt)
+        for (const char* far : {"{X} 10 m {X} 50 l S ", "{X} {X} 10 10 re f ", "-{X} 200 m 0 200 {X} 300 {X} 200 c B ",
+                                "{X} 10 m 300 20 l 300 {X} l h f "})
+            for (const bool live : {false, true}) {
+                RenderSetup rs;
+                rs.compactLive = live;
+                CHECK(render(onePage(farContents(far, x) + rest), rs).px == alone.px);
+                CHECK(render(onePage(rest + " " + farContents(far, x)), rs).px == alone.px);
+            }
+}
+
+TEST_CASE("render: curves with control points very far away draw as their own lines cut by hand") {
+    for (const double x : kFarAt) {
+        if (x > 1e13) continue;  // the points worked out below are no longer exact
+        const double c[][8] = {{10, 10, 30, 10, x, 40, x, 60},
+                               {10, 80, x, 80, x, 20, 10, 20},
+                               {-x, 30, -x / 3, 30, x / 3, 30, x, 30},
+                               {50, 10, 50, x, 60, x, 60, 10}};
+        for (const auto& p : c) {
+            std::string curve = "3 w " + plain(p[0]) + " " + plain(p[1]) + " m";
+            for (int i = 2; i < 8; ++i) curve += " " + plain(p[i]);
+            // As lines: the part within 2000 units, its parameter in steps that grow with the distance.
+            std::string lines = "3 w 1 j";
+            bool first = true;
+            auto at = [&](double t, double u) {
+                const double w[4] = {u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t};
+                const double px = w[0] * p[0] + w[1] * p[2] + w[2] * p[4] + w[3] * p[6];
+                const double py = w[0] * p[1] + w[1] * p[3] + w[2] * p[5] + w[3] * p[7];
+                if (std::fabs(px) < 4000 && std::fabs(py) < 4000) {
+                    lines += " " + plain(px) + " " + plain(py) + (first ? " m" : " l");
+                    first = false;
+                } else if (!first) {
+                    lines += " S";
+                    first = true;
+                }
+            };
+            at(0, 1);
+            for (double t = 1e-16; t < 0.5; t *= 1.01) at(t, 1 - t);
+            if (std::fabs(p[0] + p[6]) < 1)  // through the middle
+                lines += first ? " -2000 30 m 2000 30 l" : "";
+            for (double u = 0.5; u > 1e-16; u /= 1.01) at(1 - u, u);
+            at(1, 0);
+            lines += " S";
+            for (const bool compact : {true, false}) {
+                RenderSetup rs;
+                rs.compact = compact;
+                const int d = worstDifference(render(onePage(curve + " c S"), rs), render(onePage(lines), rs));
+                if (d > 6) printf("  curve %d at %g: off by %d\n", int(&p - c), x, d);
+                CHECK(d <= 6);
+            }
+        }
+    }
+}
+
+TEST_CASE("render: forms and pattern cells with points very far away draw as cut by hand wherever they are placed") {
+    const std::string uses = "q 1 0 0 1 3 4 cm /F Do Q q 0.3 0.1 -0.1 0.3 60 50 cm /F Do Q q 40 0 0 40 -900 -890 cm /F Do Q "
+                             "/Pattern cs /P scn 5 60 50 35 re f";
+    for (const char* shape : kFarShapes) {
+        const std::string what = shape;
+        if (what.find("/G gs") != std::string::npos) continue;
+        for (const bool instance : {true, false}) {
+            RenderSetup rs;
+            rs.instanceForms = instance;
+            auto page = [&](double x) {
+                const std::string c = farContents(shape, x);
+                return onePage(uses, "/XObject << /F 5 0 R >> /Pattern << /P 6 0 R >>", "",
+                               {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Resources << >>", c),
+                                streamObj("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 40 40] /XStep 45 /YStep 45 "
+                                          "/Matrix [0.5 0 0 0.5 0 0] /Resources << >>", c)});
+            };
+            const Rendered hand = render(page(4096), rs);
+            for (const double x : kFarAt) {
+                if (dashesLost(what, x)) continue;
+                // Drawn into the page's list, turned: near enough to be kept as it is at the first distance, and
+                // at the last ones past what the doubles of the turned points hold.
+                if (!instance && (x < 1.5e6 || x > 1e14)) continue;
+                const int d = worstDifference(render(page(x), rs), hand);
+                if (d > 2) printf("  %s, at %g, instanced %d: off by %d\n", shape, x, int(instance), d);
+                CHECK(d <= 2);
+            }
+        }
+    }
+}
+
 TEST_CASE("render: images are cached at the needed level, evicted by budget and decoded again on zoom") {
     // 400 x 400 RGB with a fine checker (2-sample squares), Flate: drawn at 100 px it needs a quarter of it.
     std::string raw;

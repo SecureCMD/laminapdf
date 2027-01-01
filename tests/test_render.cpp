@@ -795,6 +795,33 @@ TEST_CASE("render: nonzero and even-odd fill rules") {
     CHECK(near(eo.at(15, 50), 0, 0, 255));
 }
 
+TEST_CASE("render: a rectangular clip thinner than a pixel across a pixel edge keeps what it holds") {
+    // 0.7 units tall, across the edge between rows 48 and 49: the page filled inside it leaves the ink of the
+    // rectangle filled alone, and the same rectangle filled inside it shows.
+    const std::string band = "10 50.6 80 0.7 re";
+    for (bool thinFull : {false, true}) {
+        RenderSetup rs;
+        rs.thinFull = thinFull;
+        const Rendered alone = render(onePage("0 g " + band + " f"), rs);
+        const Rendered page = render(onePage("q " + band + " W n 0 g 0 0 100 100 re f Q"), rs);
+        const Rendered same = render(onePage("q " + band + " W n 0 g " + band + " f Q"), rs);
+        CHECK(alone.ok);
+        CHECK(page.ok);
+        CHECK(same.ok);
+        int inkAlone = 0, inkPage = 0, inkSame = 0;
+        for (int y = 44; y < 54; ++y) {
+            inkAlone += 255 - int(alone.at(50, y) & 0xff);
+            inkPage += 255 - int(page.at(50, y) & 0xff);
+            inkSame += 255 - int(same.at(50, y) & 0xff);
+        }
+        const std::string at = thinFull ? "thin lines a pixel wide: " : "thin lines by coverage: ";
+        CHECK_MSG(inkAlone > 100, at + std::to_string(inkAlone));
+        CHECK_MSG(std::abs(inkPage - inkAlone) <= 4, at + std::to_string(inkPage) + " vs " + std::to_string(inkAlone));
+        CHECK_MSG(inkSame > 40, at + std::to_string(inkSame));
+        CHECK(int(page.at(50, 40) & 0xff) == 255);
+    }
+}
+
 TEST_CASE("render: rectangular and path clips") {
     Rendered r = render(onePage("0 0 50 100 re W n 0 1 0 rg 0 0 100 100 re f"));
     CHECK(near(r.at(25, 50), 0, 255, 0));

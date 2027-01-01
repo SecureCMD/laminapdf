@@ -3059,7 +3059,8 @@ private:
         if (!rectBox(d, c, M, b)) return false;
         r[0] = int(std::lround(std::clamp(b[0], -1e6f, 1e6f))); r[1] = int(std::lround(std::clamp(b[1], -1e6f, 1e6f)));
         r[2] = int(std::lround(std::clamp(b[2], -1e6f, 1e6f))); r[3] = int(std::lround(std::clamp(b[3], -1e6f, 1e6f)));
-        return true;
+        // A rectangle thinner than a pixel across a pixel edge rounds to nothing: it clips by its mask.
+        return (r[0] < r[2] || !(b[0] < b[2])) && (r[1] < r[3] || !(b[1] < b[3]));
     }
 
     // A plain clip, then an opaque solid fill, normal blend, of a rectangle that contains the clip's box, drawn

@@ -1960,6 +1960,66 @@ private:
             }
             emit(a); emit(b); emit(cc);
         };
+        // Colours are interpolated in the shading's space (8.7.4.5.5). Lab is far from linear in RGB, where triangles
+        // are filled, so there a triangle is cut in parts small enough for the two to agree. Each edge is cut or not by
+        // its own two ends alone: the triangles on its two sides cut it alike.
+        const bool curved = !byT && cs.kind == CSKind::Lab;
+        auto between = [nc](const V& a, const V& b, float t) {
+            V m{};
+            m.x = a.x * (1 - t) + b.x * t;
+            m.y = a.y * (1 - t) + b.y * t;
+            for (int i = 0; i < nc; ++i) m.c[i] = a.c[i] * (1 - t) + b.c[i] * t;
+            return m;
+        };
+        auto bends = [&](const V& a, const V& b) {
+            const uint32_t ca = colorOf(a.c), cb = colorOf(b.c);
+            for (const float t : {0.5f, 0.25f, 0.75f}) {
+                const uint32_t cm = colorOf(between(a, b, t).c);
+                for (int sh = 0; sh < 24; sh += 8) {
+                    const float straight = float((ca >> sh) & 255) * (1 - t) + float((cb >> sh) & 255) * t;
+                    if (std::fabs(float((cm >> sh) & 255) - straight) > 2.f) return true;
+                }
+            }
+            return false;
+        };
+        auto cutTriangle = [&](auto&& self, const V& a, const V& b, const V& cc, int depth) -> void {
+            const bool more = depth < 6 && S.tri.size() / 2 < maxV / 4;
+            const bool ab = more && bends(a, b), bc = more && bends(b, cc), ca = more && bends(cc, a);
+            if (!ab && !bc && !ca) return triangle(a, b, cc);
+            const V mab = between(a, b, 0.5f), mbc = between(b, cc, 0.5f), mca = between(cc, a, 0.5f);
+            const int next = depth + 1;
+            if (ab && bc && ca) {
+                self(self, a, mab, mca, next);
+                self(self, mab, b, mbc, next);
+                self(self, mca, mbc, cc, next);
+                self(self, mab, mbc, mca, next);
+            } else if (ab && bc) {
+                self(self, mab, b, mbc, next);
+                self(self, a, mab, mbc, next);
+                self(self, a, mbc, cc, next);
+            } else if (bc && ca) {
+                self(self, mbc, cc, mca, next);
+                self(self, b, mbc, mca, next);
+                self(self, b, mca, a, next);
+            } else if (ca && ab) {
+                self(self, mca, a, mab, next);
+                self(self, cc, mca, mab, next);
+                self(self, cc, mab, b, next);
+            } else if (ab) {
+                self(self, a, mab, cc, next);
+                self(self, mab, b, cc, next);
+            } else if (bc) {
+                self(self, b, mbc, a, next);
+                self(self, mbc, cc, a, next);
+            } else {
+                self(self, cc, mca, b, next);
+                self(self, mca, a, b, next);
+            }
+        };
+        auto fillTriangle = [&](const V& a, const V& b, const V& cc) {
+            if (curved) cutTriangle(cutTriangle, a, b, cc, 0);
+            else triangle(a, b, cc);
+        };
         int vbits = 2 * bpc + nc * bpcomp;
         if (S.type == 4) {
             // other readers start each vertex on a byte boundary
@@ -1974,12 +2034,30 @@ private:
                 if (f == 0 || have < 3) {
                     if (f == 0 && have >= 3) have = 0;
                     (have == 0 ? va : have == 1 ? vb : vc) = nv;
-                    if (++have == 3) triangle(va, vb, vc);
+                    if (++have == 3) fillTriangle(va, vb, vc);
                     continue;
                 }
                 if (f == 1) { va = vb; vb = vc; vc = nv; }
                 else { vb = vc; vc = nv; }  // f == 2: (va, vc, new)
-                triangle(va, vb, vc);
+                fillTriangle(va, vb, vc);
+            }
+        } else if (S.type == 5 && curved) {  // as triangles, to be cut
+            const int vpr = inum("VerticesPerRow");
+            if (vpr < 2 || size_t(vpr) > maxV) return false;
+            std::vector<V> above, row;
+            while (B.has(vbits)) {
+                row.clear();
+                for (int i = 0; i < vpr && B.has(vbits); ++i) {
+                    row.emplace_back();
+                    readV(row.back());
+                }
+                if (row.size() < size_t(vpr)) break;
+                for (size_t i = 0; i + 1 < above.size(); ++i) {
+                    fillTriangle(above[i], above[i + 1], row[i]);
+                    fillTriangle(above[i + 1], row[i + 1], row[i]);
+                }
+                if (out_.dropped & kDropMeshSize) break;
+                std::swap(above, row);
             }
         } else if (S.type == 5) {
             int vpr = inum("VerticesPerRow");
@@ -2118,7 +2196,7 @@ private:
                     pt[2][1] = I(3, 0, 3, 1, 2, 0, 3, 3, 0, 0, 0, 1, 2, 3, 0, 3, 0, 0);
                     pt[2][2] = I(3, 3, 3, 2, 2, 3, 3, 0, 0, 3, 0, 2, 2, 0, 0, 0, 0, 0);
                 }
-                tessellate(pt, col, nc, prep, put, S);
+                tessellate(pt, col, nc, curved, fillTriangle, prep, put, S);
                 std::copy(&pt[0][0], &pt[0][0] + 16, &prevP[0][0]);
                 std::copy(&col[0][0], &col[0][0] + 4 * N, &prevC[0][0]);
                 havePrev = true;
@@ -2156,8 +2234,9 @@ private:
         }
     }
 
-    template <class P, int N, class Prep, class Put>
-    void tessellate(const P (&pt)[4][4], const float (&col)[4][N], int nc, Prep& prep, Put& put, Shading& S) {
+    template <class P, int N, class Fill, class Prep, class Put>
+    void tessellate(const P (&pt)[4][4], const float (&col)[4][N], int nc, bool curved, Fill& fill, Prep& prep, Put& put,
+                    Shading& S) {
         // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
         // the shading matrix): the patch on the other side of an edge works out the same number from the same
         // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
@@ -2177,8 +2256,8 @@ private:
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
         // A parallelogram with its control points at the thirds and colours that vary linearly is drawn exactly by
-        // two triangles.
-        {
+        // two triangles, unless the space is not linear in RGB.
+        if (!curved) {
             const double tol = 1e-5 * std::max(double(std::max(x1 - x0, y1 - y0)), 1e-30);
             bool affine = true;
             for (int a = 0; a < 4 && affine; ++a)
@@ -2249,6 +2328,16 @@ private:
         snap(1, eV1, NU);
         snap(2, eU0, NV);
         snap(3, eU1, NV);
+        if (curved) {
+            for (int j = 0; j < NV; ++j)
+                for (int i = 0; i < NU; ++i) {
+                    const V* q = &g[size_t(j * (NU + 1) + i)];
+                    const V* r = q + (NU + 1);
+                    fill(q[0], q[1], r[0]);
+                    fill(q[1], r[1], r[0]);
+                }
+            return;
+        }
         std::vector<MeshE> e(g.size());
         for (size_t k = 0; k < g.size(); ++k) e[k] = prep(g[k]);
         for (int j = 0; j < NV; ++j)

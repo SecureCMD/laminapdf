@@ -6816,9 +6816,10 @@ private:
     static constexpr int kPtTexSide = 16384;
     static constexpr double kPtDirectSide = 2048;  // texels: larger copies are evaluated at their points
     // Texels per side of a group texture at least: every copy of a form at one scale reads the same texels, so
-    // their lattice's error is the same in all of them and does not average out; 256 x 256 points keep it below
-    // the rest of the gap however small the copies are.
-    static constexpr double kPtMinSide = 256;
+    // their lattice's error is the same in all of them and does not average out. 512 x 512 points keep it below
+    // the rest of the gap however small the copies are; more still lowers it a little, but every level of groups
+    // inside groups pays for the texels whether or not its copies need them.
+    static constexpr double kPtMinSide = 512;
 
     static Mat invertMat(const Mat& m) {
         const double det = m.a * m.d - m.b * m.c;

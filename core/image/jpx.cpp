@@ -5,6 +5,7 @@
 #include <openjpeg.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -93,7 +94,9 @@ struct Codec {
         prm.cp_reduce = OPJ_UINT32(std::max(0, reduce));
         if (indices) prm.flags |= OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG;
         if (!opj_setup_decoder(codec, &prm)) return false;
-        if (reduce >= 0) opj_codec_set_threads(codec, nthreads > 0 ? nthreads : jpxThreads());
+        // One thread is the caller's own: OpenJPEG would start a worker for it and wait on it at every code-block.
+        const int t = nthreads > 0 ? nthreads : jpxThreads();
+        if (reduce >= 0) opj_codec_set_threads(codec, t > 1 ? t : 0);
         src = {d, n, 0};
         stream = opj_stream_create(1 << 16, OPJ_TRUE);
         if (!stream) return false;
@@ -174,15 +177,18 @@ struct CompPlane {
     std::vector<OPJ_INT32> data;
 };
 
-constexpr int64_t kJpxPiecesMinPx = int64_t(1) << 18;  // pixels from which a tiled image is decoded in pieces
+constexpr int64_t kJpxPiecesMinPx = int64_t(1) << 16;  // pixels from which a tiled image is decoded in pieces
 
-// A whole image decoded as rectangles of whole tiles on up to 'n' threads, each with its own codec on one thread,
+// A whole image decoded as rectangles of whole tiles on up to 'n' threads, each piece with its own codec on one thread,
 // then put together. Tiles are coded independently (ISO 15444-1 B.3), and a decode area on tile boundaries takes
 // exactly the samples of those tiles, at any resolution reduction: the same samples as one decode of the whole.
 // False (the caller then decodes it whole) when the grid does not split, or any piece fails or does not fit.
 bool decodeTilePieces(const uint8_t* data, size_t len, int reduce, bool raw, const opj_image_t& hdr, const TileGrid& g,
                       int n, std::vector<CompPlane>& planes) {
-    const int bandsY = std::min(n, g.ny), bandsX = std::min(std::max(1, n / bandsY), g.nx);
+    // More pieces than threads, taken in turn, so that a short last row of tiles does not leave threads idle: each
+    // row of tiles (or band of rows) cut across into columns, about three pieces per thread.
+    const int want = 3 * n;
+    const int bandsY = std::min(want, g.ny), bandsX = std::min(std::max(1, want / bandsY), g.nx);
     if (bandsY * bandsX < 2) return false;
     struct Piece { int64_t x0, y0, x1, y1; std::vector<CompPlane> comps; bool ok = false; };
     std::vector<Piece> pieces;
@@ -220,9 +226,13 @@ bool decodeTilePieces(const uint8_t* data, size_t len, int reduce, bool raw, con
         }
         p.ok = true;
     };
+    std::atomic<size_t> next{0};  // at most n codecs at once: one per thread, one piece after another
+    auto worker = [&] {
+        for (size_t k; (k = next.fetch_add(1)) < pieces.size();) run(pieces[k]);
+    };
     std::vector<std::thread> pool;
-    for (size_t k = 1; k < pieces.size(); ++k) pool.emplace_back(run, std::ref(pieces[k]));
-    run(pieces[0]);
+    for (int k = 1; k < std::min<int>(n, int(pieces.size())); ++k) pool.emplace_back(worker);
+    worker();
     for (auto& t : pool) t.join();
     for (const Piece& p : pieces)
         if (!p.ok || p.comps.size() != hdr.numcomps) return false;
@@ -286,7 +296,13 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
     }
     // The samples of each component: from pieces of whole tiles decoded side by side, or from one decode.
     std::vector<CompPlane> pieces;
+    // Pieces are decoded one codec per thread, each on that thread alone: as many as the machine has, within the
+    // caller's limit (ThreadLimit). Phones keep the count threads() gives them.
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
     const int nthreads = jpxThreads();
+#else
+    const int nthreads = ThreadLimit::cap(int(std::clamp(std::thread::hardware_concurrency(), 1u, 64u)));
+#endif
     const bool split = !area && nthreads > 1 && grid.nx * int64_t(grid.ny) >= 2 && grid.dx > 0 && grid.dy > 0 &&
                        int64_t(info.w) * info.h >= kJpxPiecesMinPx &&
                        decodeTilePieces(data, len, reduce, raw, hdr, grid, nthreads, pieces);

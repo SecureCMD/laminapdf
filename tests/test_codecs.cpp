@@ -300,6 +300,7 @@ TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples
         {1024, 768, 1, 128, OPJ_RPCL, true, false, false},    // tile-parts, resolution first
         {900, 700, 3, 200, OPJ_PCRL, false, true, false},     // a progression order change in every tile
         {777, 1001, 3, 160, OPJ_CPRL, true, false, true},     // reversible, component first
+        {300, 260, 1, 128, OPJ_LRCP, false, false, false},    // small: 3 x 3 tiles just over the least size
         {800, 640, 3, 0, OPJ_LRCP, false, false, false},      // one tile: decoded whole either way
     };
     if (leyenda::jpxThreads() < 2) return;  // one core: nothing is decoded in pieces
@@ -312,6 +313,12 @@ TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples
             {
                 const leyenda::ThreadLimit one(1);  // one thread: one decode of the whole image
                 CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, whole));
+            }
+            {
+                const leyenda::ThreadLimit three(3);  // another cut: three threads
+                leyenda::JpxImage third;
+                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, third));
+                CHECK(third.px == whole.px);
             }
             CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, pieces));
             CHECK_EQ(pieces.w, whole.w);

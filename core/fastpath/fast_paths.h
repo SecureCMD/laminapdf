@@ -29,6 +29,8 @@ enum FastPath : uint32_t {
                                    // the 32 KB behind it are known
     kFastImageBox = 1u << 17,      // upright images drawn 8 times smaller or more: an exact box to the pixels (judged)
     kFastReduce = 1u << 18,        // images reduced while decoding: block means without divisions, rows on several threads
+    kFastCoverRows = 1u << 19,     // opaque outlines (a rectangle, one wide stroke segment with its caps) that cover the clip's rows
+                                   // whole: those rows drawn as the sweep draws them, without their edges
     kFastAll = 0xffffffffu,
 };
 

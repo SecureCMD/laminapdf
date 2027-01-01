@@ -100,6 +100,7 @@ struct RasterStats {
     uint64_t tinyShapes = 0;  // paths drawn by the fast path for clouds of tiny shapes (per band)
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
     uint64_t rowsDeferred = 0;  // fast path for clip chains: band rows a fill left pending
+    uint64_t coverRows = 0;     // fast path kFastCoverRows: band rows drawn without the edges of the shape covering them
     uint64_t ringRows = 0;  // fast path for chains of star-shaped clips: band rows copied from the settled page
     uint64_t needleFills = 0;  // fills drawn by the fast path for needles (kFastCrossingPath; per band)
     uint64_t fastPointGroups = 0;  // point-sampled groups (per band) drawn by fast path kFastPointQuadrature

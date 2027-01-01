@@ -17,7 +17,8 @@ class TextSink;
 // InterpOptions::strict: behaviours of ISO 32000 that are off by default (the same values as LP_STRICT_*).
 enum : uint32_t {
     kStrictTextKnockout = 1,        // TK (9.3.8): the glyphs of one text object do not composite with each other
-    kStrictDefaultColorSpaces = 2,  // DefaultGray, DefaultRGB, DefaultCMYK replace the device spaces (8.6.5.6)
+    kStrictDefaultColorSpaces = 2,  // DefaultGray, DefaultRGB, DefaultCMYK replace the device spaces (8.6.5.6),
+                                    // even with InterpOptions::defaultColorSpaces off (they are on by default)
     kStrictType3RenderModes = 4,    // Type 3 glyphs are painted in every text rendering mode
     kStrictDeepNesting = 8,         // forms, Type 3 glyphs and soft masks nest without the depth limit
     kStrictPointBlend = 16,         // nonlinear blend modes over detail finer than a pixel: blended point by point
@@ -27,6 +28,9 @@ enum : uint32_t {
 
 struct InterpOptions {
     bool instanceForms = true;
+    // DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device spaces they name (8.6.5.6), for
+    // colours, images and shadings; off, only kStrictDefaultColorSpaces applies them.
+    bool defaultColorSpaces = true;
     bool annotations = true;     // draw annotation normal appearances (PDF 12.5.5)
     bool formsOnly = false;      // of the annotations, draw only widgets (form fields)
     // RenderIntent: which annotations are drawn by their flags (view: not Hidden or NoView; print and export:

@@ -28,6 +28,7 @@
 #include "fastpath/fast_paths.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "cmyk_profile.h"
 #include "pdf_builder.h"
 #include "cpu/cpu.h"
 #include "fastpath/fast_clip_rings.h"
@@ -111,6 +112,7 @@ struct RenderSetup {
     size_t page = 0;               // the page drawn
     uint32_t fastPaths = kFastAll; // FastPath bits for interpreter and raster
     uint32_t strict = 0;           // InterpOptions::strict
+    bool defaultColorSpaces = InterpOptions{}.defaultColorSpaces;
     uint32_t paper = 0xffffffffu;  // the backdrop, painted before drawing
     bool bandPaper = false;        // paper painted by the bands as they draw (RasterOptions::background), over junk
     const std::atomic<bool>* cancel = nullptr;
@@ -139,6 +141,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     io.instanceForms = rs.instanceForms;
     io.fastPaths = rs.fastPaths;
     io.strict = rs.strict;
+    io.defaultColorSpaces = rs.defaultColorSpaces;
     const Page pg = doc->page(rs.page);
     interpretPage(*doc, pg, r.pd, io);
     if (rs.compact) compactDL(r.pd);
@@ -8578,7 +8581,7 @@ const std::string kGreen =
     streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ pop pop pop pop 0 1 0 }");
 }  // namespace
 
-TEST_CASE("render: strict default colour spaces replace the device spaces") {
+TEST_CASE("render: default colour spaces replace the device spaces, unless turned off") {
     // Objects 5-8: a form and a pattern with their own defaults, a form without resources, a shading. 9, 10: the
     // functions of the defaults.
     const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ColorSpace << " +
@@ -8609,7 +8612,9 @@ TEST_CASE("render: strict default colour spaces replace the device spaces") {
     // Objects: 5 form F, 6 pattern P, 7 bare form B, 8 shading, 9 turn, 10 green, 11 form D.
     const std::string pdf = onePage(page, "/XObject << /F 5 0 R /D 11 0 R >> /Pattern << /P 6 0 R >>", "",
                                     {form, pattern, bare, shading, kTurn, kGreen, d});
-    const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictDefaultColorSpaces));
+    RenderSetup off;
+    off.defaultColorSpaces = false;
+    const Rendered plain = render(pdf, off), strict = render(pdf);
     CHECK(plain.ok);
     CHECK(strict.ok);
     // Rows: page y 10 -> device row 90, 30 -> 70, 70 -> 30.
@@ -8632,11 +8637,183 @@ TEST_CASE("render: strict default colour spaces replace the device spaces") {
     CHECK(near(strict.at(10, 30), 0, 255, 0));    // F's own defaults
     CHECK(near(strict.at(70, 30), 0, 255, 0));    // P's own defaults
     CHECK(near(strict.at(90, 30), 255, 0, 0));    // the page has none
-    // The other strict behaviours change nothing here.
-    CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictDefaultColorSpaces)).px == plain.px);
+    // The strict bit applies them even when they are turned off; the other strict behaviours change nothing here.
+    RenderSetup forced = off;
+    forced.strict = kStrictDefaultColorSpaces;
+    CHECK(render(pdf, forced).px == strict.px);
+    CHECK(render(pdf, strictSetup(kStrictDefaultColorSpaces)).px == strict.px);
+    CHECK(render(pdf, strictSetup(kStrictAll & ~kStrictDefaultColorSpaces)).px == strict.px);
+    off.strict = kStrictAll & ~kStrictDefaultColorSpaces;
+    CHECK(render(pdf, off).px == plain.px);
     // A default with the wrong number of components is not used.
     const std::string wrong = onePage("1 0 0 rg 0 0 100 100 re f", "/ColorSpace << /DefaultRGB /DeviceGray >>");
-    CHECK(near(render(wrong, strictSetup(kStrictDefaultColorSpaces)).at(50, 50), 255, 0, 0));
+    CHECK(near(render(wrong).at(50, 50), 255, 0, 0));
+}
+
+namespace {
+// ICC profiles unlike the device conversions, for the default colour spaces: a linear grey (D50), an RGB with the
+// Adobe RGB (1998) primaries and gamma 2.2, and a CMYK profile.
+std::string iccOf(cmsHPROFILE p) {
+    cmsUInt32Number n = 0;
+    cmsSaveProfileToMem(p, nullptr, &n);
+    std::string icc(n, '\0');
+    cmsSaveProfileToMem(p, icc.data(), &n);
+    cmsCloseProfile(p);
+    return icc;
+}
+std::string grayIcc() {
+    cmsToneCurve* c = cmsBuildGamma(nullptr, 1.0);
+    const std::string icc = iccOf(cmsCreateGrayProfile(cmsD50_xyY(), c));
+    cmsFreeToneCurve(c);
+    return icc;
+}
+std::string wideRgbIcc() {
+    cmsCIExyY white = {0.3127, 0.3290, 1.0};
+    cmsCIExyYTRIPLE prim = {{0.64, 0.33, 1}, {0.21, 0.71, 1}, {0.15, 0.06, 1}};
+    cmsToneCurve* c = cmsBuildGamma(nullptr, 2.2);
+    cmsToneCurve* tc[3] = {c, c, c};
+    const std::string icc = iccOf(cmsCreateRGBProfile(&white, &prim, tc));
+    cmsFreeToneCurve(c);
+    return icc;
+}
+std::string cmykIcc() {
+    const std::vector<uint8_t> p = test::cmykProfile(96, 70);
+    return std::string(p.begin(), p.end());
+}
+int maxDiff(uint32_t a, uint32_t b) {
+    int m = 0;
+    for (int k = 0; k < 24; k += 8) m = std::max(m, std::abs(int(a >> k & 0xff) - int(b >> k & 0xff)));
+    return m;
+}
+}  // namespace
+
+TEST_CASE("render: an ICC-based default colour space colours device colours and images as that space does") {
+    // For each device space: a colour set by operator and a one-sample image, under Default<X> = [/ICCBased];
+    // the same drawn in that ICC space by name must give the same pixels, and the device colour others.
+    struct Case {
+        const char* key;
+        int n;
+        std::string icc, op, sc, sample, device;
+    };
+    const Case cases[] = {
+        {"DefaultGray", 1, grayIcc(), "0.5 g", "0.5", std::string("\x80", 1), "DeviceGray"},
+        {"DefaultRGB", 3, wideRgbIcc(), "0.2 0.7 0.3 rg", "0.2 0.7 0.3", "\x33\xb3\x4d", "DeviceRGB"},
+        {"DefaultCMYK", 4, cmykIcc(), "0.6 0.1 0.5 0.1 k", "0.6 0.1 0.5 0.1", "\x99\x1a\x80\x1a", "DeviceCMYK"},
+    };
+    for (const Case& k : cases) {
+        const std::string icc = streamObj("/N " + std::to_string(k.n), k.icc);
+        for (const bool image : {false, true}) {
+            const std::string what = std::string(k.key) + (image ? " image" : " colour");
+            // Objects: 5 the profile, 6 the image (its colour space named, or the device one).
+            auto page = [&](bool named) {
+                const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                                                  "/ColorSpace " + std::string(named ? "[/ICCBased 5 0 R]" : "/" + std::string(k.device)),
+                                                  k.sample);
+                const std::string content = image ? "q 100 0 0 100 0 0 cm /Im Do Q"
+                                          : named ? "/CS0 cs " + k.sc + " sc 0 0 100 100 re f" : k.op + " 0 0 100 100 re f";
+                const std::string res = "/XObject << /Im 6 0 R >> /ColorSpace << " +
+                                        std::string(named ? "/CS0" : "/" + std::string(k.key)) + " [/ICCBased 5 0 R] >>";
+                return onePage(content, res, "", {icc, img});
+            };
+            const Rendered def = render(page(false)), named = render(page(true));
+            RenderSetup off;
+            off.defaultColorSpaces = false;
+            const Rendered dev = render(page(false), off);
+            CHECK_MSG(def.ok && named.ok && dev.ok, what);
+            CHECK_MSG(def.px == named.px, what);
+            CHECK_MSG(maxDiff(def.at(50, 50), dev.at(50, 50)) > 10, what);  // the profile is not the device conversion
+        }
+    }
+}
+
+TEST_CASE("render: a DeviceRGB JPEG under an ICC-based DefaultRGB is drawn in that profile") {
+    // A scanned page: a DeviceRGB JPEG filling the page under /DefaultRGB in a wide-gamut profile. Its green
+    // must come out as the profile's, as if the image named the profile itself; turned off, as device RGB.
+    const std::string icc = streamObj("/N 3", wideRgbIcc());
+    const std::string jpeg = jpegOf(16, 16, 3, {40, 170, 60}, JCS_RGB, JCS_YCbCr);
+    auto page = [&](const std::string& cs) {
+        return onePage("q 100 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 6 0 R >> /ColorSpace << /DefaultRGB [/ICCBased 5 0 R] >>", "",
+                       {icc, streamObj("/Type /XObject /Subtype /Image /Width 16 /Height 16 /BitsPerComponent 8 /ColorSpace " +
+                                           cs + " /Filter /DCTDecode",
+                                       jpeg)});
+    };
+    const Rendered def = render(page("/DeviceRGB")), named = render(page("[/ICCBased 5 0 R]"));
+    RenderSetup off;
+    off.defaultColorSpaces = false;
+    const Rendered dev = render(page("/DeviceRGB"), off);
+    CHECK(def.ok);
+    CHECK(def.px == named.px);
+    CHECK(maxDiff(def.at(50, 50), dev.at(50, 50)) > 20);
+    CHECK(maxDiff(dev.at(50, 50), 0xff3caa28u) <= 3);  // device RGB: the samples as they are
+}
+
+TEST_CASE("render: default colour spaces give the same page read in parallel as read at once") {
+    // Colours by operator, by cs and images under all three defaults (kDefaults), over many segments; fills before
+    // any colour is set, and colours set once and used in later segments.
+    std::string s = "0 0 5 5 re f 5 0 5 5 re f 0 1 0 rg ";
+    for (int i = 0; i < 60; ++i) s += std::to_string(i % 20 * 5) + " 95 5 5 re f ";
+    for (int i = 0; i < 400; ++i) {
+        const std::string x = std::to_string(i % 10 * 10), y = std::to_string(i / 10 % 10 * 10);
+        switch (i % 5) {
+            case 0: s += "0." + std::to_string(i % 9) + " g "; break;
+            case 1: s += "1 0." + std::to_string(i % 7) + " 0 rg "; break;
+            case 2: s += "0 0 0." + std::to_string(i % 8) + " 0 k "; break;
+            case 3: s += "/DeviceRGB cs 0 1 0." + std::to_string(i % 6) + " sc "; break;
+            default: s += "q 10 0 0 10 " + x + " " + y + " cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 00ff80> EI Q "; break;
+        }
+        s += x + " " + y + " 10 10 re f\n";
+    }
+    const std::string pdf = onePage(s, "/ColorSpace << " + kDefaults + " >>", "", {"<< >>", "<< >>", "<< >>", "<< >>", kTurn, kGreen});
+    leyenda::g_parLexMode = 2;
+    const Rendered one = render(pdf);
+    leyenda::g_parLexMode = 1;
+    leyenda::g_parInterpMode = 1;
+    for (const uint32_t ops : {3u, 17u, 200u}) {
+        leyenda::g_parInterpOps = ops;
+        const Rendered par = render(pdf);
+        CHECK_MSG(par.ok && par.px == one.px, std::to_string(ops) + " operators a segment");
+    }
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
+    RenderSetup off;
+    off.defaultColorSpaces = false;
+    CHECK(render(pdf, off).px != one.px);  // the defaults change this page
+}
+
+TEST_CASE("render: ICC-based default colour spaces resolved by many segments at once give the page read at once") {
+    // Every segment meets the three ICC-based defaults first, with no transform made yet: each render has its own
+    // colour store, so the segments' threads make and share them at the same time.
+    std::string s;
+    for (int i = 0; i < 600; ++i) {
+        const std::string x = std::to_string(i % 20 * 5), y = std::to_string(i / 20 % 20 * 5);
+        switch (i % 4) {
+            case 0: s += "0." + std::to_string(i % 9) + " g "; break;
+            case 1: s += "0.2 0." + std::to_string(i % 7) + " 0.6 rg "; break;
+            case 2: s += "0.1 0.5 0." + std::to_string(i % 8) + " 0.2 k "; break;
+            default: s += "q 5 0 0 5 " + x + " " + y + " cm /Im Do Q "; break;
+        }
+        s += x + " " + y + " 5 5 re f\n";
+    }
+    // Objects: 5-7 the profiles, 8 the image.
+    const std::string pdf = onePage(s, "/XObject << /Im 8 0 R >> /ColorSpace << /DefaultGray [/ICCBased 5 0 R] "
+                                       "/DefaultRGB [/ICCBased 6 0 R] /DefaultCMYK [/ICCBased 7 0 R] >>", "",
+                                    {streamObj("/N 1", grayIcc()), streamObj("/N 3", wideRgbIcc()),
+                                     streamObj("/N 4", cmykIcc()),
+                                     streamObj("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 "
+                                               "/ColorSpace /DeviceRGB", std::string("\x20\xc0\x40\xe0\x30\x90", 6))});
+    leyenda::g_parLexMode = 2;
+    const Rendered one = render(pdf);
+    CHECK(one.ok);
+    leyenda::g_parLexMode = 1;
+    leyenda::g_parInterpMode = 1;
+    for (int round = 0; round < 4; ++round)
+        for (const uint32_t ops : {2u, 9u, 50u}) {
+            leyenda::g_parInterpOps = ops;
+            const Rendered par = render(pdf);
+            CHECK_MSG(par.ok && par.px == one.px, std::to_string(ops) + " operators a segment");
+        }
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
 }
 
 TEST_CASE("render: strict Type 3 render modes paint Type 3 glyphs in every mode") {

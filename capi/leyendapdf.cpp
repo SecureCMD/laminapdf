@@ -221,6 +221,7 @@ struct lp_document {
     std::atomic<bool> dirty{false};
     std::atomic<int> pdfx{-1};  // a PDF/X document (-1: not checked yet)
     std::atomic<uint32_t> strict{0};  // LP_STRICT_* bits pages are loaded with
+    std::atomic<uint32_t> compat{0};  // LP_COMPAT_* bits pages are loaded with
     // Colour stores of pages with their own /OutputIntents, by the intent's profile stream (null: no CMYK
     // profile there). Kept with the document: the image stores made for them refer to them.
     std::mutex pageColorMu;
@@ -301,6 +302,7 @@ struct lp_page {
     int intent = LP_INTENT_VIEW;  // from the load options
     bool annotations = true, formsOnly = false;  // from the load options
     uint32_t strict = 0;          // the document's LP_STRICT_* bits when loaded
+    uint32_t compat = 0;          // and its LP_COMPAT_* bits
     uint64_t gen = 0;             // the page's generation when loaded
     Page page;
     PageDL pd;
@@ -443,7 +445,13 @@ bool openSized(const lp_open_options* o) { return o && o->size >= offsetof(lp_op
 uint32_t strictOf(const lp_open_options* o) {
     return o && o->size >= offsetof(lp_open_options, strict) + sizeof o->strict ? o->strict : 0;
 }
-bool strictValid(const lp_open_options* o) { return (strictOf(o) & ~uint32_t(LP_STRICT_ALL)) == 0; }
+// Open options from before 'compat' are taken as none.
+uint32_t compatOf(const lp_open_options* o) {
+    return o && o->size >= offsetof(lp_open_options, compat) + sizeof o->compat ? o->compat : 0;
+}
+bool strictValid(const lp_open_options* o) {
+    return (strictOf(o) & ~uint32_t(LP_STRICT_ALL)) == 0 && (compatOf(o) & ~uint32_t(LP_COMPAT_ALL)) == 0;
+}
 
 // Progress and cancellation of an open.
 Progress progressOf(const lp_open_options* o) {
@@ -467,7 +475,7 @@ private:
 };
 
 lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out,
-                     Progress* progress = nullptr, uint32_t strict = 0) {
+                     Progress* progress = nullptr, uint32_t strict = 0, uint32_t compat = 0) {
     std::string err;
     std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "", progress);
     if (!doc) return fail(openStatus(err), err.empty() ? "cannot open document" : err.c_str());
@@ -480,6 +488,7 @@ lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const cha
     d->images->color = d->color.get();
     d->doc = std::move(doc);
     d->strict.store(strict);
+    d->compat.store(compat);
     setPageCount(d.get(), d->doc->pageCount(), true);
     ctx->refs.fetch_add(1);
     {
@@ -1217,7 +1226,7 @@ void lp_reader_init(lp_reader* r) {
 lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open_options* o, lp_document** out) {
     if (!ctx || !path || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !openSized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
-    if (!strictValid(o)) return fail(LP_ERR_ARGUMENT, "unknown strict bits");
+    if (!strictValid(o)) return fail(LP_ERR_ARGUMENT, "unknown strict or compat bits");
     LP_GUARD_BEGIN
     const char* password = o ? o->password : nullptr;
     Progress pr = progressOf(o);
@@ -1229,7 +1238,7 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open
     if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
     auto src = mapFile(path, err);
     if (!src) return fail(LP_ERR_IO, err.c_str());
-    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o));
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o), compatOf(o));
     if (s == LP_OK) (*out)->file = std::move(stamp);
     return s;
     LP_GUARD_END
@@ -1238,7 +1247,7 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open
 lp_status lp_document_open_fd(lp_context* ctx, int fd, const lp_open_options* o, lp_document** out) {
     if (!ctx || fd < 0 || !out) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
     if (o && !openSized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
-    if (!strictValid(o)) return fail(LP_ERR_ARGUMENT, "unknown strict bits");
+    if (!strictValid(o)) return fail(LP_ERR_ARGUMENT, "unknown strict or compat bits");
     LP_GUARD_BEGIN
     const char* password = o ? o->password : nullptr;
     Progress pr = progressOf(o);
@@ -1250,7 +1259,7 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const lp_open_options* o,
 #else
     if (!src) return fail(LP_ERR_IO, err.c_str());
 #endif
-    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o));
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o), compatOf(o));
 #ifndef _WIN32
     if (s == LP_OK) {
         FileStamp& f = (*out)->file;
@@ -1267,12 +1276,12 @@ lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t leng
                                   void (*release)(void*), void* user, lp_document** out) {
     if (!ctx || (!data && length) || !out) return fail(LP_ERR_ARGUMENT, "null argument");
     if (o && !openSized(o)) return fail(LP_ERR_ARGUMENT, "options size too small");
-    if (!strictValid(o)) return fail(LP_ERR_ARGUMENT, "unknown strict bits");
+    if (!strictValid(o)) return fail(LP_ERR_ARGUMENT, "unknown strict or compat bits");
     LP_GUARD_BEGIN
     Progress pr = progressOf(o);
     lp_status s = pr.cancelled() ? fail(LP_ERR_CANCELLED, "cancelled")
                                  : openSource(ctx, borrowMemory(static_cast<const uint8_t*>(data), length),
-                                              o ? o->password : nullptr, out, &pr, strictOf(o));
+                                              o ? o->password : nullptr, out, &pr, strictOf(o), compatOf(o));
     if (s != LP_OK) {
         if (release) release(user);
         return s;
@@ -1286,7 +1295,7 @@ lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t leng
 lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const lp_open_options* o, lp_document** out) {
     if (!ctx || !sized(r) || !r->read || !out || (o && !openSized(o)) || !strictValid(o)) {
         if (r && r->close) r->close(r->user);
-        return fail(LP_ERR_ARGUMENT, "null argument or reader, options size too small or unknown strict bits");
+        return fail(LP_ERR_ARGUMENT, "null argument or reader, options size too small or unknown strict or compat bits");
     }
     struct Closer {
         const lp_reader* r;
@@ -1308,7 +1317,7 @@ lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const lp_
     }
     if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
     pr.report(kStageRead, n, n, true);
-    return openSource(ctx, adoptMemory(std::move(buf), n), o ? o->password : nullptr, out, &pr, strictOf(o));
+    return openSource(ctx, adoptMemory(std::move(buf), n), o ? o->password : nullptr, out, &pr, strictOf(o), compatOf(o));
     LP_GUARD_END
 }
 
@@ -1322,6 +1331,15 @@ lp_status lp_document_set_strict(lp_document* doc, uint32_t bits) {
 }
 
 uint32_t lp_document_strict(const lp_document* doc) { return doc ? doc->strict.load() : 0; }
+
+lp_status lp_document_set_compat(lp_document* doc, uint32_t bits) {
+    if (!doc) return fail(LP_ERR_ARGUMENT, "null document");
+    if (bits & ~uint32_t(LP_COMPAT_ALL)) return fail(LP_ERR_ARGUMENT, "unknown compat bits");
+    doc->compat.store(bits);
+    return LP_OK;
+}
+
+uint32_t lp_document_compat(const lp_document* doc) { return doc ? doc->compat.load() : 0; }
 
 struct lp_loader {
     lp_context* ctx = nullptr;
@@ -1706,6 +1724,8 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
         io.intent = pg->intent;
         io.strict = d->strict.load();
         pg->strict = io.strict;
+        pg->compat = d->compat.load();
+        io.defaultColorSpaces = !(pg->compat & LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
         pg->annotations = io.annotations;
         pg->formsOnly = io.formsOnly;
         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
@@ -2339,6 +2359,7 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
             io.formsOnly = page->formsOnly;
             io.intent = page->intent;
             io.strict = page->strict;
+            io.defaultColorSpaces = !(page->compat & LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
             io.cancel = p->cancel ? &p->cancel->fired : nullptr;
             std::shared_lock<std::shared_mutex> ul(d->use);
             if (!buildSeparations(*d->doc, page->page, page->pd, io, *s)) return fail(LP_ERR_CANCELLED, "cancelled");
@@ -3024,6 +3045,7 @@ lp_status searchPages(lp_document* d, const char* query, const lp_search_options
             io.cancel = cancel ? &cancel->fired : nullptr;
             io.text = &sink;
             io.strict = d->strict.load();
+            io.defaultColorSpaces = !(d->compat.load() & LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
         TextPage tp(sink, &pd.ocgHidden);
@@ -9393,7 +9415,7 @@ lp_status lp_document_open_revision(lp_document* d, int i, const char* password,
         if (d->doc->repaired() || i < 0 || size_t(i) >= revs.size()) return fail(LP_ERR_ARGUMENT, "no such revision");
         end = revs[size_t(i)].end;
     }
-    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out, nullptr, d->strict.load());
+    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out, nullptr, d->strict.load(), d->compat.load());
     LP_GUARD_END
 }
 
@@ -9635,6 +9657,7 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
             io.cancel = cancel ? &cancel->fired : nullptr;
             io.text = &sink;
             io.strict = d->strict.load();
+            io.defaultColorSpaces = !(d->compat.load() & LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
         TextPage tp(sink, &pd.ocgHidden);

@@ -179,6 +179,7 @@ internal unsafe struct OpenOptions
     public delegate* unmanaged[Cdecl]<void*, int, ulong, ulong, void> progress;
     public void* progress_user;
     public uint strict;
+    public uint compat;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -1226,6 +1227,8 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial int lp_document_is_dirty(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial Status lp_document_set_strict(DocumentHandle doc, uint bits);
     [LibraryImport(Lib)] internal static partial uint lp_document_strict(DocumentHandle doc);
+    [LibraryImport(Lib)] internal static partial Status lp_document_set_compat(DocumentHandle doc, uint bits);
+    [LibraryImport(Lib)] internal static partial uint lp_document_compat(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial Status lp_document_undo(DocumentHandle doc, out int page);
     [LibraryImport(Lib)] internal static partial Status lp_document_redo(DocumentHandle doc, out int page);
     [LibraryImport(Lib)] internal static partial int lp_document_undo_count(DocumentHandle doc);

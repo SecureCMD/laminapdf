@@ -560,15 +560,8 @@ private:
         if (chain.damaged) problem(kProblemStreamData);
     }
 
-    // Strict behaviours the parallel interpretation does not follow: text knockout, and default colour spaces in
-    // the page's resources.
-    bool serialOnly(const Dict* res) {
-        if (opt_.strict & kStrictTextKnockout) return true;
-        if (!(opt_.strict & kStrictDefaultColorSpaces) || !res) return false;
-        const Obj* o = res->get("ColorSpace");
-        const Dict* csd = o ? doc_.resourceDictOf(*o) : nullptr;
-        return csd && (csd->get("DefaultGray") || csd->get("DefaultRGB") || csd->get("DefaultCMYK"));
-    }
+    // Strict behaviours the parallel interpretation does not follow: text knockout.
+    bool serialOnly(const Dict*) { return (opt_.strict & kStrictTextKnockout) != 0; }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
     // transformed by its Matrix, is mapped onto the annotation's Rect (matrix A), then the page CTM.
@@ -1260,10 +1253,12 @@ private:
         return r;
     }
 
-    // Default colour spaces (kStrictDefaultColorSpaces): the entry DefaultGray, DefaultRGB or DefaultCMYK of the
+    // Whether default colour spaces apply (InterpOptions::defaultColorSpaces, kStrictDefaultColorSpaces).
+    bool defaults() const { return opt_.defaultColorSpaces || (opt_.strict & kStrictDefaultColorSpaces); }
+    // Default colour spaces (defaults()): the entry DefaultGray, DefaultRGB or DefaultCMYK of the
     // current resources' colour spaces that replaces device space 'dev' (null: none, or one that cannot).
     const Obj* defaultEntry(const Ctx& c, const CSInfo* dev, CSInfo** space = nullptr) {
-        if (!(opt_.strict & kStrictDefaultColorSpaces) || !c.res) return nullptr;
+        if (!defaults() || !c.res) return nullptr;
         const char* name = dev == &g_gray ? "DefaultGray" : dev == &g_rgb ? "DefaultRGB" : dev == &g_cmyk ? "DefaultCMYK" : nullptr;
         if (!name) return nullptr;
         const Obj* o = c.res->get("ColorSpace");
@@ -1300,7 +1295,7 @@ private:
     }
     // An image in a device space replaced by a default one: the image with that space.
     const Stream* defaultImage(const Ctx& c, const Stream* is) {
-        if (!(opt_.strict & kStrictDefaultColorSpaces)) return is;
+        if (!defaults()) return is;
         const Obj* o = is->dict->get("ColorSpace");
         if (!o) return is;
         if (const Obj* im = is->dict->get("ImageMask"); im && doc_.resolve(*im).t == ObjType::Bool && doc_.resolve(*im).b)

@@ -110,6 +110,17 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     using (var strict = PdfDocument.Open(ctx, pdf, strict: StrictSpec.All))
         Check(strict.Strict == StrictSpec.All);
 
+    // the compatibility switches: none by default, given on open, set on the document
+    Check(doc.Compat == CompatSpec.None);
+    doc.Compat = CompatSpec.IgnoreDefaultColorSpaces;
+    Check(doc.Compat == CompatSpec.IgnoreDefaultColorSpaces);
+    Throws<LeyendaException>(() => doc.Compat = (CompatSpec)2);
+    Check(doc.Compat == CompatSpec.IgnoreDefaultColorSpaces);
+    doc.Compat = CompatSpec.None;
+    using (var compat = PdfDocument.Open(ctx, pdf, compat: CompatSpec.All))
+        Check(compat.Compat == CompatSpec.All && compat.Strict == StrictSpec.None);
+    Throws<LeyendaException>(() => PdfDocument.Open(ctx, pdf, compat: (CompatSpec)2).Dispose());
+
     // pages and rendering
     using (PdfPage page = doc.LoadPage(0))
     {

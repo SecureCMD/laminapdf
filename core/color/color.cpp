@@ -664,7 +664,7 @@ uint32_t ColorStore::toRGBA(const CSInfo* cs, const float* v, int depth) const {
         case CSKind::Sep:
         case CSKind::N: {
             if (cs->tint && cs->alt) {
-                float out[32];
+                float out[PdfFunction::kMaxOut];
                 cs->tint->eval(v, out);
                 return toRGBA(cs->alt.get(), out, depth + 1);
             }
@@ -832,7 +832,7 @@ uint64_t ColorStore::inks(const CSInfo* cs, const float* v, const std::vector<st
             for (int i = 0; mapped && i < cs->comps; ++i) mapped = (pl[i] = planeOf(cs->names[size_t(i)], spots)) >= 0;
             if (!mapped) {  // through the alternate space, as process colour
                 if (cs->tint && cs->alt) {
-                    float t[32];
+                    float t[PdfFunction::kMaxOut];
                     cs->tint->eval(v, t);
                     return inks(cs->alt.get(), t, spots, out, false, depth + 1) | kProcess;
                 }

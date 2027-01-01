@@ -6118,6 +6118,68 @@ TEST_CASE("render: outside its group's box an alpha soft mask is its transfer fu
     CHECK(near(r.at(60, 40), 127, 127, 255, 3));
 }
 
+TEST_CASE("render: a function of more outputs than any colour space takes is read as far as they go") {
+    // C0 and C1 may hold any number of values; the first three are the colour, from red to blue.
+    std::string more;
+    for (int i = 0; i < 400; ++i) more += " 0.5";
+    const std::string fn = "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0" + more + "] /C1 [0 0 1" + more + "] >>";
+    const std::string joined = "<< /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] /Functions [" + fn + "] >>";
+    for (const std::string& f : {fn, joined}) {
+        const Rendered r = render(onePage("/S sh", "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB "
+                                          "/Coords [0 0 100 0] /Function " + f + " >> >>"));
+        CHECK(r.ok);
+        CHECK(near(r.at(5, 50), 241, 0, 14, 6));
+        CHECK(near(r.at(95, 50), 11, 0, 244, 6));
+    }
+    // As a tint transform.
+    const Rendered t = render(onePage("/C cs 1 scn 0 0 100 100 re f", "/ColorSpace << /C [/Separation /T /DeviceRGB " + fn + "] >>"));
+    CHECK(t.ok);
+    CHECK(near(t.at(50, 50), 0, 0, 255, 3));
+}
+
+TEST_CASE("render: a soft mask whose transfer function has many outputs goes by the first") {
+    std::string more;
+    for (int i = 0; i < 31; ++i) more += " 0";
+    const Rendered r = render(onePage(
+        "q /GS gs 0 0 1 rg 0 0 100 100 re f Q", "/ExtGState << /GS 5 0 R >>", "",
+        {"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 6 0 R /TR << /FunctionType 2 /Domain [0 1] "
+         "/C0 [0.5" + more + "] /C1 [1" + more + "] /N 1 >> >> >>",
+         streamObj("/Type /XObject /Subtype /Form /BBox [10 10 20 20] /Group << /S /Transparency >>",
+                   "10 10 10 10 re f")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 85), 0, 0, 255, 3));
+    CHECK(near(r.at(60, 40), 127, 127, 255, 3));
+}
+
+TEST_CASE("render: the background of a shading pattern in a space of many inks") {
+    // Twelve inks, of which the last is blue; the gradient covers the left half and the background the rest.
+    std::string names, domain, zeros;
+    for (int i = 0; i < 12; ++i) names += " /I" + std::to_string(i), domain += " 0 1";
+    for (int i = 0; i < 11; ++i) zeros += " 0";
+    std::string drop = "{ 12 1 roll";
+    for (int i = 0; i < 11; ++i) drop += " pop";
+    const Rendered r = render(onePage(
+        "/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+        {"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/DeviceN [" + names + "] /DeviceRGB 6 0 R] "
+         "/Coords [0 0 50 0] /Background [" + zeros + " 1] /Function << /FunctionType 2 /Domain [0 1] /N 1 "
+         "/C0 [" + zeros + " 0] /C1 [" + zeros + " 0] >> >> >>",
+         streamObj("/FunctionType 4 /Domain [" + domain + "] /Range [0 1 0 1 0 1]", drop + " 1 exch sub dup 1 }")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 255, 255, 3));
+    CHECK(near(r.at(75, 50), 0, 0, 255, 3));
+}
+
+TEST_CASE("render: a list of functions takes as many inputs as the one that takes most") {
+    // The tint of a single ink through a function of two inputs is not a tint transform: drawn as grey.
+    const std::string one = "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [0] /C1 [1] >>";
+    const Rendered r = render(onePage("100 0 0 100 0 0 cm /I Do", "/XObject << /I 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                   "/ColorSpace [/Separation /T /DeviceRGB [6 0 R " + one + " " + one + "]]", "\xff"),
+         streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]", "{ add }")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0, 3));
+}
+
 TEST_CASE("render: a TrueType glyph name nothing defines falls back to the code's ToUnicode text") {
     // Code 0x41 is named "g9999" (neither a standard name nor in the font) and its ToUnicode text is "B": the
     // font's Unicode cmap gives the B, as plain text "B" draws it.

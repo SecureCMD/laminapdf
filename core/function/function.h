@@ -31,6 +31,7 @@ public:
     virtual void evalD(const double* in, float* out) const;
     virtual void evalBatchD(const double* in, float* out, int n) const;
     virtual bool evalAccelD(const double* in, float* out, int n) const;
+    static constexpr int kMaxOut = 32;  // parse gives no function of more outputs: room enough for any 'out' of one point
     int nIn = 1, nOut = 1;
 
 protected:

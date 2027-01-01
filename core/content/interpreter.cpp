@@ -324,6 +324,24 @@ inline const char* interpStackHere() { return static_cast<const char*>(_AddressO
 inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
 #endif
 
+// How many times the stack of an optimized build the interpreter's frames may take in this one, at most.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#define LEYENDA_SANITIZED_FRAMES 1
+#endif
+#endif
+#if defined(LEYENDA_SANITIZED_FRAMES) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#ifdef __APPLE__
+constexpr int kFrameGrowth = 7;  // the threads that draw have 512 KB here, which hold about 50 levels in such a build
+#else
+constexpr int kFrameGrowth = 16;
+#endif
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__OPTIMIZE__)
+constexpr int kFrameGrowth = 4;
+#else
+constexpr int kFrameGrowth = 1;
+#endif
+
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
     for (int i = 0; i < 3 && s[i]; ++i) k |= uint32_t(uint8_t(s[i])) << (8 * i);
@@ -821,6 +839,17 @@ public:
     // .NET threads): 1 MB is ample, 512 KB enough.
     const char* stackTop_ = nullptr;
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;
+    // The budget of the thread that interprets a page. kStackBudget holds kMaxDepth forms in an optimized build. Without
+    // optimization, or with a sanitizer, each level takes several times the stack: there the budget grows as much, as
+    // far as this thread's stack allows.
+    static ptrdiff_t pageStackBudget() {
+        if constexpr (kFrameGrowth == 1) {
+            return kStackBudget;
+        } else {
+            const ptrdiff_t room = ptrdiff_t(stackLeft()) - kStackBudget;  // the margin for frames below the last level
+            return std::max(kStackBudget, std::min(kStackBudget * kFrameGrowth, room));
+        }
+    }
     // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64). The stack guard
     // above cuts sooner when the frames on the way are larger.
     static constexpr int kMaxDepth = 64;
@@ -5482,6 +5511,7 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
     } else {
         Interp in(doc, out, opt);
         in.stackTop_ = interpStackHere();
+        in.stackBudget_ = Interp::pageStackBudget();
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }

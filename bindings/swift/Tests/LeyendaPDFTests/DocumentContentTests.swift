@@ -894,10 +894,10 @@ final class DocumentContentTests: XCTestCase {
     }
 
     func testDroppedContent() throws {
-        // A form that draws itself 30 levels deep through distinct objects passes the form depth limit.
-        let forms = (0..<30).map { k in
+        // Forms nested 70 deep through distinct objects pass the form depth limit of 64.
+        let forms = (0..<70).map { k in
             TestPDF.stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F \(6 + k) 0 R >> >>",
-                           k == 29 ? "0 0 1 1 re f" : "/F Do")
+                           k == 69 ? "0 0 1 1 re f" : "/F Do")
         }
         let doc = try open(TestPDF.pages(["/F Do"], resources: "/XObject << /F 5 0 R >>",
                                          extra: forms))

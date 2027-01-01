@@ -2646,10 +2646,15 @@ TEST_CASE("c api: the limits of point-sampled groups are set at open, by size, a
     const std::vector<uint32_t> full = draw(doc);
     REQUIRE(!full.empty());
     CHECK(lp_document_strict(doc) == LP_STRICT_POINT_BLEND);
+    // On by default; LP_COMPAT_POINT_BLEND_MEAN blends from each pixel's mean colour unless the strict bit is set.
     CHECK(lp_document_set_strict(doc, 0) == LP_OK);
+    CHECK(draw(doc) == full);
+    CHECK(lp_document_set_compat(doc, LP_COMPAT_POINT_BLEND_MEAN) == LP_OK);
     const std::vector<uint32_t> mean = draw(doc);
     CHECK(mean != full);
     CHECK(lp_document_set_strict(doc, LP_STRICT_POINT_BLEND) == LP_OK);
+    CHECK(draw(doc) == full);
+    CHECK(lp_document_set_compat(doc, 0) == LP_OK);
     // The setter: renders after it take the new limits; 0 is the default.
     CHECK(lp_document_set_point_limits(doc, 1, 0) == LP_OK);
     CHECK(draw(doc) == mean);
@@ -2800,7 +2805,7 @@ TEST_CASE("c api: compatibility switches are set at open, by size, and on the do
     lp_page_close(after);
     CHECK(lp_document_set_strict(doc, 0) == LP_OK);
     // Unknown bits are refused and change nothing.
-    CHECK(lp_document_set_compat(doc, 2) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_compat(doc, 4) == LP_ERR_ARGUMENT);
     CHECK(lp_document_set_compat(doc, LP_COMPAT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
     CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
     CHECK(lp_document_set_compat(nullptr, 0) == LP_ERR_ARGUMENT);
@@ -2819,7 +2824,7 @@ TEST_CASE("c api: compatibility switches are set at open, by size, and on the do
     CHECK(!green(after));
     lp_page_close(after);
     lp_document_close(doc);
-    CHECK(LP_COMPAT_ALL == 1);
+    CHECK(LP_COMPAT_ALL == 3);
     // Options from before 'compat' (the size up to 'strict') open with none, whatever the field holds.
     o.size = uint32_t(offsetof(lp_open_options, compat));
     CHECK(open(&o, &doc) == LP_OK);
@@ -2832,7 +2837,7 @@ TEST_CASE("c api: compatibility switches are set at open, by size, and on the do
     lp_document_close(doc);
     // Unknown bits at open are refused.
     lp_open_options_init(&o);
-    o.compat = 2;
+    o.compat = 4;
     CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
     CHECK(doc == nullptr);
     lp_context_destroy(ctx);

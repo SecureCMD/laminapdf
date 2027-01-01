@@ -6,7 +6,7 @@
 //                          [--password P] [--fonts DIR] [--thin full|coverage|balanced] [--cmyk reference|naive|PROFILE.icc]
 //                          [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]
 //                          [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]
-//                          [--strict all|none|knockout,defaults,type3,nesting,pointblend] [--compat ignore-defaults]
+//                          [--strict all|none|knockout,defaults,type3,nesting,pointblend] [--compat ignore-defaults,point-blend-mean]
 //
 // A page whose bitmap would hold more than --max-pixels pixels (default 2^28, 1 GiB of RGBA; 0: no limit) is not
 // drawn: the tool says so and exits with status 1.
@@ -93,7 +93,7 @@ int usage() {
             "                     [--no-annotations] [--no-compact] [--no-simd] [--band ROWS] [--overprint] [--strict-jpx] [--system-fonts]\n"
             "                     [--cpu scalar|neon|sse41|avx2|avx512] [--no-gpu] [--glyphs exact|fast] [--no-glyph-cache] [--cold-glyph-cache]\n"
             "                     [--max-pixels N] [--no-fast-paths] [--fast-paths MASK]\n"
-            "                     [--strict all|none|knockout,defaults,type3,nesting,pointblend] [--compat ignore-defaults]\n");
+            "                     [--strict all|none|knockout,defaults,type3,nesting,pointblend] [--compat ignore-defaults,point-blend-mean]\n");
     return 2;
 }
 
@@ -144,7 +144,7 @@ static int run(int argc, char** argv) {
     double zoom = 0;
     const char* out = nullptr;
     std::string password, fontDir = LEYENDA_DEFAULT_FONT_DIR;
-    bool compact = true, overprint = false, systemFonts = false, coldGlyphs = false;
+    bool compact = true, overprint = false, systemFonts = false, coldGlyphs = false, pointMean = false;
     RasterOptions ropt;
     ropt.threads = 4;
     GlyphCache glyphCache;
@@ -190,12 +190,20 @@ static int run(int argc, char** argv) {
         else if (a == "--max-pixels") maxPixels = strtoull(v, nullptr, 10);
         else if (a == "--fast-paths") ropt.fastPaths = iopt.fastPaths = uint32_t(strtoul(v, nullptr, 0));
         else if (a == "--compat") {
-            const std::string w = v;
-            if (w != "ignore-defaults" && w != "none") return usage();
-            iopt.defaultColorSpaces = w != "ignore-defaults";
+            iopt.defaultColorSpaces = true;
+            pointMean = false;
+            const std::string list = v;
+            size_t at = 0;
+            while (at <= list.size()) {
+                const size_t e = std::min(list.find(',', at), list.size());
+                const std::string w = list.substr(at, e - at);
+                if (w == "ignore-defaults") iopt.defaultColorSpaces = false;
+                else if (w == "point-blend-mean") pointMean = true;
+                else if (w != "none") return usage();
+                at = e + 1;
+            }
         } else if (a == "--strict") {
             if (!strictBits(v, iopt.strict)) return usage();
-            ropt.pointGroups = (iopt.strict & leyenda::kStrictPointBlend) != 0;
         }
         else if (a == "--out") out = v;
         else if (a == "--password") password = v;
@@ -212,6 +220,7 @@ static int run(int argc, char** argv) {
             }
         } else return usage();
     }
+    ropt.pointGroups = (iopt.strict & leyenda::kStrictPointBlend) != 0 || !pointMean;
 
     std::string err;
     auto t0 = clk::now();

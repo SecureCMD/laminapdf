@@ -497,7 +497,15 @@ public:
             pageFrame_[2] = pg.box[2] + w; pageFrame_[3] = pg.box[3] + h;
         }
         Mat ctm;  // DL space = PDF user space of the page (y up)
-        if (const Obj* g = pg.dict->get("Group")) cmykSpace_ = cmykGroup(doc_.dictOf(*g), false);
+        if (const Obj* g = pg.dict->get("Group")) {
+            const Dict* gd = doc_.dictOf(*g);
+            cmykSpace_ = cmykGroup(gd, false);
+            if (const Obj* cso = cmykSpace_ && plane_ < 0 ? gd->get("CS") : nullptr) {
+                const CSInfo* ci = color_->resolve(*cso);
+                out_.cmykBlendGrid = ColorStore::profileGrid(ci);
+                out_.cmykBlendKey = ColorStore::profileKey(ci);
+            }
+        }
         runContents(pg, ctm);
         out_.annotFrom = uint32_t(out_.dls[0].cmds.size());
         if (opt_.annotations) runAnnotations(pg, ctm);

@@ -270,7 +270,7 @@ static int run(int argc, char** argv) {
         // timed with them.
         RasterOptions ro = ropt;
         ro.background = 0xffffffffu;
-        if (simulate) drawSeparations(seps, color.deviceCmyk(), vp, px.data(), ro, &st);
+        if (simulate) drawSeparations(seps, seps.toRGB ? *seps.toRGB : color.deviceCmyk(), vp, px.data(), ro, &st);
         else rasterize(pd, vp, px.data(), ro, &st, &index);
         runs.push_back(msSince(ts));
         bins.push_back(st.binMs);

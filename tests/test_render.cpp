@@ -28,6 +28,7 @@
 #include "fastpath/fast_paths.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "cmyk_profile.h"
 #include "pdf_builder.h"
 #include "cpu/cpu.h"
 #include "fastpath/fast_clip_rings.h"
@@ -1768,7 +1769,7 @@ Separated separate(const std::string& pdf, bool overprint = true) {
     r.planes = seps.planes.size();
     const Viewport vp = fitViewport(pd, 0, 100, 0);
     RasterOptions ro;
-    drawSeparations(seps, color.deviceCmyk(), vp, r.px.data(), ro, nullptr);
+    drawSeparations(seps, seps.toRGB ? *seps.toRGB : color.deviceCmyk(), vp, r.px.data(), ro, nullptr);
     return r;
 }
 
@@ -1779,6 +1780,30 @@ bool near(uint32_t a, uint32_t b, int tol = 3) {
 }
 
 }  // namespace
+
+TEST_CASE("render: a page blending in an ICC-based CMYK space shows its colours through that space's profile") {
+    // The page group blends in a CMYK profile unlike the DeviceCMYK conversion, and a small square is drawn in
+    // Multiply, so the page is drawn on the inks of that space. On the left, colour in that profile (bottom) and
+    // DeviceGray black (top); on the right, an RGB colour (top) and DeviceCMYK (bottom).
+    const std::vector<uint8_t> prof = test::cmykProfile(96, 70);
+    const std::string icc = streamObj("/N 4", std::string(prof.begin(), prof.end()));
+    const std::string res = "/ColorSpace << /CS0 [/ICCBased 5 0 R] >> /ExtGState << /GS1 << /BM /Multiply >> >>";
+    const std::string group = "/Group << /S /Transparency /CS [/ICCBased 5 0 R] >>";
+    const std::string colours = "/CS0 cs 0.31 0.08 0.09 0 scn 0 0 50 50 re f 0 g 0 50 50 50 re f "
+                                "0.55 0.6 0.5 rg 50 50 50 50 re f 0.1 0.3 0.2 0.1 k 50 0 50 50 re f ";
+    const std::string square = "q /GS1 gs /CS0 cs 0 0 0 0.1 scn 45 45 10 10 re f Q";
+    const Separated blended = separate(onePage(colours + square, res, group, {icc}), false);
+    // The same colours drawn plainly: each as the page shows it without blending in the CMYK space.
+    const Rendered plain = render(onePage(colours, res, "", {icc}));
+    const Rendered black = render(onePage("/CS0 cs 0 0 0 1 scn 0 0 100 100 re f", res, "", {icc}));
+    CHECK(plain.ok);
+    CHECK(black.ok);
+    CHECK(near(blended.at(20, 80), plain.at(20, 80), 1));  // colour in the profile: as the profile shows it
+    CHECK(near(blended.at(20, 20), black.at(20, 20), 1));  // DeviceGray black: that profile's black ink
+    CHECK(near(blended.at(80, 20), plain.at(80, 20), 3));  // RGB and DeviceCMYK: their own colours, near enough
+    CHECK(near(blended.at(80, 80), plain.at(80, 80), 3));
+    CHECK(!near(plain.at(20, 80), render(onePage("0.31 0.08 0.09 0 k 0 0 100 100 re f")).at(20, 80), 10));  // a profile unlike DeviceCMYK
+}
 
 TEST_CASE("render: overprint simulated with separations") {
     // Squares of 30 units, each starting with cyan: (A) magenta overprinted in mode 0, (B) magenta in mode 1,

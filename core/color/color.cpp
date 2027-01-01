@@ -89,6 +89,7 @@ struct IccLink {
     bool identity = false;               // sRGB profile: no conversion
     cmsHTRANSFORM t16 = nullptr;         // TYPE_{GRAY,RGB,CMYK}_16 -> TYPE_RGB_8
     std::shared_ptr<CmykGrid> grid;      // CMYK profiles: 17^4 grid built from the profile
+    uint64_t key = 0;                    // FNV-1a of the profile's bytes (the same profile in another stream)
     ~IccLink() {
         if (t16) cmsDeleteTransform(t16);
         if (t8_) cmsDeleteTransform(t8_);
@@ -117,10 +118,13 @@ private:
 
 public:
 
-    // 'inverse': a CMYK profile's grid also gets its inverse from the profile (sRGB to its inks, by intent).
+    // 'inverse': a CMYK profile's grid also gets its inverse from the profile (sRGB to its inks, by intent), when
+    // the profile can be converted to (one without tables to its inks keeps the grid's own inverse).
     static std::shared_ptr<IccLink> create(const uint8_t* data, size_t len, int n, bool inverse = false) {
         cmsHPROFILE p = cmsOpenProfileFromMem(data, cmsUInt32Number(len));
         if (!p) return nullptr;
+        inverse = inverse && cmsIsIntentSupported(p, INTENT_PERCEPTUAL, LCMS_USED_AS_OUTPUT) &&
+                  cmsIsIntentSupported(p, INTENT_RELATIVE_COLORIMETRIC, LCMS_USED_AS_OUTPUT);
         auto L = fromProfile(p, n);
         if (inverse && L && L->grid) L->grid->setInverse(inverseFrom(std::make_shared<std::vector<uint8_t>>(data, data + len)));
         return L;
@@ -386,7 +390,12 @@ std::shared_ptr<IccLink> ColorStore::link(const Stream* s, int n) {
     if (it != links_.end()) return it->second;
     std::vector<uint8_t> b;
     std::shared_ptr<IccLink> L;
-    if (doc_.decode(s, b) && b.size() >= 128) L = IccLink::create(b.data(), b.size(), n);
+    // a CMYK one with its inverse, for the colours a page blending in it turns into its inks
+    if (doc_.decode(s, b) && b.size() >= 128) L = IccLink::create(b.data(), b.size(), n, n == 4);
+    if (L) {
+        L->key = 1469598103934665603ull;
+        for (uint8_t c : b) L->key = (L->key ^ c) * 1099511628211ull;
+    }
     links_.emplace(s, L);
     return L;
 }
@@ -572,8 +581,42 @@ bool ColorStore::needsTransform(const CSInfo* cs) {
     return cs && cs->kind == CSKind::ICC && cs->icc && !cs->icc->identity;
 }
 
+std::shared_ptr<const CmykGrid> ColorStore::profileGrid(const CSInfo* cs) {
+    return cs && cs->kind == CSKind::ICC && cs->comps == 4 && cs->icc ? cs->icc->grid : nullptr;
+}
+
+uint64_t ColorStore::profileKey(const CSInfo* cs) { return profileGrid(cs) ? cs->icc->key : 0; }
+
+bool ColorStore::inBlendSpace(const CSInfo* cs) const { return !blend_ || (blendKey_ && profileKey(cs) == blendKey_); }
+
+const CmykGrid& ColorStore::inkGrid() const { return blend_ ? *blend_ : *(base_ ? base_ : this)->cmyk_; }
+
+const CmykGrid& ColorStore::throughBlend(const CmykGrid* src, std::shared_ptr<const CmykGrid> keep) const {
+    std::lock_guard<std::mutex> lk(throughMu_);
+    auto& g = through_[{src, inkIntentNow()}];
+    if (!g) {
+        const int p = plane_, intent = inkIntentNow();
+        std::shared_ptr<const CmykGrid> blend = blend_;
+        g = CmykGrid::fromFunction([src, keep, blend, p, intent](const float* cmyk, uint8_t* rgb) {
+            const uint32_t c = src->toRGBAf(cmyk[0], cmyk[1], cmyk[2], cmyk[3]);
+            auto grey = [&](int ink) { return uint8_t(ink < 4 ? 255 - blend->inkFromRGB(c, ink, intent) : 255); };
+            if (p < 3) {
+                for (int i = 0; i < 3; ++i) rgb[i] = grey(i);
+            } else {
+                rgb[0] = rgb[1] = rgb[2] = grey(p);
+            }
+        });
+    }
+    return *g;
+}
+
 const CmykGrid& ColorStore::cmykFor(const CSInfo* cs) const {
-    if (plane_ >= 0) return *planeGrid_;
+    if (plane_ >= 0) {
+        if (inBlendSpace(cs)) return *planeGrid_;
+        // CMYK samples of another profile, or device ones: their colour, in the blending space's inks
+        std::shared_ptr<const CmykGrid> own = profileGrid(cs);
+        return own ? throughBlend(own.get(), own) : throughBlend(base_->cmyk_, nullptr);
+    }
     if (cs && cs->icc && cs->icc->grid) return *cs->icc->grid;
     return *cmyk_;
 }
@@ -682,7 +725,7 @@ void ColorStore::defaultDecode(const CSInfo* cs, int bpc, int c, float& dmin, fl
 void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
     if (plane_ >= 0) {  // decoded RGB (or grey) samples: to sRGB, then to this plane
         if (cs && cs->comps == 3) base_->applyIccRGBA(cs, px, n);
-        const CmykGrid& grid = *base_->cmyk_;
+        const CmykGrid& grid = inkGrid();
         uint32_t lastIn = ~0u, lastG = 0xffffffu;  // photographs repeat neighbouring colours
         for (size_t i = 0; i < n; ++i) {
             const uint32_t in = px[i] & 0xffffffu;
@@ -690,9 +733,9 @@ void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
                 lastIn = in;
                 if (plane_ < 3) {
                     lastG = 0;
-                    for (int k = 0; k < 3; ++k) lastG |= (255 - grid.inkFromRGB(in, k, inkIntent_)) << (8 * k);
+                    for (int k = 0; k < 3; ++k) lastG |= (255 - grid.inkFromRGB(in, k, inkIntentNow())) << (8 * k);
                 } else {
-                    const uint32_t g = 255 - grid.inkFromRGB(in, plane_, inkIntent_);
+                    const uint32_t g = 255 - grid.inkFromRGB(in, plane_, inkIntentNow());
                     lastG = g | g << 8 | g << 16;
                 }
             }
@@ -711,9 +754,7 @@ void ColorStore::applyIccRGBA(const CSInfo* cs, uint32_t* px, size_t n) const {
 
 // ---------------------------------------------------------------- separations
 
-void ColorStore::rgbToCmyk(float r, float g, float b, float* k4) const {
-    (base_ ? base_ : this)->cmyk_->fromRGB(r, g, b, k4, inkIntent_);
-}
+void ColorStore::rgbToCmyk(float r, float g, float b, float* k4) const { inkGrid().fromRGB(r, g, b, k4, inkIntentNow()); }
 
 namespace {
 
@@ -748,6 +789,7 @@ uint64_t ColorStore::inks(const CSInfo* cs, const float* v, const std::vector<st
     switch (cs->kind) {
         case CSKind::Gray: out[3] = 1 - cl(v[0]); return kProcess;
         case CSKind::CMYK: {
+            if (blend_) return fromRGBA(plainStore.toRGBA(cs, v, 1));  // its colour, in the blending space
             uint64_t m = 0;
             for (int i = 0; i < 4; ++i) {
                 out[i] = cl(v[i]);
@@ -756,7 +798,7 @@ uint64_t ColorStore::inks(const CSInfo* cs, const float* v, const std::vector<st
             return m;
         }
         case CSKind::ICC:
-            if (cs->comps == 4) {
+            if (cs->comps == 4 && inBlendSpace(cs)) {
                 uint64_t m = 0;
                 for (int i = 0; i < 4; ++i) {
                     out[i] = cl(v[i]);
@@ -824,11 +866,14 @@ uint32_t ColorStore::planeGray(const CSInfo* cs, const float* v) const {
 }
 
 std::unique_ptr<ColorStore> ColorStore::plane(Document& doc, ColorStore& base,
-                                              std::shared_ptr<const std::vector<std::string>> spots, int p) {
+                                              std::shared_ptr<const std::vector<std::string>> spots, int p,
+                                              std::shared_ptr<const CmykGrid> blend, uint64_t blendKey) {
     // colour kept as it is goes through the base store
     std::unique_ptr<ColorStore> s(new ColorStore(doc, base.opt_, &base));
     s->plane_ = p;
     s->spots_ = std::move(spots);
+    s->blend_ = std::move(blend);
+    s->blendKey_ = s->blend_ ? blendKey : 0;
     s->planeGrid_ = CmykGrid::fromFunction([p](const float* cmyk, uint8_t* rgb) {
         auto g = [&](int i) { return uint8_t(std::lround((1 - (i < 4 ? std::clamp(cmyk[i], 0.f, 1.f) : 0.f)) * 255)); };
         if (p < 3) {

@@ -2449,7 +2449,7 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
         rb.stride = W2;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
-            if (seps) drawSeparations(*seps, page->color->deviceCmyk(), vb, big.data(), rb, &st);
+            if (seps) drawSeparations(*seps, seps->toRGB ? *seps->toRGB : page->color->deviceCmyk(), vb, big.data(), rb, &st);
             else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
         }
         if (!st.cancelled)
@@ -2479,7 +2479,7 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
         rb.stride = W2;
         {
             std::shared_lock<std::shared_mutex> lk(d->use);
-            if (seps) drawSeparations(*seps, page->color->deviceCmyk(), vb, big.data(), rb, &st);
+            if (seps) drawSeparations(*seps, seps->toRGB ? *seps->toRGB : page->color->deviceCmyk(), vb, big.data(), rb, &st);
             else rasterize(page->pd, vb, big.data(), rb, &st, &page->ix);
         }
         if (!st.cancelled)
@@ -2487,7 +2487,7 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
                       float(p->scan_bold) / 100.f);
     } else {
         std::shared_lock<std::shared_mutex> lk(d->use);
-        if (seps) drawSeparations(*seps, page->color->deviceCmyk(), vp, reinterpret_cast<uint32_t*>(base), ro, &st);
+        if (seps) drawSeparations(*seps, seps->toRGB ? *seps->toRGB : page->color->deviceCmyk(), vp, reinterpret_cast<uint32_t*>(base), ro, &st);
         else rasterize(page->pd, vp, reinterpret_cast<uint32_t*>(base), ro, &st, &page->ix);
     }
     PanelLook panel;

@@ -3949,6 +3949,31 @@ TEST_CASE("render: curves with control points very far away draw as their own li
     }
 }
 
+TEST_CASE("render: a turned pattern of very narrow or very low cells keeps its bands along their long side") {
+    // Bands 20 wide every 40, blue on red, at 30 degrees: cells far narrower than a pixel one way, 40 long the other.
+    for (const double small : {0.3, 0.02})
+        for (const bool low : {false, true}) {
+            const std::string a = std::to_string(small), b = std::to_string(-small), w = std::to_string(3 * small), e = std::to_string(2 * small);
+            const std::string dict = low ? "/BBox [0 " + b + " 40 " + e + "] /XStep 40 /YStep " + a : "/BBox [" + b + " 0 " + e + " 40] /XStep " + a + " /YStep 40";
+            const std::string cell = low ? "0 0 1 rg 0 " + b + " 20 " + w + " re f" : "0 0 1 rg " + b + " 0 " + w + " 20 re f";
+            const Rendered r = render(onePage(
+                "1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+                {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 " + dict +
+                           " /Resources << >> /Matrix [.8660254 .5 -.5 .8660254 0 0]", cell)}));
+            CHECK(r.ok);
+            int blue = 0, red = 0;
+            for (int y = 0; y < 100; ++y)
+                for (int x = 0; x < 100; ++x) {
+                    const double X = x + .5, Y = 99.5 - y;
+                    const double along = low ? .8660254 * X + .5 * Y : -.5 * X + .8660254 * Y;
+                    const double at = along - 40 * std::floor(along / 40);
+                    if (at > 2 && at < 18) blue += near(r.at(x, y), 0, 0, 255, 3) ? 1 : -10000;
+                    if (at > 22 && at < 38) red += near(r.at(x, y), 255, 0, 0, 3) ? 1 : -10000;
+                }
+            CHECK(blue > 3000 && red > 3000);
+        }
+}
+
 TEST_CASE("render: forms and pattern cells with points very far away draw as cut by hand wherever they are placed") {
     const std::string uses = "q 1 0 0 1 3 4 cm /F Do Q q 0.3 0.1 -0.1 0.3 60 50 cm /F Do Q q 40 0 0 40 -900 -890 cm /F Do Q "
                              "/Pattern cs /P scn 5 60 50 35 re f";

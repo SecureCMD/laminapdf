@@ -4975,13 +4975,17 @@ private:
         const double cellSamples = cellPx * filterSS_;
 #endif
         // A cell small one way only (very low and wide, or narrow and tall) still shows its period the other way:
-        // averaged across its small side alone, a tile one pixel deep, whose marks stay where they are.
+        // averaged across its small side alone, a tile one pixel deep, whose marks stay where they are. In a turned
+        // pattern that tile is drawn finer and filtered over each device pixel's area, as other turned ones are.
         const bool upright = std::fabs(dev.b) <= 1e-6 * kx && std::fabs(dev.c) <= 1e-6 * ky;
-        if (!avgMode_ && cellSamples < kAverageBelow && upright && tileSS_ == 1 &&
+        if (!avgMode_ && cellSamples < kAverageBelow && tileSS_ == 1 &&
             std::max(ax * kx, ay * ky) * filterSS_ >= kAverageBelow) {
             const bool lowCell = ay * ky < ax * kx;  // averaged over its height (else over its width)
             const double c = std::round(lowCell ? ax * kx : ay * ky);
-            const int n = int(std::clamp(std::ceil(64.0 / c), 1.0, 256.0)), len = int(n * c);
+            const int n = int(std::clamp(std::ceil(64.0 / c), 1.0, 256.0));
+            int f = upright ? 1 : kTileSSLarge;
+            while (f > 1 && n * c * f * kAverageSide > kTileSSMaxPx) f /= 2;
+            const int len = int(n * c) * f;
             if (lowCell) t.spanX = float(ax * n), t.spanY = float(ay), t.tw = len, t.th = kAverageSide;
             else t.spanX = float(ax), t.spanY = float(ay * n), t.tw = kAverageSide, t.th = len;
             if (!nestedRoom(int64_t(t.tw) * t.th)) {
@@ -4999,13 +5003,20 @@ private:
                 uint32_t a = (ch[3] + kAverageSide / 2) / kAverageSide, o = a << 24;
                 for (int k = 0; k < 3; ++k) {
                     const uint32_t v = (ch[k] + kAverageSide / 2) / kAverageSide;
-                    o |= (a ? std::min(255u, (v * 255u + a / 2) / a) : 0u) << (8 * k);
+                    o |= (!upright ? v : a ? std::min(255u, (v * 255u + a / 2) / a) : 0u) << (8 * k);
                 }
                 line[size_t(i)] = o;
             }
             t.px = std::move(line);
             if (lowCell) t.th = 1;
             else t.tw = 1;
+            if (!upright) {  // the same all along the small side: a pixel of it as long as the other side's are
+                if (lowCell) t.spanY = float(t.spanX / len * kx / ky);
+                else t.spanX = float(t.spanY / len * ky / kx);
+                t.smooth = true;
+                t.ss = f;
+                areaFilter(t, dev);
+            }
             return &t;
         }
         if (avgMode_ || cellSamples < kAverageBelow) {

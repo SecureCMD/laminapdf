@@ -2647,7 +2647,13 @@ TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a 
             CHECK(run.drawn);
             const uint32_t want = strict ? c.strict : c.plain;
 #if RELEASE_FRAMES
-            CHECK(run.dropped == want);
+            if (c.kind == Nest::SoftMask && !strict) {
+                // Each level is a mask and a form: which of their limits comes first depends on the frames.
+                CHECK((run.dropped & ~kForm & ~kMask) == (want & ~kForm & ~kMask));
+                CHECK((run.dropped & (kForm | kMask)) != 0);
+            } else {
+                CHECK(run.dropped == want);
+            }
 #else
             CHECK((run.dropped != 0) == (want != 0));  // the levels that fit vary with the size of the frames
 #endif

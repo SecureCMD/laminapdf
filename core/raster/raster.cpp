@@ -4359,7 +4359,7 @@ private:
             const size_t k = size_t(r) * size_t(W_) + size_t(x);
             const uint8_t mv = mk[k];
             if (!mv) return;
-            const float ce = cv * float(mv) * (1.f / 255.f);
+            const float ce = mv == 255 ? cv : cv * float(mv) * (1.f / 255.f);  // a clip covering the pixel leaves cv exact
             if (ce <= kMinCov) return;
             const uint64_t e = s & (mv == 255 ? ~0ull : csm[k]);
             sharedPut(r, x, ce, e ? &e : nullptr, color, alpha);

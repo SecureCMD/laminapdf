@@ -627,8 +627,7 @@ TEST_CASE("render: text that meets other shapes gives the same pixels whether ev
     // The same page drawn inside a clip that is not a rectangle but holds the whole page: no command inside it
     // is known alone, so every glyph is sampled. The two give the same pixels, at band heights from 1 to 64
     // rows and at one and three threads. (Exact glyphs: glyphs drawn from their masks are drawn so only alone,
-    // which the clip changes. A run alone and the same run sampled can round a level apart at the edge of a
-    // glyph with some compilers: a pixel or two may differ by one level, none by more.)
+    // which the clip changes.)
     const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     std::string rgb;
     for (int i = 0; i < 16; ++i) rgb += std::string(1, char(40 + 13 * i)) + char(200 - 9 * i) + char(90 + 5 * (i % 4));
@@ -670,18 +669,10 @@ TEST_CASE("render: text that meets other shapes gives the same pixels whether ev
                 CHECK(a.ok);
                 CHECK(a.px.size() == b.px.size());
                 if (a.px.size() != b.px.size()) return;
-                size_t off = 0, far = 0;
-                for (size_t i = 0; i < a.px.size(); ++i) {
-                    int most = 0;
-                    for (int sh = 0; sh < 32; sh += 8)
-                        most = std::max(most, std::abs(int((a.px[i] >> sh) & 0xff) - int((b.px[i] >> sh) & 0xff)));
-                    off += most > 0;
-                    far += most > 1;
-                }
-                CHECK_MSG(far == 0 && off <= 2, std::to_string(width) + " px, " + std::to_string(threads) +
-                                                    " threads, bands of " + std::to_string(bandH) + ": " +
-                                                    std::to_string(off) + " pixels differ, " + std::to_string(far) +
-                                                    " by more than a level");
+                size_t off = 0;
+                for (size_t i = 0; i < a.px.size(); ++i) off += a.px[i] != b.px[i];
+                CHECK_MSG(off == 0, std::to_string(width) + " px, " + std::to_string(threads) + " threads, bands of " +
+                                        std::to_string(bandH) + ": " + std::to_string(off) + " pixels differ");
             }
     // Glyphs drawn from their masks: where every command is shared either way (the run struck later, the box and
     // the bar over it), the glyphs not sampled are still drawn as their run is, not from masks.
@@ -695,7 +686,7 @@ TEST_CASE("render: text that meets other shapes gives the same pixels whether ev
         const double s = a.w / 100.0;
         for (int y = int((100 - 95.5) * s); y < int((100 - 86.5) * s); ++y)
             for (int x = int(4 * s); x < int(60 * s); ++x) off += a.at(x, y) != b.at(x, y);
-        CHECK_MSG(off <= 2, "glyphs from masks, " + std::to_string(threads) + " threads: " + std::to_string(off));
+        CHECK_MSG(off == 0, "glyphs from masks, " + std::to_string(threads) + " threads: " + std::to_string(off));
     }
 }
 

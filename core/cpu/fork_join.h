@@ -8,6 +8,8 @@
 #include <thread>
 #include <vector>
 
+#include "cpu/thread_limit.h"
+
 namespace leyenda {
 
 // Runs f(0) on the caller and f(1) .. f(n - 1) on threads of their own; returns when all have finished. The first
@@ -21,7 +23,9 @@ void forkJoin(int n, F&& f) {
     }
     std::mutex mu;
     std::exception_ptr err;
+    const int limit = ThreadLimit::current();
     auto guarded = [&](int i) {
+        const ThreadLimit keep(limit);
         try {
             f(i);
         } catch (...) {

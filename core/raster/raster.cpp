@@ -27,6 +27,7 @@
 #include "fastpath/stroke_lattice.h"
 #include "fastpath/strip_runs.h"
 #include "cpu/per_thread.h"
+#include "cpu/thread_limit.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
 #include "raster/rkernels.h"
@@ -8688,7 +8689,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             while (int(threads_.size()) < n - 1) threads_.emplace_back([this] { loop(); });
             for (int i = 1; i < n; ++i)
-                q_.push_back([&, i] {
+                q_.push_back([&, i, limit = ThreadLimit::current()] {
+                    const ThreadLimit keep(limit);
                     std::exception_ptr e;
                     try {
                         f(i);

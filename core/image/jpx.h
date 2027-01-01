@@ -28,6 +28,9 @@ struct JpxImage {
 
 bool jpxInfo(const uint8_t* data, size_t len, JpxInfo& out);
 
+// Threads a decode started now on this thread would use: no more than the call it serves was given.
+int jpxThreads();
+
 // reduce: discard 'reduce' resolution levels (decoded size = ceil(size / 2^reduce)), clamped to what the
 // codestream has. area (x0, y0, x1, y1 on the full-resolution grid) or null for the whole image.
 // raw: keep sample values as they are (clamped to 0..255) instead of scaling the precision to 8 bits,

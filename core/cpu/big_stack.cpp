@@ -67,4 +67,26 @@ bool runOnLargeStack(size_t bytes, void (*fn)(void*), void* arg) {
 #endif
 }
 
+size_t stackLeft() {
+#if defined(__APPLE__) || defined(__linux__)
+    const uintptr_t here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+#ifdef __APPLE__
+    const pthread_t self = pthread_self();
+    const uintptr_t low = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(self)) - pthread_get_stacksize_np(self);
+#else
+    pthread_attr_t at;
+    if (pthread_getattr_np(pthread_self(), &at) != 0) return 0;
+    void* base = nullptr;
+    size_t size = 0;
+    const bool ok = pthread_attr_getstack(&at, &base, &size) == 0;
+    pthread_attr_destroy(&at);
+    if (!ok) return 0;
+    const uintptr_t low = reinterpret_cast<uintptr_t>(base);
+#endif
+    return here > low ? size_t(here - low) : 0;
+#else
+    return 0;
+#endif
+}
+
 }  // namespace leyenda

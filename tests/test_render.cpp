@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <bit>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <numbers>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <jpeglib.h>
@@ -28,6 +30,7 @@
 #include "fastpath/fast_paths.h"
 #include "font/font.h"
 #include "image/image.h"
+#include "cmyk_profile.h"
 #include "pdf_builder.h"
 #include "cpu/cpu.h"
 #include "fastpath/fast_clip_rings.h"
@@ -620,6 +623,76 @@ TEST_CASE("render: text drawn twice is combined with itself, text alone draws as
     CHECK(a.px == b.px);
 }
 
+TEST_CASE("render: text that meets other shapes gives the same pixels whether every glyph is sampled or not") {
+    // Runs over an image's interior and edge, over the seam of two abutting fills (pixels holding regions), runs
+    // side by side, glyphs over each other within a run, runs a translucent box, a thin bar and another run are
+    // drawn over later, text in a form drawn into the page, in an isolated knockout group and under a soft mask.
+    // The same page drawn inside a clip that is not a rectangle but holds the whole page: no command inside it
+    // is known alone, so every glyph is sampled. The two give the same pixels, at band heights from 1 to 64
+    // rows and at one and three threads. (Exact glyphs: glyphs drawn from their masks are drawn so only alone,
+    // which the clip changes.)
+    const std::string font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    std::string rgb;
+    for (int i = 0; i < 16; ++i) rgb += std::string(1, char(40 + 13 * i)) + char(200 - 9 * i) + char(90 + 5 * (i % 4));
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", rgb);
+    const std::string group = streamObj(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /K true >> /Resources << " +
+            font + " /ExtGState << /GS1 << /ca 0.5 >> >> >>",
+        "/GS1 gs 0.9 0.1 0.1 rg 52.3 20.2 20 10 re f 0 0 1 rg BT /F1 8 Tf 50.5 22.1 Td (Grouped ink) Tj ET "
+        "BT /F1 8 Tf 51.5 26.1 Td (Grouped ink) Tj ET");
+    const std::string smask = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency "
+                                        "/CS /DeviceGray >>",
+                                        "0.3 g 0 0 100 100 re f 1 g 0 0 50 100 re f");
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << " + font + " >>",
+                                       "0 0 0 rg BT /F1 7 Tf 55.1 8.3 Td (Formed text) Tj ET 0.5 0.5 0.5 rg 70.2 7.5 10 4 re f "
+                                       "BT /F1 7 Tf 55.1 2.3 Td (Formed apart) Tj ET");
+    const std::string res = font + " /XObject << /Im0 5 0 R /Fg0 6 0 R /Fm0 8 0 R >> /ExtGState << /GS1 << /ca 0.5 >> "
+                                   "/GS2 << /SMask << /S /Luminosity /G 7 0 R >> >> >>";
+    const std::string content =
+        "1 0.9 0.8 rg 0 0 100 100 re f q 40.3 55.2 30.1 20.4 cm /Im0 Do Q "
+        "0.2 0.5 0.8 rg 10.25 10.3 20.4 15.1 re f 0.8 0.3 0.2 rg 30.65 10.3 15.3 15.1 re f 0 0 0 rg "
+        "BT /F1 9 Tf 35.3 66.4 Td (Over the image) Tj ET BT /F1 9 Tf 46.1 60.2 Td (inside) Tj ET "
+        "BT /F1 8 Tf 8.1 30.2 Td [(Kerned)400(together)300(ink)] TJ ET "
+        "BT /F1 8 Tf 12.7 18.6 Td (Abutting) Tj ET BT /F1 8 Tf 12.7 12.1 Td (seam) Tj ET "
+        "BT /F1 7 Tf 5.2 45.1 Td (Side) Tj ET BT /F1 7 Tf 19.9 45.1 Td (by side) Tj ET "
+        "BT /F1 7 Tf 4.6 88.3 Td (Struck later and apart) Tj ET BT /F1 7 Tf 4.6 80.3 Td (Under later text) Tj ET "
+        "/Fm0 Do /Fg0 Do q /GS2 gs 0.1 0.4 0.1 rg BT /F1 8 Tf 5.5 52.4 Td (Under a mask) Tj ET Q "
+        "q /GS1 gs 0 0.6 0 rg 20.3 86.1 15.2 5.4 re f Q 0 0 0 rg 40.2 87.0 0.7 4 re f "
+        "0.6 0 0.6 rg BT /F1 7 Tf 30.2 79.6 Td (over) Tj ET ";
+    const std::vector<std::string> objs{img, group, smask, form};
+    const std::string page = onePage(content, res, "", objs),
+                      sampled = onePage("q -50 -50 m 150 -50 l 160 150 l -50 150 l h W n " + content + "Q", res, "", objs);
+    for (int width : {300, 613})
+        for (int threads : {1, 3})
+            for (int bandH : {0, 1, 2, 3, 7, 16, 33, 64}) {
+                RenderSetup rs;
+                rs.width = width, rs.threads = threads, rs.bandH = bandH;
+                const Rendered a = render(page, rs), b = render(sampled, rs);
+                CHECK(a.ok);
+                CHECK(a.px.size() == b.px.size());
+                if (a.px.size() != b.px.size()) return;
+                size_t off = 0;
+                for (size_t i = 0; i < a.px.size(); ++i) off += a.px[i] != b.px[i];
+                CHECK_MSG(off == 0, std::to_string(width) + " px, " + std::to_string(threads) + " threads, bands of " +
+                                        std::to_string(bandH) + ": " + std::to_string(off) + " pixels differ");
+            }
+    // Glyphs drawn from their masks: where every command is shared either way (the run struck later, the box and
+    // the bar over it), the glyphs not sampled are still drawn as their run is, not from masks.
+    for (int threads : {1, 3}) {
+        RenderSetup rs;
+        rs.width = 613, rs.threads = threads, rs.glyphPhase = GlyphPhase::kQuarter;
+        const Rendered a = render(page, rs), b = render(sampled, rs);
+        CHECK(a.ok);
+        if (a.px.size() != b.px.size()) continue;
+        size_t off = 0;
+        const double s = a.w / 100.0;
+        for (int y = int((100 - 95.5) * s); y < int((100 - 86.5) * s); ++y)
+            for (int x = int(4 * s); x < int(60 * s); ++x) off += a.at(x, y) != b.at(x, y);
+        CHECK_MSG(off == 0, "glyphs from masks, " + std::to_string(threads) + " threads: " + std::to_string(off));
+    }
+}
+
 TEST_CASE("render: a solid straight stroke is the rectangle it fills, for text alone and text combined") {
     // Bars drawn as short thick strokes (two pieces, butt caps), text inside them, text drawn twice across their
     // edges and a translucent box: as a solid stroke the bars are known as rectangles; dashed longer than they
@@ -714,6 +787,64 @@ TEST_CASE("render: nonzero and even-odd fill rules") {
     CHECK(near(nz.at(50, 50), 0, 0, 255));
     CHECK(near(eo.at(50, 50), 255, 255, 255));
     CHECK(near(eo.at(15, 50), 0, 0, 255));
+}
+
+// Text stroked with a pen as wide as its size: the stroke reaches further above the baseline than an em (cap height
+// plus half the width), past the outlines' box.
+static const std::string kWideStrokeFont = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+TEST_CASE("render: wide strokes of text are drawn whole whatever bands and views hold them") {
+    const std::string text = "0 0 1 RG 10 w 0 j 1 Tr BT /F1 10 Tf 8 64.5 Td (HEH) Tj ET";
+    const std::string page = onePage(text, kWideStrokeFont);
+    RenderSetup one;
+    one.width = 300, one.threads = 1, one.bandH = 300;
+    const Rendered whole = render(page, one);
+    CHECK(whole.ok);
+    int ink = 0;
+    for (uint32_t p : whole.px) ink += p != 0xffffffffu;
+    CHECK(ink > 2000);
+    // Bands of a few rows: the strokes' tops lie in bands their outlines' box does not reach.
+    for (int bandH : {1, 3, 5, 16}) {
+        RenderSetup rs = one;
+        rs.bandH = bandH;
+        const Rendered r = render(page, rs);
+        CHECK_MSG(r.px == whole.px, "band height " + std::to_string(bandH));
+    }
+    // A view of the page's top-left corner, zoomed twelve times (x 0 to 8.3, y 91.7 to 100): its bottom edge
+    // crosses the strokes' tops, above their outlines' box (y 91); drawn through the page index and without it.
+    const std::string high = onePage("0 0 1 RG 10 w 0 j 1 Tr BT /F1 10 Tf 1 81 Td (HEH) Tj ET", kWideStrokeFont);
+    RenderSetup zoomed = one;
+    zoomed.width = 100, zoomed.zoom = 12, zoomed.bandH = 0;
+    zoomed.index = false;
+    const Rendered all = render(high, zoomed);
+    zoomed.index = true;
+    const Rendered viaIndex = render(high, zoomed);
+    CHECK(all.ok);
+    int seen = 0;
+    for (uint32_t p : all.px) seen += p != 0xffffffffu;
+    CHECK(seen > 100);  // the strokes' tops are in view
+    CHECK(viaIndex.px == all.px);
+}
+
+TEST_CASE("render: a shape that the wide stroke of text drawn later reaches is not taken for alone") {
+    // An opaque bar just above the strokes' tops, beyond the outlines' box, at sub-pixel steps: at some of them
+    // its bottom edge and the stroke's top share a pixel. The same page inside a clip that is not a rectangle but
+    // holds the whole page, where nothing is known alone, gives the same pixels.
+    for (int step = 0; step <= 40; ++step) {
+        const double y = 75.6 + step * 0.05;
+        char bar[96];
+        std::snprintf(bar, sizeof bar, "0 0 1 rg 5 %.2f 40 6 re f ", y);
+        const std::string content = std::string(bar) + "0 0 1 RG 10 w 0 j 1 Tr BT /F1 10 Tf 8 64.5 Td (HEH) Tj ET ";
+        const std::string page = onePage(content, kWideStrokeFont),
+                          sampled = onePage("q -50 -50 m 150 -50 l 160 150 l -50 150 l h W n " + content + "Q", kWideStrokeFont);
+        RenderSetup rs;
+        rs.width = 300, rs.threads = 1;
+        const Rendered a = render(page, rs), b = render(sampled, rs);
+        CHECK(a.ok);
+        int differ = 0;
+        for (size_t k = 0; k < a.px.size(); ++k) differ += a.px[k] != b.px[k];
+        CHECK_MSG(differ == 0, "bar at step " + std::to_string(step) + ": " + std::to_string(differ) + " pixels differ");
+    }
 }
 
 TEST_CASE("render: a rectangular clip thinner than a pixel across a pixel edge keeps what it holds") {
@@ -1768,7 +1899,7 @@ Separated separate(const std::string& pdf, bool overprint = true) {
     r.planes = seps.planes.size();
     const Viewport vp = fitViewport(pd, 0, 100, 0);
     RasterOptions ro;
-    drawSeparations(seps, color.deviceCmyk(), vp, r.px.data(), ro, nullptr);
+    drawSeparations(seps, seps.toRGB ? *seps.toRGB : color.deviceCmyk(), vp, r.px.data(), ro, nullptr);
     return r;
 }
 
@@ -1779,6 +1910,30 @@ bool near(uint32_t a, uint32_t b, int tol = 3) {
 }
 
 }  // namespace
+
+TEST_CASE("render: a page blending in an ICC-based CMYK space shows its colours through that space's profile") {
+    // The page group blends in a CMYK profile unlike the DeviceCMYK conversion, and a small square is drawn in
+    // Multiply, so the page is drawn on the inks of that space. On the left, colour in that profile (bottom) and
+    // DeviceGray black (top); on the right, an RGB colour (top) and DeviceCMYK (bottom).
+    const std::vector<uint8_t> prof = test::cmykProfile(96, 70);
+    const std::string icc = streamObj("/N 4", std::string(prof.begin(), prof.end()));
+    const std::string res = "/ColorSpace << /CS0 [/ICCBased 5 0 R] >> /ExtGState << /GS1 << /BM /Multiply >> >>";
+    const std::string group = "/Group << /S /Transparency /CS [/ICCBased 5 0 R] >>";
+    const std::string colours = "/CS0 cs 0.31 0.08 0.09 0 scn 0 0 50 50 re f 0 g 0 50 50 50 re f "
+                                "0.55 0.6 0.5 rg 50 50 50 50 re f 0.1 0.3 0.2 0.1 k 50 0 50 50 re f ";
+    const std::string square = "q /GS1 gs /CS0 cs 0 0 0 0.1 scn 45 45 10 10 re f Q";
+    const Separated blended = separate(onePage(colours + square, res, group, {icc}), false);
+    // The same colours drawn plainly: each as the page shows it without blending in the CMYK space.
+    const Rendered plain = render(onePage(colours, res, "", {icc}));
+    const Rendered black = render(onePage("/CS0 cs 0 0 0 1 scn 0 0 100 100 re f", res, "", {icc}));
+    CHECK(plain.ok);
+    CHECK(black.ok);
+    CHECK(near(blended.at(20, 80), plain.at(20, 80), 1));  // colour in the profile: as the profile shows it
+    CHECK(near(blended.at(20, 20), black.at(20, 20), 1));  // DeviceGray black: that profile's black ink
+    CHECK(near(blended.at(80, 20), plain.at(80, 20), 3));  // RGB and DeviceCMYK: their own colours, near enough
+    CHECK(near(blended.at(80, 80), plain.at(80, 80), 3));
+    CHECK(!near(plain.at(20, 80), render(onePage("0.31 0.08 0.09 0 k 0 0 100 100 re f")).at(20, 80), 10));  // a profile unlike DeviceCMYK
+}
 
 TEST_CASE("render: overprint simulated with separations") {
     // Squares of 30 units, each starting with cyan: (A) magenta overprinted in mode 0, (B) magenta in mode 1,
@@ -3633,6 +3788,119 @@ TEST_CASE("render: forms and pattern cells with points very far away draw as cut
             }
         }
     }
+}
+
+namespace {
+
+// A page of many small fills, on and past its edges, a few large ones, strokes and nested clips.
+std::string scattered() {
+    std::string c;
+    uint32_t seed = 7;
+    auto next = [&seed](int n) { seed = seed * 1103515245u + 12345u; return int((seed >> 16) % uint32_t(n)); };
+    for (int i = 0; i < 900; ++i) {
+        const std::string at = std::to_string(next(1200) / 10.0 - 10) + " " + std::to_string(next(1200) / 10.0 - 10) + " ";
+        c += "0." + std::to_string(next(10)) + " 0." + std::to_string(next(10)) + " 0.5 rg ";
+        if (i % 90 == 50) c += "q " + at + "40 30 re W n ";
+        if (i % 90 == 80) c += "Q ";
+        if (i % 7 == 3) c += std::to_string(next(4)) + " w " + at + "m " + std::to_string(next(100)) + " 50 l S ";
+        else if (i % 101 == 5) c += at + "70 60 re f ";
+        else c += at + std::to_string(next(90) / 10.0) + " " + std::to_string(next(90) / 10.0) + " re f ";
+    }
+    return c;
+}
+
+}  // namespace
+
+TEST_CASE("render: the page index lists in each cell the commands that touch it, in order") {
+    const Rendered r = render(onePage(scattered()), RenderSetup{});
+    CHECK(r.ok);
+    PageIndex ix;
+    buildIndex(r.pd, ix);
+    const PageIndex::Lists& l = ix.lists(r.pd);
+    const DL& d = r.pd.dls[0];
+    auto cell = [&ix](double v) { return std::clamp(int(std::floor(v)), 0, ix.g - 1); };
+    CHECK_EQ(l.from.size(), size_t(ix.g) * size_t(ix.g) + 1);
+    CHECK(l.from.front() == 0 && l.from.back() == l.items.size());
+    size_t listed = 0;
+    int bad = 0;
+    for (int y = 0; y < ix.g; ++y)
+        for (int x = 0; x < ix.g; ++x) {
+            std::vector<uint32_t> want;  // fills, found by looking at every command (a stroke also takes its width)
+            for (uint32_t i = 0; i < d.cmds.size(); ++i) {
+                const Cmd& c = d.cmds[i];
+                if (c.op != Op::Path || (c.flags & kStroke) || !(d.box(c)[0] <= d.box(c)[2])) continue;
+                const int x0 = cell((d.box(c)[0] - ix.x0) / ix.cw), x1 = cell((d.box(c)[2] - ix.x0) / ix.cw);
+                const int y0 = cell((d.box(c)[1] - ix.y0) / ix.ch), y1 = cell((d.box(c)[3] - ix.y0) / ix.ch);
+                if ((x1 - x0 + 1) * (y1 - y0 + 1) * 4 > ix.g * ix.g) continue;  // in 'always'
+                if (x0 <= x && x <= x1 && y0 <= y && y <= y1) want.push_back(i);
+            }
+            const size_t k = size_t(y) * size_t(ix.g) + size_t(x);
+            std::vector<uint32_t> got;
+            for (size_t j = l.from[k]; j < l.from[k + 1]; ++j) {
+                bad += j > l.from[k] && l.items[j] <= l.items[j - 1];
+                if (!(d.cmds[l.items[j]].flags & kStroke)) got.push_back(l.items[j]);
+            }
+            bad += got != want;
+            listed += got.size();
+        }
+    CHECK(bad == 0);
+    CHECK(listed > 2000);
+    CHECK(!l.always.empty());
+    for (double zoom : {2.0, 3.0, 7.0}) {  // part of the page: the same pixels through the index or not
+        RenderSetup on, off;
+        on.width = off.width = 200;
+        on.zoom = off.zoom = zoom;
+        off.index = false;
+        const Rendered a = render(onePage(scattered()), on), b = render(onePage(scattered()), off);
+        CHECK(a.ok && b.ok);
+        CHECK(a.px == b.px);
+    }
+}
+
+TEST_CASE("render: threads drawing parts of a page at once make its index once and draw as alone") {
+    const Rendered r = render(onePage(scattered()), RenderSetup{});
+    CHECK(r.ok);
+    PageIndex ready;
+    buildIndex(r.pd, ready);
+    const PageIndex::Lists& want = ready.lists(r.pd);  // made before anything is drawn
+    const int kThreads = 8;
+    auto view = [&](int t) {  // an eighth of the page each way, somewhere else for each thread
+        Viewport vp = fitViewport(r.pd, 0, 1600, 1);
+        vp.w = vp.h = 200;
+        vp.m = vp.m.mul(Mat{1, 0, 0, 1, -170.0 * t, -150.0 * (kThreads - 1 - t)});
+        return vp;
+    };
+    auto draw = [&](int t, const PageIndex& ix) {
+        std::vector<uint32_t> px(200 * 200, 0xffffffffu);
+        RasterOptions ro;
+        ro.threads = 1;
+        rasterize(r.pd, view(t), px.data(), ro, nullptr, &ix);
+        return px;
+    };
+    std::vector<std::vector<uint32_t>> alone;
+    for (int t = 0; t < kThreads; ++t) alone.push_back(draw(t, ready));
+    int bad = 0;
+    for (int round = 0; round < 20; ++round) {
+        PageIndex ix;
+        buildIndex(r.pd, ix);
+        std::vector<std::vector<uint32_t>> px(kThreads);
+        std::vector<const PageIndex::Lists*> seen(kThreads);
+        std::atomic<int> started{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < kThreads; ++t)
+            ts.emplace_back([&, t] {
+                started.fetch_add(1);
+                while (started.load() < kThreads) std::this_thread::yield();  // all at once
+                px[size_t(t)] = draw(t, ix);
+                seen[size_t(t)] = &ix.lists(r.pd);
+            });
+        for (auto& t : ts) t.join();
+        const PageIndex::Lists& l = ix.lists(r.pd);
+        bad += l.from != want.from || l.items != want.items || l.always != want.always || l.clips != want.clips || l.popOf != want.popOf;
+        for (int t = 0; t < kThreads; ++t) bad += px[size_t(t)] != alone[size_t(t)] || seen[size_t(t)] != &l;
+    }
+    CHECK(bad == 0);
+    CHECK(alone[0] != alone[7]);
 }
 
 TEST_CASE("render: images are cached at the needed level, evicted by budget and decoded again on zoom") {
@@ -5693,6 +5961,36 @@ TEST_CASE("render: an embedded CFF font's built-in Expert encoding") {
     CHECK(near(r.at(45, 50), 0, 0, 0, 3));
 }
 
+TEST_CASE("render: a glyph name holding a '#', escaped in the differences, finds its glyph") {
+    // A CFF font whose only glyph besides .notdef, a square, is named "a#b", with the Standard encoding built in
+    // (code 'a' is "a", which the font lacks). The differences name it with '#' escaped as 7.3.5 requires.
+    auto index = [](const std::vector<std::string>& items) {
+        std::string s{'\0', char(items.size()), '\x01', '\x01'};
+        size_t off = 1;
+        for (const std::string& i : items) s += char(off += i.size());
+        for (const std::string& i : items) s += i;
+        return s;
+    };
+    auto i32 = [](size_t v) { return std::string{'\x1d', '\0', '\0', char(v >> 8), char(v & 0xff)}; };
+    const std::string head("\x01\x00\x04\x01", 4), name = index({"Hash"}), strings = index({"a#b"});
+    const std::string gsubrs(2, '\0'), charset("\x00\x01\x87", 3);  // format 0: glyph 1 is SID 391, "a#b"
+    const std::string charstrings = index({"\x0e", std::string("\xef\x8b\x15\xf9\xb4\x06\xf9\xb4\x07\xfd\xb4\x06\x0e", 13)});
+    const size_t topLen = 5 + 23, charsetAt = head.size() + name.size() + topLen + strings.size() + gsubrs.size();
+    const size_t charstringsAt = charsetAt + charset.size(), privateAt = charstringsAt + charstrings.size();
+    const std::string top = i32(charsetAt) + "\x0f" + i32(charstringsAt) + "\x11" + i32(0) + i32(privateAt) + "\x12";
+    const std::string cff = head + name + index({top}) + strings + gsubrs + charset + charstrings;
+    const std::string pdf = onePage(
+        "BT /F1 50 Tf 20 30 Td (a) Tj ET", "/Font << /F1 5 0 R >>", "",
+        {"<< /Type /Font /Subtype /Type1 /BaseFont /Hash /FirstChar 97 /LastChar 97 /Widths [1000] "
+         "/Encoding << /Type /Encoding /Differences [97 /a#" "23b] >> /FontDescriptor 6 0 R >>",
+         "<< /Type /FontDescriptor /FontName /Hash /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 1000 "
+         "/Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+         streamObj("/Subtype /Type1C", cff)});
+    Rendered r = render(pdf);
+    CHECK(r.ok);
+    CHECK(near(r.at(45, 50), 0, 0, 0, 3));
+}
+
 TEST_CASE("render: a CFF glyph that runs hundreds of thousands of operations is not drawn") {
     // Global subroutines 4 to 1 each call the one below ten times; subroutine 0 pushes and drops a number ten
     // times. The square that calls subroutine 4 runs some two hundred thousand numbers and operators that draw
@@ -5848,6 +6146,68 @@ TEST_CASE("render: outside its group's box an alpha soft mask is its transfer fu
     CHECK(r.ok);
     CHECK(near(r.at(15, 85), 0, 0, 255, 3));
     CHECK(near(r.at(60, 40), 127, 127, 255, 3));
+}
+
+TEST_CASE("render: a function of more outputs than any colour space takes is read as far as they go") {
+    // C0 and C1 may hold any number of values; the first three are the colour, from red to blue.
+    std::string more;
+    for (int i = 0; i < 400; ++i) more += " 0.5";
+    const std::string fn = "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0" + more + "] /C1 [0 0 1" + more + "] >>";
+    const std::string joined = "<< /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] /Functions [" + fn + "] >>";
+    for (const std::string& f : {fn, joined}) {
+        const Rendered r = render(onePage("/S sh", "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB "
+                                          "/Coords [0 0 100 0] /Function " + f + " >> >>"));
+        CHECK(r.ok);
+        CHECK(near(r.at(5, 50), 241, 0, 14, 6));
+        CHECK(near(r.at(95, 50), 11, 0, 244, 6));
+    }
+    // As a tint transform.
+    const Rendered t = render(onePage("/C cs 1 scn 0 0 100 100 re f", "/ColorSpace << /C [/Separation /T /DeviceRGB " + fn + "] >>"));
+    CHECK(t.ok);
+    CHECK(near(t.at(50, 50), 0, 0, 255, 3));
+}
+
+TEST_CASE("render: a soft mask whose transfer function has many outputs goes by the first") {
+    std::string more;
+    for (int i = 0; i < 31; ++i) more += " 0";
+    const Rendered r = render(onePage(
+        "q /GS gs 0 0 1 rg 0 0 100 100 re f Q", "/ExtGState << /GS 5 0 R >>", "",
+        {"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 6 0 R /TR << /FunctionType 2 /Domain [0 1] "
+         "/C0 [0.5" + more + "] /C1 [1" + more + "] /N 1 >> >> >>",
+         streamObj("/Type /XObject /Subtype /Form /BBox [10 10 20 20] /Group << /S /Transparency >>",
+                   "10 10 10 10 re f")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(15, 85), 0, 0, 255, 3));
+    CHECK(near(r.at(60, 40), 127, 127, 255, 3));
+}
+
+TEST_CASE("render: the background of a shading pattern in a space of many inks") {
+    // Twelve inks, of which the last is blue; the gradient covers the left half and the background the rest.
+    std::string names, domain, zeros;
+    for (int i = 0; i < 12; ++i) names += " /I" + std::to_string(i), domain += " 0 1";
+    for (int i = 0; i < 11; ++i) zeros += " 0";
+    std::string drop = "{ 12 1 roll";
+    for (int i = 0; i < 11; ++i) drop += " pop";
+    const Rendered r = render(onePage(
+        "/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+        {"<< /PatternType 2 /Shading << /ShadingType 2 /ColorSpace [/DeviceN [" + names + "] /DeviceRGB 6 0 R] "
+         "/Coords [0 0 50 0] /Background [" + zeros + " 1] /Function << /FunctionType 2 /Domain [0 1] /N 1 "
+         "/C0 [" + zeros + " 0] /C1 [" + zeros + " 0] >> >> >>",
+         streamObj("/FunctionType 4 /Domain [" + domain + "] /Range [0 1 0 1 0 1]", drop + " 1 exch sub dup 1 }")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(25, 50), 255, 255, 255, 3));
+    CHECK(near(r.at(75, 50), 0, 0, 255, 3));
+}
+
+TEST_CASE("render: a list of functions takes as many inputs as the one that takes most") {
+    // The tint of a single ink through a function of two inputs is not a tint transform: drawn as grey.
+    const std::string one = "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [0] /C1 [1] >>";
+    const Rendered r = render(onePage("100 0 0 100 0 0 cm /I Do", "/XObject << /I 5 0 R >>", "",
+        {streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                   "/ColorSpace [/Separation /T /DeviceRGB [6 0 R " + one + " " + one + "]]", "\xff"),
+         streamObj("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1]", "{ add }")}));
+    CHECK(r.ok);
+    CHECK(near(r.at(50, 50), 0, 0, 0, 3));
 }
 
 TEST_CASE("render: a TrueType glyph name nothing defines falls back to the code's ToUnicode text") {

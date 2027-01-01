@@ -324,6 +324,24 @@ inline const char* interpStackHere() { return static_cast<const char*>(_AddressO
 inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
 #endif
 
+// How many times the stack of an optimized build the interpreter's frames may take in this one, at most.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#define LEYENDA_SANITIZED_FRAMES 1
+#endif
+#endif
+#if defined(LEYENDA_SANITIZED_FRAMES) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#ifdef __APPLE__
+constexpr int kFrameGrowth = 7;  // the threads that draw have 512 KB here, which hold about 50 levels in such a build
+#else
+constexpr int kFrameGrowth = 16;
+#endif
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__OPTIMIZE__)
+constexpr int kFrameGrowth = 4;
+#else
+constexpr int kFrameGrowth = 1;
+#endif
+
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
     for (int i = 0; i < 3 && s[i]; ++i) k |= uint32_t(uint8_t(s[i])) << (8 * i);
@@ -497,7 +515,15 @@ public:
             pageFrame_[2] = pg.box[2] + w; pageFrame_[3] = pg.box[3] + h;
         }
         Mat ctm;  // DL space = PDF user space of the page (y up)
-        if (const Obj* g = pg.dict->get("Group")) cmykSpace_ = cmykGroup(doc_.dictOf(*g), false);
+        if (const Obj* g = pg.dict->get("Group")) {
+            const Dict* gd = doc_.dictOf(*g);
+            cmykSpace_ = cmykGroup(gd, false);
+            if (const Obj* cso = cmykSpace_ && plane_ < 0 ? gd->get("CS") : nullptr) {
+                const CSInfo* ci = color_->resolve(*cso);
+                out_.cmykBlendGrid = ColorStore::profileGrid(ci);
+                out_.cmykBlendKey = ColorStore::profileKey(ci);
+            }
+        }
         runContents(pg, ctm);
         out_.annotFrom = uint32_t(out_.dls[0].cmds.size());
         if (opt_.annotations) runAnnotations(pg, ctm);
@@ -725,6 +751,9 @@ private:
         formXObject(c, uint64_t(reinterpret_cast<uintptr_t>(s)), so, s->dict, ocg);
     }
 
+    static constexpr int kMaxComps = 32;  // components of a colour space at most
+
+    // The first n numbers of an array, into v, which has room for them; false without that many.
     bool numArray(const Obj* o, double* v, int n) {
         if (!o) return false;
         Obj a = doc_.resolve(*o);
@@ -813,6 +842,17 @@ public:
     // .NET threads): 1 MB is ample, 512 KB enough.
     const char* stackTop_ = nullptr;
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;
+    // The budget of the thread that interprets a page. kStackBudget holds kMaxDepth forms in an optimized build. Without
+    // optimization, or with a sanitizer, each level takes several times the stack: there the budget grows as much, as
+    // far as this thread's stack allows.
+    static ptrdiff_t pageStackBudget() {
+        if constexpr (kFrameGrowth == 1) {
+            return kStackBudget;
+        } else {
+            const ptrdiff_t room = ptrdiff_t(stackLeft()) - kStackBudget;  // the margin for frames below the last level
+            return std::max(kStackBudget, std::min(kStackBudget * kFrameGrowth, room));
+        }
+    }
     // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64). The stack guard
     // above cuts sooner when the frames on the way are larger.
     static constexpr int kMaxDepth = 64;
@@ -1731,15 +1771,15 @@ private:
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);
             // One input (t; type 1 has its own path); a function asking for more reads zeros.
-            float in[16] = {0}, out[32] = {0};
+            float in[16] = {0}, out[PdfFunction::kMaxOut] = {0};
             in[0] = comp[0];
             fn->eval(in, out);
             return csToRGB(&cs, out);
         };
-        double v[8];
-        if (pattern && numArray(d->get("Background"), v, std::max(1, cs.comps))) {
-            float f[8];
-            for (int i = 0; i < cs.comps && i < 8; ++i) f[i] = float(v[i]);
+        double v[kMaxComps];
+        if (pattern && cs.comps <= kMaxComps && numArray(d->get("Background"), v, std::max(1, cs.comps))) {
+            float f[kMaxComps] = {0};
+            for (int i = 0; i < cs.comps; ++i) f[i] = float(v[i]);
             S.hasBackground = 1;
             S.background = csToRGB(&cs, f);
         }
@@ -1762,24 +1802,24 @@ private:
                 CSInfo cs;
                 std::unique_ptr<PdfFunction> fn;
                 uint32_t color(const double* in) const override {
-                    float out[32] = {0};
+                    float out[PdfFunction::kMaxOut] = {0};
                     fn->evalD(in, out);
                     return store->toRGBA(&cs, out);
                 }
                 void colors(const double* in, int n, uint32_t* out) const override {
                     constexpr int kChunk = 256;
-                    float o[kChunk * 32];
+                    float o[kChunk * PdfFunction::kMaxOut + kMaxComps];
                     const int k = fn->nOut;
                     for (int i = 0; i < n; i += kChunk) {
                         const int m = std::min(kChunk, n - i);
-                        std::fill(o, o + m * k, 0.f);
+                        std::fill(o, o + m * k + kMaxComps, 0.f);  // the space may have more components than outputs
                         fn->evalBatchD(in + 2 * i, o, m);
                         for (int j = 0; j < m; ++j) out[i + j] = store->toRGBA(&cs, o + j * k);
                     }
                 }
                 double cost() const override { return fn->cost(); }
                 bool colorsAccel(const double* in, int n, uint32_t* out) const override {
-                    std::vector<float> o(size_t(n) * size_t(fn->nOut), 0.f);
+                    std::vector<float> o(size_t(n) * size_t(fn->nOut) + size_t(kMaxComps), 0.f);
                     if (!fn->evalAccelD(in, o.data(), n)) return false;
                     for (int j = 0; j < n; ++j) out[j] = store->toRGBA(&cs, o.data() + size_t(j) * size_t(fn->nOut));
                     return true;
@@ -2516,6 +2556,8 @@ private:
         // Outlines lie within [-reach, reach]^2 em of their origin: their image under run within reach times the
         // sums of its rows' magnitudes (a rotated glyph's corner reaches further than an em from its origin).
         sz = std::max(sz, reach * float(std::max(std::fabs(run.a) + std::fabs(run.c), std::fabs(run.b) + std::fabs(run.d))));
+        // A stroked run reaches half its line width past its outlines, further at its joins (as a path's box does).
+        if (fl & kStroke) sz += std::max(p.width, 0.f) * 0.5f * strokeReach(p);
         dl.setBox(cmd, x0 - sz, y0 - sz, x1 + sz, y1 + sz);
         dl.cmds.push_back(cmd);
         out_.st.glyphs += n;
@@ -5291,7 +5333,7 @@ private:
         if (const Obj* tr = md->get("TR")) {
             if (auto fn = PdfFunction::parse(doc_, *tr); fn && fn->nIn == 1 && fn->nOut >= 1) {
                 sm.transfer.resize(256);
-                float out[16];
+                float out[PdfFunction::kMaxOut];
                 for (int i = 0; i < 256; ++i) {
                     float x = i / 255.f;
                     fn->eval(&x, out);
@@ -5472,6 +5514,7 @@ bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOpt
     } else {
         Interp in(doc, out, opt);
         in.stackTop_ = interpStackHere();
+        in.stackBudget_ = Interp::pageStackBudget();
         in.runPage(page);
         cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
     }

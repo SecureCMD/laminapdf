@@ -10,4 +10,7 @@ namespace leyenda {
 // without running fn, when no such thread can be started. fn must not throw.
 bool runOnLargeStack(size_t bytes, void (*fn)(void*), void* arg);
 
+// The bytes of this thread's stack below its caller, 0 where the system does not tell.
+size_t stackLeft();
+
 }  // namespace leyenda

@@ -29,6 +29,7 @@
 #include "fixtures/sign_pki.inc"
 #include "pdf_builder.h"
 #include "open_options.h"
+#include "cpu/big_stack.h"
 #include "io/zip.h"
 #include "sign/cms.h"
 
@@ -2499,5 +2500,159 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     REQUIRE(doc);
     CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
     lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
+// Frames the size of a released build's: optimized, and without a sanitizer that enlarges them.
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define RELEASE_FRAMES 0
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__OPTIMIZE__)
+#define RELEASE_FRAMES 0
+#elif defined(_MSC_VER) && defined(_DEBUG)
+#define RELEASE_FRAMES 0
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer) || __has_feature(memory_sanitizer)
+#define RELEASE_FRAMES 0
+#else
+#define RELEASE_FRAMES 1
+#endif
+#else
+#define RELEASE_FRAMES 1
+#endif
+
+namespace {
+
+enum class Nest { Form, Alpha, Isolated, Knockout, Multiply, Darken, Hue, SoftMask, Mix, Clip, Type3, Pattern };
+
+// A page of 100 units that draws n levels of one kind of nesting, each drawn by the one before it.
+std::string nestedPage(Nest kind, int n) {
+    const auto ref = [](int obj) { return std::to_string(obj) + " 0 R"; };
+    const int first = 5;  // the object of the first level
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    const auto page = [&](const std::string& resources, const std::string& content) {
+        pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << " + resources + " >> >>");
+        pb.add(streamObj("", content));
+    };
+    if (kind == Nest::Type3) {
+        const std::string show = "BT /T 100 Tf (a) Tj ET";
+        page("/Font << /T " + ref(first) + " >>", show);
+        for (int k = 0; k < n; ++k) {
+            const bool last = k == n - 1;
+            pb.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [.01 0 0 .01 0 0] /CharProcs << /a " +
+                   ref(first + 2 * k + 1) + " >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [100]" +
+                   (last ? "" : " /Resources << /Font << /T " + ref(first + 2 * (k + 1)) + " >> >>") + " >>");
+            pb.add(streamObj("", "100 0 d0 " + (last ? "0 0 90 90 re f" : show)));
+        }
+        return pb.build();
+    }
+    if (kind == Nest::Pattern) {
+        page("/Pattern << /P " + ref(first) + " >>", "/Pattern cs /P scn 0 0 100 100 re f");
+        for (int k = 0; k < n; ++k) {
+            const bool last = k == n - 1;
+            pb.add(streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 50 50] /XStep 50 /YStep 50 "
+                             "/Resources << " + (last ? "" : "/Pattern << /P " + ref(first + k + 1) + " >>") + " >>",
+                             last ? "0 0 50 50 re f" : "/Pattern cs /P scn 0 0 50 50 re f"));
+        }
+        return pb.build();
+    }
+    const auto group = [&](int k) -> std::string {
+        const std::string g = "/Group << /S /Transparency ";
+        switch (kind) {
+            case Nest::Form: case Nest::Clip: return "";
+            case Nest::Isolated: case Nest::Multiply: return g + "/I true >>";
+            case Nest::Knockout: return g + "/K true >>";
+            case Nest::SoftMask: return g + "/CS /DeviceGray >>";
+            case Nest::Mix: return k % 4 == 3 ? "" : g + (k % 4 == 1 ? "/I true >>" : k % 4 == 2 ? "/K true >>" : ">>");
+            default: return g + ">>";
+        }
+    };
+    // The graphics state that draws level k.
+    const auto state = [&](int k) -> std::string {
+        const std::string mask = "/SMask << /S /Luminosity /G " + ref(first + k) + " >>";
+        switch (kind) {
+            case Nest::Form: case Nest::Clip: return "";
+            case Nest::Multiply: return "/BM /Multiply";
+            case Nest::Darken: return "/BM /Darken";
+            case Nest::Hue: return "/BM /Hue /ca .9";
+            case Nest::SoftMask: return mask;
+            case Nest::Mix: return k % 4 == 0 ? "/ca .9" : k % 4 == 1 ? "/BM /Multiply" : k % 4 == 2 ? mask : "/BM /Hue";
+            default: return "/ca .9";
+        }
+    };
+    const auto resources = [&](int k) {
+        return "/XObject << /F " + ref(first + k) + " >> /ExtGState << /G << " + state(k) + " >> >>";
+    };
+    const std::string draw = kind == Nest::SoftMask ? "q /G gs 1 0 0 rg 0 0 100 100 re f Q" : "q /G gs /F Do Q";
+    page(resources(0), draw);
+    for (int k = 0; k < n; ++k) {
+        const bool last = k == n - 1;
+        const std::string clip = kind == Nest::Clip ? "5 5 m 95 9 l 90 95 l h W n " : "";
+        pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + group(k) + " /Resources << " +
+                             (last ? "" : resources(k + 1)) + " >>",
+                         last ? "0 0 1 rg 1 1 98 98 re f" : clip + "0 1 0 rg 0 0 3 3 re f " + draw));
+    }
+    return pb.build();
+}
+
+}  // namespace
+
+TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a small stack") {
+    // 512 KB: what a secondary thread has on macOS. Larger frames get a larger stack.
+    const size_t stack = RELEASE_FRAMES ? size_t(512) << 10 : size_t(16) << 20;
+    constexpr uint32_t kForm = LP_DROP_FORM_DEPTH, kGroup = LP_DROP_GROUP_DEPTH, kMask = LP_DROP_MASK_DEPTH,
+                       kPattern = LP_DROP_PATTERN_DEPTH;
+    struct Case {
+        Nest kind;
+        uint32_t plain, strict;  // what is reported dropped, without and with strict deep nesting
+    };
+    const Case cases[] = {
+        {Nest::Form, kForm, 0},
+        {Nest::Alpha, kForm | kGroup, kGroup},
+        {Nest::Isolated, kForm | kGroup, kGroup},
+        {Nest::Knockout, kForm | kGroup, kGroup},
+        {Nest::Multiply, kForm | kGroup, kGroup},
+        {Nest::Darken, kForm | kGroup, kGroup},
+        {Nest::Hue, kForm | kGroup, kGroup},
+        {Nest::SoftMask, kMask | kGroup, kGroup},
+        {Nest::Mix, kForm | kGroup, kGroup},
+        {Nest::Clip, kForm, 0},
+        {Nest::Type3, kForm, 0},
+        {Nest::Pattern, kPattern, kPattern},
+    };
+    struct Run {
+        lp_document* doc;
+        bool drawn;
+        uint32_t dropped;
+    };
+    lp_context* ctx = nullptr;
+    REQUIRE(lp_context_create(nullptr, &ctx) == LP_OK);
+    for (const Case& c : cases) {
+        const std::string pdf = nestedPage(c.kind, 200);
+        for (const bool strict : {false, true}) {
+            Run run{nullptr, false, 0};
+            CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &run.doc) == LP_OK);
+            if (!run.doc) continue;
+            if (strict) CHECK(lp_document_set_strict(run.doc, LP_STRICT_DEEP_NESTING) == LP_OK);
+            CHECK(leyenda::runOnLargeStack(stack, [](void* p) {
+                Run& r = *static_cast<Run*>(p);
+                lp_page* page = nullptr;
+                if (lp_page_load(r.doc, 0, nullptr, &page) != LP_OK) return;
+                const double m[6] = {2, 0, 0, -2, 0, 200};
+                r.drawn = !render(page, 200, 200, m, 1).empty();
+                r.dropped = lp_page_dropped(page);
+                lp_page_close(page);
+            }, &run));
+            CHECK(run.drawn);
+            const uint32_t want = strict ? c.strict : c.plain;
+#if RELEASE_FRAMES
+            CHECK(run.dropped == want);
+#else
+            CHECK((run.dropped != 0) == (want != 0));  // the levels that fit vary with the size of the frames
+#endif
+            lp_document_close(run.doc);
+        }
+    }
     lp_context_destroy(ctx);
 }

@@ -886,7 +886,7 @@ public:
     // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64). The stack guard
     // above cuts sooner when the frames on the way are larger.
     static constexpr int kMaxDepth = 64;
-    // Deep nesting (kStrictDeepNesting, on a thread with a large stack): the budget of that stack, no depth
+    // Deep nesting (on a thread with a large stack: see interpretPage): the budget of that stack, no depth
     // limit, and forms and Type 3 glyphs past kMaxDepth drawn into the list of the level that places them.
     ptrdiff_t stackBudget_ = kStackBudget;
     int maxDepth_ = kMaxDepth;
@@ -2956,10 +2956,14 @@ private:
     // this way (forms that each draw the next ten times) then cost one pass per level, not ten to the power.
     int knockoutDepth_ = 0;
     // Deep nesting: a form or Type 3 glyph placed at kMaxDepth or deeper is drawn into the placing list, so that
-    // lists nest no deeper than without it. Those levels stop once the page has run kDeepOps operators.
-    static constexpr uint64_t kDeepOps = uint64_t(1) << 27;
+    // lists nest no deeper than without it. Those levels stop once the page has run deepOps_ operators.
+public:
+    static constexpr uint64_t kDeepOps = uint64_t(1) << 27;       // kStrictDeepNesting
+    static constexpr uint64_t kDeepOpsAgain = uint64_t(1) << 24;  // a page read again for its depth
+    uint64_t deepOps_ = kDeepOps;
+private:
     bool inlineDeep(const Ctx& c) const { return deep_ && c.depth >= kMaxDepth; }
-    bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > kDeepOps; }
+    bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > deepOps_; }
 
     // Text knockout (kStrictTextKnockout): from the first glyph of a text object painted with transparency (an
     // opacity below 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own,
@@ -5527,8 +5531,9 @@ struct DeepRun {
     const Page& page;
     PageDL& out;
     const InterpOptions& opt;
+    uint64_t ops = Interp::kDeepOps;
     bool cancelled = false;
-    std::exception_ptr err;
+    std::exception_ptr err = nullptr;
 };
 
 void deepRun(void* p) {
@@ -5539,6 +5544,7 @@ void deepRun(void* p) {
         in.stackBudget_ = ptrdiff_t(kDeepStack - kDeepMargin);
         in.maxDepth_ = INT_MAX;
         in.deep_ = true;
+        in.deepOps_ = r.ops;
         in.runPage(r.page);
         r.cancelled = in.cancelled();
     } catch (...) {
@@ -5550,17 +5556,38 @@ void deepRun(void* p) {
 
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
-    bool cancelled;
-    DeepRun deep{doc, page, out, opt, false, nullptr};
-    if ((opt.strict & kStrictDeepNesting) && runOnLargeStack(kDeepStack, deepRun, &deep)) {
+    const auto stopped = [&opt](bool c) { return c || (opt.cancel && opt.cancel->load(std::memory_order_relaxed)); };
+    bool cancelled = false, done = false;
+    if (opt.strict & kStrictDeepNesting) {
+        DeepRun deep{doc, page, out, opt};
+        done = runOnLargeStack(kDeepStack, deepRun, &deep);
         if (deep.err) std::rethrow_exception(deep.err);
-        cancelled = deep.cancelled || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
-    } else {
-        Interp in(doc, out, opt);
-        in.stackTop_ = interpStackHere();
-        in.stackBudget_ = Interp::pageStackBudget();
-        in.runPage(page);
-        cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
+        cancelled = stopped(deep.cancelled);
+    }
+    if (!done) {
+        {
+            Interp in(doc, out, opt);
+            in.stackTop_ = interpStackHere();
+            in.stackBudget_ = Interp::pageStackBudget();
+            in.runPage(page);
+            cancelled = stopped(in.cancelled());
+        }
+        // Something nested too deep for this thread's stack: the page is read again on a large one, without the limit.
+        // Few pages need it, and the rest do not pay for the thread. What the caller's progress was told stands.
+        if (!cancelled && !(opt.strict & kStrictDeepNesting) && (out.dropped & (kDropFormDepth | kDropMaskDepth))) {
+            PageDL whole;
+            memcpy(whole.box, page.box, sizeof(whole.box));
+            TextSink text;
+            InterpOptions again = opt;
+            again.progress = nullptr;
+            if (opt.text) again.text = &text;
+            DeepRun deep{doc, page, whole, again, Interp::kDeepOpsAgain};
+            if (runOnLargeStack(kDeepStack, deepRun, &deep) && !deep.err) {  // else the page stays as it was cut
+                cancelled = stopped(deep.cancelled);
+                out = std::move(whole);
+                if (opt.text) *opt.text = std::move(text);
+            }
+        }
     }
     out.overprint = out.overprint || (out.inkMarks & out.inkLeaves);
     for (DL& d : out.dls) compactSettle(d);

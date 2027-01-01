@@ -155,9 +155,10 @@ enum {
                                        /* the bit applies them even under LP_COMPAT_IGNORE_DEFAULT_COLORSPACES       */
     LP_STRICT_TYPE3_RENDER_MODES = 4,  /* Type 3 glyphs are painted whatever the text rendering mode, the invisible  */
                                        /* modes 3 and 7 included                                                     */
-    LP_STRICT_DEEP_NESTING = 8,        /* forms, Type 3 glyphs and soft masks nest without the depth limit of 64.   */
-                                       /* lp_page_load then interprets the page on a thread of its own, which calls */
-                                       /* its progress callback                                                      */
+    LP_STRICT_DEEP_NESTING = 8,        /* lp_page_load interprets every page on a thread of its own with a large    */
+                                       /* stack, which calls its progress callback. Without it only the pages whose */
+                                       /* forms, Type 3 glyphs or soft masks nest past 64 levels are read again    */
+                                       /* there, up to 2^24 operators (with it, 2^27)                               */
     LP_STRICT_POINT_BLEND = 16,        /* groups with a blend mode that is not linear (Darken, Difference, the non- */
                                        /* separable modes...) over detail finer than a pixel are blended point by   */
                                        /* point, at 8 x 8 points per pixel, rather than from each pixel's mean      */

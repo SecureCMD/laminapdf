@@ -104,7 +104,7 @@ public sealed record ContainerManifest(string Name, bool IsArchive, bool IsEvide
 
 /// <summary>
 /// An associated signature container (ETSI EN 319 162-1), read and checked: its data objects, manifests and signatures.
-/// A PDF inside opens with <see cref="PdfDocument.Open(LeyendaContext, ReadOnlySpan{byte}, string?, CancelToken?, ProgressHandler?, StrictSpec)"/>
+/// A PDF inside opens with <see cref="PdfDocument.Open(LeyendaContext, ReadOnlySpan{byte}, string?, CancelToken?, ProgressHandler?, StrictSpec, CompatSpec)"/>
 /// on the data of <see cref="MainObject"/>.
 /// </summary>
 public sealed class SignatureContainer

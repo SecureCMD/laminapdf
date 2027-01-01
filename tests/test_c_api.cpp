@@ -2662,3 +2662,94 @@ TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a 
     }
     lp_context_destroy(ctx);
 }
+
+TEST_CASE("c api: compatibility switches are set at open, by size, and on the document") {
+    // A red fill under a DefaultRGB that turns (r, g, b) into (b, r, g): green unless the defaults are ignored.
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /ColorSpace << "
+           "/DefaultRGB [/DeviceN [/R /G /B] /DeviceRGB 5 0 R] >> >> >>");
+    pb.add(streamObj("", "1 0 0 rg 0 0 40 30 re f"));
+    pb.add(streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ 3 1 roll }"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const double m[6] = {1, 0, 0, -1, 0, 30};
+    auto green = [&](lp_page* page) {
+        const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
+        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) == 0x00ff00u;
+    };
+    auto open = [&](const lp_open_options* o, lp_document** doc) {
+        *doc = nullptr;
+        return lp_document_open_memory(ctx, pdf.data(), pdf.size(), o, nullptr, nullptr, doc);
+    };
+    auto load = [&](lp_document* doc) {
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        return page;
+    };
+    lp_open_options o;
+    lp_open_options_init(&o);
+    CHECK(o.compat == 0);
+    lp_document* doc = nullptr;
+    // Default: the defaults apply.
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_compat(doc) == 0);
+    lp_page* before = load(doc);
+    REQUIRE(before);
+    CHECK(green(before));
+    // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
+    CHECK(lp_document_set_compat(doc, LP_COMPAT_IGNORE_DEFAULT_COLORSPACES) == LP_OK);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+    lp_page* after = load(doc);
+    REQUIRE(after);
+    CHECK(!green(after));
+    CHECK(green(before));
+    lp_page_close(after);
+    // The strict bit applies them all the same.
+    CHECK(lp_document_set_strict(doc, LP_STRICT_DEFAULT_COLORSPACES) == LP_OK);
+    after = load(doc);
+    REQUIRE(after);
+    CHECK(green(after));
+    lp_page_close(after);
+    CHECK(lp_document_set_strict(doc, 0) == LP_OK);
+    // Unknown bits are refused and change nothing.
+    CHECK(lp_document_set_compat(doc, 2) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_compat(doc, LP_COMPAT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+    CHECK(lp_document_set_compat(nullptr, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_compat(nullptr) == 0);
+    CHECK(lp_document_set_compat(doc, 0) == LP_OK);
+    CHECK(lp_document_compat(doc) == 0);
+    lp_page_close(before);
+    lp_document_close(doc);
+    // The open option.
+    o.compat = LP_COMPAT_IGNORE_DEFAULT_COLORSPACES;
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+    after = load(doc);
+    REQUIRE(after);
+    CHECK(!green(after));
+    lp_page_close(after);
+    lp_document_close(doc);
+    CHECK(LP_COMPAT_ALL == 1);
+    // Options from before 'compat' (the size up to 'strict') open with none, whatever the field holds.
+    o.size = uint32_t(offsetof(lp_open_options, compat));
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_compat(doc) == 0);
+    after = load(doc);
+    REQUIRE(after);
+    CHECK(green(after));
+    lp_page_close(after);
+    lp_document_close(doc);
+    // Unknown bits at open are refused.
+    lp_open_options_init(&o);
+    o.compat = 2;
+    CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
+    CHECK(doc == nullptr);
+    lp_context_destroy(ctx);
+}

@@ -551,7 +551,8 @@ public enum StrictSpec : uint
     None = 0,
     /// <summary>Text knockout: glyphs of one text object painted with transparency do not add up where they overlap.</summary>
     TextKnockout = 1,
-    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name.</summary>
+    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name, even
+    /// with <see cref="CompatSpec.IgnoreDefaultColorSpaces"/> (they do by default).</summary>
     DefaultColorSpaces = 2,
     /// <summary>Type 3 glyphs are painted whatever the text rendering mode, the invisible modes 3 and 7 included.</summary>
     Type3RenderModes = 4,
@@ -562,6 +563,20 @@ public enum StrictSpec : uint
     PointBlend = 16,
     /// <summary>All of them.</summary>
     All = 31,
+}
+
+/// <summary>Switches that follow other readers where they part from ISO 32000, given when a document is opened or set
+/// with <see cref="PdfDocument.Compat"/>.</summary>
+[Flags]
+public enum CompatSpec : uint
+{
+    /// <summary>None (default).</summary>
+    None = 0,
+    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK are ignored and the device colour spaces used as they are, unless
+    /// <see cref="StrictSpec.DefaultColorSpaces"/> is set.</summary>
+    IgnoreDefaultColorSpaces = 1,
+    /// <summary>All of them.</summary>
+    All = 1,
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

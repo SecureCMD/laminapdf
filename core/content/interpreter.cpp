@@ -802,7 +802,44 @@ private:
         penIdx_.emplace(key, idx);
         return idx;
     }
-    std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
+    // A form's recorded lists, by form (and soft mask) and the state it inherits from where it is drawn, all but
+    // the matrix and the clip, which the Instance command carries. The text state counts only for a list that
+    // shows text, and the dash, cap, join and miter only for one that strokes.
+    struct FormRecord {
+        bool text, stroke;
+        std::string textKey, strokeKey;
+        uint32_t sub;
+    };
+    std::map<std::string, std::vector<FormRecord>> formCache_;
+    uint64_t textShown_ = 0, strokes_ = 0;  // counted while recording, to tell what a list used
+    static void put(std::string& k, const void* p, size_t n) { k.append(static_cast<const char*>(p), n); }
+    template <class T> static void put(std::string& k, const T& v) { put(k, &v, sizeof v); }
+    static std::string formKey(uint64_t form, const GState& g) {
+        std::string k;
+        k.reserve(192);
+        const Paint& p = g.paint;
+        put(k, form);
+        put(k, p.fill), put(k, p.stroke), put(k, p.blend), put(k, p.fillShade), put(k, p.strokeShade);
+        put(k, g.lineWidthUser);
+        put(k, g.fillCS), put(k, g.strokeCS), put(k, g.fillAlpha), put(k, g.strokeAlpha);
+        put(k, g.opFill), put(k, g.opStroke), put(k, g.opm), put(k, g.tk);
+        put(k, g.fillInks), put(k, g.strokeInks), put(k, g.fillMarks), put(k, g.strokeMarks);
+        put(k, g.fillLeaves), put(k, g.strokeLeaves);
+        put(k, g.intent), put(k, g.fillN), put(k, g.strokeN), put(k, g.fillV), put(k, g.strokeV);
+        put(k, g.fillPattern), put(k, g.strokePattern);
+        return k;
+    }
+    static std::string formTextKey(const GState& g) {
+        std::string k;
+        put(k, g.tc), put(k, g.tw), put(k, g.th), put(k, g.tl), put(k, g.ts), put(k, g.fs), put(k, g.tr), put(k, g.font);
+        return k;
+    }
+    static std::string formStrokeKey(const GState& g) {
+        std::string k;
+        put(k, g.paint.miter), put(k, g.paint.cap), put(k, g.paint.join), put(k, g.dashPhaseUser), put(k, g.dashUser.size());
+        put(k, g.dashUser.data(), g.dashUser.size() * sizeof(float));
+        return k;
+    }
     // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
     // full colour) the interpreter is.
     int plane_ = -1;
@@ -1060,6 +1097,7 @@ private:
     }
 
     void emitPath(Ctx& c, uint8_t flags) {
+        strokes_ += (flags & kStroke) != 0;
         DL& dl = out_.dls[c.dl];
         // Colorant None leaves no trace, not even the knockout an opacity of 0 gives in a knockout group.
         if (marksNothing(c.gs.fillCS)) flags &= uint8_t(~kFill);
@@ -2379,6 +2417,8 @@ private:
     }
 
     void showText(Ctx& c, std::string_view raw, bool hex) {
+        ++textShown_;
+        strokes_ += c.gs.tr == 1 || c.gs.tr == 2 || c.gs.tr == 5 || c.gs.tr == 6;
         if (hex) decodeHex(raw, sbuf_);
         else decodeLiteral(raw, sbuf_);
         if (c.gs.font && c.gs.font->t3) {
@@ -2817,13 +2857,18 @@ private:
                                                           c.gs.smaskDepth == 0));
         activeForms_.push_back(key);
         if (opt_.instanceForms && !inPlace) {
-            const Paint& gp = inner.paint;
-            auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
+            std::string tk = formTextKey(inner), sk = formStrokeKey(inner);
+            std::vector<FormRecord>& recs = formCache_[formKey(key ^ maskKey(), inner)];
+            auto it = std::find_if(recs.begin(), recs.end(), [&](const FormRecord& r) {
+                return (!r.text || r.textKey == tk) && (!r.stroke || r.strokeKey == sk);
+            });
             uint32_t sub;
-            auto it = formCache_.find(ck);
-            if (it != formCache_.end()) {
-                sub = it->second;
+            if (it != recs.end()) {
+                sub = it->sub;
+                textShown_ += it->text;  // what it used counts for a form being recorded around it
+                strokes_ += it->stroke;
             } else {
+                const uint64_t text0 = textShown_, strokes0 = strokes_;
                 sub = uint32_t(out_.dls.size());
                 out_.dls.emplace_back();
                 if (hasBB) {
@@ -2841,7 +2886,8 @@ private:
                 knockoutDepth_ += group && gi.knockout;
                 runForm(so.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, fm);
                 knockoutDepth_ -= group && gi.knockout;
-                formCache_.emplace(ck, sub);
+                const bool text = textShown_ != text0, stroke = strokes_ != strokes0;
+                recs.push_back({text, stroke, text ? std::move(tk) : std::string(), stroke ? std::move(sk) : std::string(), sub});
             }
             DL& dl = out_.dls[c.dl];
             uint32_t mi = matIndex(c.dl, c.gs.ctm);

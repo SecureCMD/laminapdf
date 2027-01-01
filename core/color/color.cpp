@@ -145,8 +145,8 @@ public:
                 return color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, true) ||
                        color_detail::cmykProfileNodes(bytes->data(), bytes->size(), nodes, false);
             },
-            [bytes](uint8_t* key) {  // gray drawn as ink needs only these
-                return color_detail::cmykProfileKeyNodes(bytes->data(), bytes->size(), key);
+            [bytes](uint8_t* keyNodes) {  // gray drawn as ink needs only these
+                return color_detail::cmykProfileKeyNodes(bytes->data(), bytes->size(), keyNodes);
             });
         g->setInverse(inverseFrom(bytes));
         return g;

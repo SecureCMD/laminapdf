@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <bit>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <numbers>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <jpeglib.h>
@@ -3661,10 +3663,11 @@ TEST_CASE("render: the page index lists in each cell the commands that touch it,
     CHECK(r.ok);
     PageIndex ix;
     buildIndex(r.pd, ix);
+    const PageIndex::Lists& l = ix.lists(r.pd);
     const DL& d = r.pd.dls[0];
     auto cell = [&ix](double v) { return std::clamp(int(std::floor(v)), 0, ix.g - 1); };
-    CHECK_EQ(ix.from.size(), size_t(ix.g) * size_t(ix.g) + 1);
-    CHECK(ix.from.front() == 0 && ix.from.back() == ix.items.size());
+    CHECK_EQ(l.from.size(), size_t(ix.g) * size_t(ix.g) + 1);
+    CHECK(l.from.front() == 0 && l.from.back() == l.items.size());
     size_t listed = 0;
     int bad = 0;
     for (int y = 0; y < ix.g; ++y)
@@ -3680,16 +3683,16 @@ TEST_CASE("render: the page index lists in each cell the commands that touch it,
             }
             const size_t k = size_t(y) * size_t(ix.g) + size_t(x);
             std::vector<uint32_t> got;
-            for (size_t j = ix.from[k]; j < ix.from[k + 1]; ++j) {
-                bad += j > ix.from[k] && ix.items[j] <= ix.items[j - 1];
-                if (!(d.cmds[ix.items[j]].flags & kStroke)) got.push_back(ix.items[j]);
+            for (size_t j = l.from[k]; j < l.from[k + 1]; ++j) {
+                bad += j > l.from[k] && l.items[j] <= l.items[j - 1];
+                if (!(d.cmds[l.items[j]].flags & kStroke)) got.push_back(l.items[j]);
             }
             bad += got != want;
             listed += got.size();
         }
     CHECK(bad == 0);
     CHECK(listed > 2000);
-    CHECK(!ix.always.empty());
+    CHECK(!l.always.empty());
     for (double zoom : {2.0, 3.0, 7.0}) {  // part of the page: the same pixels through the index or not
         RenderSetup on, off;
         on.width = off.width = 200;
@@ -3699,6 +3702,52 @@ TEST_CASE("render: the page index lists in each cell the commands that touch it,
         CHECK(a.ok && b.ok);
         CHECK(a.px == b.px);
     }
+}
+
+TEST_CASE("render: threads drawing parts of a page at once make its index once and draw as alone") {
+    const Rendered r = render(onePage(scattered()), RenderSetup{});
+    CHECK(r.ok);
+    PageIndex ready;
+    buildIndex(r.pd, ready);
+    const PageIndex::Lists& want = ready.lists(r.pd);  // made before anything is drawn
+    const int kThreads = 8;
+    auto view = [&](int t) {  // an eighth of the page each way, somewhere else for each thread
+        Viewport vp = fitViewport(r.pd, 0, 1600, 1);
+        vp.w = vp.h = 200;
+        vp.m = vp.m.mul(Mat{1, 0, 0, 1, -170.0 * t, -150.0 * (kThreads - 1 - t)});
+        return vp;
+    };
+    auto draw = [&](int t, const PageIndex& ix) {
+        std::vector<uint32_t> px(200 * 200, 0xffffffffu);
+        RasterOptions ro;
+        ro.threads = 1;
+        rasterize(r.pd, view(t), px.data(), ro, nullptr, &ix);
+        return px;
+    };
+    std::vector<std::vector<uint32_t>> alone;
+    for (int t = 0; t < kThreads; ++t) alone.push_back(draw(t, ready));
+    int bad = 0;
+    for (int round = 0; round < 20; ++round) {
+        PageIndex ix;
+        buildIndex(r.pd, ix);
+        std::vector<std::vector<uint32_t>> px(kThreads);
+        std::vector<const PageIndex::Lists*> seen(kThreads);
+        std::atomic<int> started{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < kThreads; ++t)
+            ts.emplace_back([&, t] {
+                started.fetch_add(1);
+                while (started.load() < kThreads) std::this_thread::yield();  // all at once
+                px[size_t(t)] = draw(t, ix);
+                seen[size_t(t)] = &ix.lists(r.pd);
+            });
+        for (auto& t : ts) t.join();
+        const PageIndex::Lists& l = ix.lists(r.pd);
+        bad += l.from != want.from || l.items != want.items || l.always != want.always || l.clips != want.clips || l.popOf != want.popOf;
+        for (int t = 0; t < kThreads; ++t) bad += px[size_t(t)] != alone[size_t(t)] || seen[size_t(t)] != &l;
+    }
+    CHECK(bad == 0);
+    CHECK(alone[0] != alone[7]);
 }
 
 TEST_CASE("render: images are cached at the needed level, evicted by budget and decoded again on zoom") {

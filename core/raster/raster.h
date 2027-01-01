@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "displaylist/display_list.h"
@@ -117,13 +118,28 @@ struct RasterStats {
 struct PageIndex {
     int g = 64;
     double x0 = 0, y0 = 0, cw = 1, ch = 1;
-    // The commands touching each cell, in order: those of cell k are items[from[k]] .. items[from[k + 1] - 1].
-    std::vector<size_t> from;
-    std::vector<uint32_t> items;
-    std::vector<uint32_t> always;   // commands without a usable bbox
-    std::vector<uint32_t> clips;    // ClipPush/ClipPop, in order
-    std::vector<uint32_t> popOf;    // for each command: matching ClipPop index if it is a ClipPush
+    struct Lists {
+        // The commands touching each cell, in order: those of cell k are items[from[k]] .. items[from[k + 1] - 1].
+        std::vector<size_t> from;
+        std::vector<uint32_t> items;
+        std::vector<uint32_t> always;   // commands without a usable bbox
+        std::vector<uint32_t> clips;    // ClipPush/ClipPop, in order
+        std::vector<uint32_t> popOf;    // for each command: matching ClipPop index if it is a ClipPush
+    };
+    // The lists, made the first time they are asked for (a frame showing most of the page never does); by any
+    // number of threads at once. 'pd' is the page given to buildIndex, unchanged since.
+    const Lists& lists(const PageDL& pd) const;
+
+private:
+    struct Lazy {
+        std::once_flag once;
+        Lists l;
+    };
+    std::unique_ptr<Lazy> lazy_ = std::make_unique<Lazy>();
+    void fill(const PageDL& pd, Lists& l) const;
+    friend void buildIndex(const PageDL& pd, PageIndex& ix);
 };
+// Sets the index up for a page; its lists are made when first needed.
 void buildIndex(const PageDL& pd, PageIndex& ix);
 
 // pixels: h rows of opt.stride (or w) RGBA8 pixels (R in the low byte), cleared by the caller. The page is

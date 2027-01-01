@@ -130,8 +130,11 @@ void fontFilesIn(const std::string& dir, std::vector<std::string>& files) {
 }
 
 // The faces of a font file, by the names the file gives.
-// With 'plain', also whether each one is a single face whose bold mark agrees with its weight.
-void facesIn(FT_Library lib, const std::string& path, std::vector<SystemFace>& out, std::vector<bool>* plain = nullptr) {
+// With 'marks', also what each one is: kPlain when its bold mark agrees with its weight, kVariable when it stands for
+// more faces than itself.
+constexpr uint8_t kPlain = 1, kVariable = 2;
+
+void facesIn(FT_Library lib, const std::string& path, std::vector<SystemFace>& out, std::vector<uint8_t>* marks = nullptr) {
     FT_Long count = 1;
     for (FT_Long i = 0; i < count; ++i) {
         FT_Face face = nullptr;
@@ -141,11 +144,11 @@ void facesIn(FT_Library lib, const std::string& path, std::vector<SystemFace>& o
         if (ps && face->family_name) {
             const bool bold = (face->style_flags & FT_STYLE_FLAG_BOLD) != 0;
             out.push_back({path, ps, face->family_name, bold, (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0});
-            if (plain) {
+            if (marks) {
                 auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, FT_SFNT_OS2));
                 const int w = os2 && os2->version != 0xFFFF ? os2->usWeightClass : 0;
-                const bool instances = (face->style_flags >> 16) != 0;  // a variable font: more faces than these
-                plain->push_back(!instances && (bold ? w == 700 : w == 400 || w == 500));
+                const bool variable = (face->style_flags >> 16) != 0;
+                marks->push_back(variable ? kVariable : (bold ? w == 700 : w == 400 || w == 500) ? kPlain : 0);
             }
         }
         FT_Done_Face(face);
@@ -179,7 +182,8 @@ private:
 // so those files are tried first, and the list only when they do not settle it.
 class NamedFileSource : public ListedSource {
 public:
-    explicit NamedFileSource(std::vector<std::string> folders) : folders_(std::move(folders)) {}
+    // The first 'added' folders hold fonts added to the system's own.
+    NamedFileSource(std::vector<std::string> folders, size_t added) : folders_(std::move(folders)), added_(added) {}
 
     std::vector<SystemFace> candidates(const FontQuery& q) override {
         {
@@ -189,71 +193,127 @@ public:
                 if (byFile_.size() >= 256) byFile_.clear();
                 it = byFile_.emplace(Key{q.psKey, q.familyKey, q.bold, q.italic}, fromFiles(q)).first;
             }
-            if (!it->second.empty()) return it->second;
+            if (it->second.settled) return it->second.faces;
         }
         return ListedSource::candidates(q);
     }
 
 private:
     using Key = std::tuple<std::string, std::string, bool, bool>;
-    static constexpr size_t kMaxFiles = 16;
+    static constexpr size_t kMaxFiles = 64, kMaxAkin = 192, kMaxAdded = 64;
 
-    // The one face that answers the query among the files named after its family; none when there is no such face,
-    // more than one, or a family of other styles than regular, bold and italic (the files' marks do not tell its
+protected:
+    // Whether the files that hold this name's family are known to be named otherwise.
+    virtual bool elsewhere(const std::string&) const { return false; }
+
+private:
+    struct Answer {
+        bool settled = false;  // false: the list has to say
+        std::vector<SystemFace> faces;
+    };
+
+    // What the font files say of the query: the one face that answers it, or that none does. Not settled when there
+    // is more than one, or a family of other styles than regular, bold and italic (the files' marks do not tell its
     // faces apart as the system does).
-    std::vector<SystemFace> fromFiles(const FontQuery& q) {
-        if (q.familyKey.size() < 3) return {};
+    Answer fromFiles(const FontQuery& q) {
+        if (q.familyKey.size() < 3 || elsewhere(q.psKey)) return {};
         if (!listed_) {
             listed_ = true;
-            std::vector<std::string> files;
-            for (const std::string& dir : folders_) fontFilesIn(dir, files);
-            for (std::string& f : files) {
-                const size_t slash = f.rfind('/') + 1;
-                std::string key = normName(f.substr(slash, f.rfind('.') - slash));
-                files_.emplace_back(std::move(key), std::move(f));
+            for (size_t i = 0; i < folders_.size(); ++i) {
+                std::vector<std::string> files;
+                fontFilesIn(folders_[i], files);
+                for (std::string& f : files) {
+                    const size_t slash = f.rfind('/') + 1;
+                    std::string key = normName(f.substr(slash, f.rfind('.') - slash));
+                    files_.push_back({std::move(key), std::move(f), i < added_});
+                }
             }
         }
-        std::vector<const std::string*> exact, named;
-        for (const auto& [key, path] : files_)
-            if (key.compare(0, q.familyKey.size(), q.familyKey) == 0)
-                (key.size() == q.familyKey.size() ? exact : named).push_back(&path);
-        if (exact.size() + named.size() > kMaxFiles) return {};
+        // Files named as the family, then those whose name begins with it, and last those that share its first letters
+        // ("ArialHB" holds Arial Hebrew).
+        std::vector<const std::string*> exact, named, akin, other;
+        for (const File& f : files_) {
+            if (f.key.compare(0, q.familyKey.size(), q.familyKey) == 0)
+                (f.key.size() == q.familyKey.size() ? exact : named).push_back(&f.path);
+            else if (f.key.size() >= 3 && f.key.compare(0, 4, q.familyKey, 0, 4) == 0)
+                akin.push_back(&f.path);
+            else if (f.added)
+                other.push_back(&f.path);
+        }
+        if (exact.size() + named.size() > kMaxFiles || akin.size() > kMaxAkin) return {};
         FT_Library lib = nullptr;
-        if ((exact.empty() && named.empty()) || FT_Init_FreeType(&lib) != 0) return {};
-        std::vector<SystemFace> faces, out;
-        std::vector<bool> plain;
+        if (FT_Init_FreeType(&lib) != 0) return {};
+        std::vector<SystemFace> faces;
+        std::vector<uint8_t> marks;
+        Answer out;
         auto byName = [&] {
             for (const SystemFace& f : faces)
-                if (normName(f.psName) == q.psKey) out.push_back(f);
-            return !out.empty();
+                if (normName(f.psName) == q.psKey) out.faces.push_back(f);
+            return !out.faces.empty();
         };
-        for (const std::string* path : exact) facesIn(lib, *path, faces, &plain);
+        bool classic = true;
+        auto byFamily = [&] {
+            int styles = 0;  // the styles seen, a bit for each
+            for (size_t i = 0; i < faces.size(); ++i) {
+                const SystemFace& f = faces[i];
+                if (normName(f.family) != q.familyKey) continue;
+                const int style = 1 << (int(f.bold) + 2 * int(f.italic));
+                classic = classic && marks[i] == kPlain && !(styles & style);
+                styles |= style;
+                if (f.bold == q.bold && f.italic == q.italic) out.faces.push_back(f);
+            }
+            if (styles) classic = classic && (styles & 3) == 3;  // regular and bold both there
+            return styles != 0;
+        };
+        for (const std::string* path : exact) facesIn(lib, *path, faces, &marks);
         if (!byName()) {
-            for (const std::string* path : named) facesIn(lib, *path, faces, &plain);
-            if (!byName()) {
-                bool classic = true;
-                int styles = 0;  // the styles seen, a bit for each
-                for (size_t i = 0; i < faces.size(); ++i) {
-                    const SystemFace& f = faces[i];
-                    if (normName(f.family) != q.familyKey) continue;
-                    const int style = 1 << (int(f.bold) + 2 * int(f.italic));
-                    classic = classic && plain[i] && !(styles & style);
-                    styles |= style;
-                    if (f.bold == q.bold && f.italic == q.italic) out.push_back(f);
+            for (const std::string* path : named) facesIn(lib, *path, faces, &marks);
+            bool found = byName() || byFamily();
+            if (!found) {
+                for (const std::string* path : akin) facesIn(lib, *path, faces, &marks);
+                found = byName();
+                // A family in a file of another name, or a style of a variable font: the list tells them apart.
+                for (size_t i = 0; i < faces.size() && !found && classic; ++i) {
+                    const std::string fam = normName(faces[i].family);
+                    classic = fam != q.familyKey && (marks[i] != kVariable || q.psKey.compare(0, fam.size(), fam) != 0);
                 }
-                if (!classic || (styles & 3) != 3) out.clear();  // regular and bold both there
+                found = found || !classic;
+            }
+            if (!found) {
+                // Fonts a user adds may be in files of any name. Few: all are read, once.
+                if (other.size() > kMaxAdded) {
+                    classic = false;
+                } else {
+                    if (!addedRead_) {
+                        addedRead_ = true;
+                        for (const File& f : files_)
+                            if (f.added) facesIn(lib, f.path, addedFaces_, &addedMarks_);
+                    }
+                    faces = addedFaces_;
+                    marks = addedMarks_;
+                    if (!byName()) byFamily();
+                }
             }
         }
         FT_Done_FreeType(lib);
-        if (out.size() != 1) out.clear();
+        out.settled = classic && out.faces.size() <= 1;
+        if (!out.settled) out.faces.clear();
         return out;
     }
 
+    struct File {
+        std::string key, path;  // the file's name, as a key
+        bool added;             // in a folder for fonts added to the system's
+    };
     const std::vector<std::string> folders_;
     std::mutex mu_;
     bool listed_ = false;
-    std::vector<std::pair<std::string, std::string>> files_;  // (key of the file's name, path)
-    std::map<Key, std::vector<SystemFace>> byFile_;
+    const size_t added_;
+    std::vector<File> files_;
+    bool addedRead_ = false;
+    std::vector<SystemFace> addedFaces_;  // of every added file, once one is asked for
+    std::vector<uint8_t> addedMarks_;
+    std::map<Key, Answer> byFile_;
 };
 
 #endif
@@ -270,13 +330,19 @@ std::string utf8(CFStringRef s) {
 
 class CoreTextSource : public NamedFileSource {
 public:
-    CoreTextSource() : NamedFileSource(folders()) {}
+    CoreTextSource() : NamedFileSource(folders(), 2) {}
 
 private:
+    bool elsewhere(const std::string& key) const override {
+        for (const char* w : {"diwanmishafi", "gb18030", "granthasangam", "heiti", "hira", "monotypegurmukhi", "pingfang", "stsong"})
+            if (key.rfind(w, 0) == 0) return true;
+        return false;
+    }
+
     static std::vector<std::string> folders() {
-        std::vector<std::string> out = {"/Library/Fonts", "/System/Library/Fonts", "/System/Library/Fonts/Supplemental"};
-        if (const char* home = std::getenv("HOME")) out.push_back(std::string(home) + "/Library/Fonts");
-        return out;
+        const char* home = std::getenv("HOME");
+        return {std::string(home ? home : "") + "/Library/Fonts", "/Library/Fonts", "/System/Library/Fonts",
+                "/System/Library/Fonts/Supplemental"};
     }
 
 protected:
@@ -449,7 +515,7 @@ private:
 #elif defined(__ANDROID__)
 class AndroidSource : public NamedFileSource {
 public:
-    AndroidSource() : NamedFileSource({kDir}) {}
+    AndroidSource() : NamedFileSource({kDir}, 0) {}
 
 protected:
     void list(std::vector<SystemFace>& out) override { listFolder(kDir, out); }

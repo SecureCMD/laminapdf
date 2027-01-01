@@ -157,7 +157,7 @@ public:
         c1 = nums(doc, d->get("C1"));
         if (c0.empty()) c0 = {0};
         if (c1.empty()) c1 = {1};
-        nOut = int(std::min(c0.size(), c1.size()));
+        nOut = int(std::min({c0.size(), c1.size(), size_t(kMaxOut)}));  // as many as callers have room for
         n = d->get("N") ? float(doc.resolve(*d->get("N")).num(1)) : 1.f;
         return nIn == 1 && nOut > 0;
     }
@@ -2368,7 +2368,7 @@ bool PdfFunction::parseCommon(Document& doc, const Dict* d) {
     range = nums(doc, d->get("Range"));
     if (domain.size() < 2) domain = {0, 1}, domainD = {0, 1};
     nIn = int(domain.size() / 2);
-    return nIn >= 1 && nIn <= 16 && range.size() <= 64;
+    return nIn >= 1 && nIn <= 16 && range.size() <= 2 * size_t(kMaxOut);
 }
 
 namespace {
@@ -2392,11 +2392,11 @@ std::unique_ptr<PdfFunction> PdfFunction::parse(Document& doc, const Obj& o0, in
     Obj o = doc.resolve(o0);
     if (o.t == ObjType::Arr) {
         auto a = std::make_unique<ArrayOf>();
-        if (o.a->v.empty() || o.a->v.size() > 32) return nullptr;
+        if (o.a->v.empty() || o.a->v.size() > size_t(kMaxOut)) return nullptr;
         for (const Obj& e : o.a->v) {
             auto f = parse(doc, e, depth + 1);
             if (!f || f->nOut != 1) return nullptr;
-            a->nIn = f->nIn;
+            a->nIn = std::max(a->fns.empty() ? 0 : a->nIn, f->nIn);  // every one reads its own from the same inputs
             a->fns.push_back(std::move(f));
         }
         a->nOut = int(a->fns.size());

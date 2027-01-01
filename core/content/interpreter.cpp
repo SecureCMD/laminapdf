@@ -751,6 +751,9 @@ private:
         formXObject(c, uint64_t(reinterpret_cast<uintptr_t>(s)), so, s->dict, ocg);
     }
 
+    static constexpr int kMaxComps = 32;  // components of a colour space at most
+
+    // The first n numbers of an array, into v, which has room for them; false without that many.
     bool numArray(const Obj* o, double* v, int n) {
         if (!o) return false;
         Obj a = doc_.resolve(*o);
@@ -1768,15 +1771,15 @@ private:
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);
             // One input (t; type 1 has its own path); a function asking for more reads zeros.
-            float in[16] = {0}, out[32] = {0};
+            float in[16] = {0}, out[PdfFunction::kMaxOut] = {0};
             in[0] = comp[0];
             fn->eval(in, out);
             return csToRGB(&cs, out);
         };
-        double v[8];
-        if (pattern && numArray(d->get("Background"), v, std::max(1, cs.comps))) {
-            float f[8];
-            for (int i = 0; i < cs.comps && i < 8; ++i) f[i] = float(v[i]);
+        double v[kMaxComps];
+        if (pattern && cs.comps <= kMaxComps && numArray(d->get("Background"), v, std::max(1, cs.comps))) {
+            float f[kMaxComps] = {0};
+            for (int i = 0; i < cs.comps; ++i) f[i] = float(v[i]);
             S.hasBackground = 1;
             S.background = csToRGB(&cs, f);
         }
@@ -1799,24 +1802,24 @@ private:
                 CSInfo cs;
                 std::unique_ptr<PdfFunction> fn;
                 uint32_t color(const double* in) const override {
-                    float out[32] = {0};
+                    float out[PdfFunction::kMaxOut] = {0};
                     fn->evalD(in, out);
                     return store->toRGBA(&cs, out);
                 }
                 void colors(const double* in, int n, uint32_t* out) const override {
                     constexpr int kChunk = 256;
-                    float o[kChunk * 32];
+                    float o[kChunk * PdfFunction::kMaxOut + kMaxComps];
                     const int k = fn->nOut;
                     for (int i = 0; i < n; i += kChunk) {
                         const int m = std::min(kChunk, n - i);
-                        std::fill(o, o + m * k, 0.f);
+                        std::fill(o, o + m * k + kMaxComps, 0.f);  // the space may have more components than outputs
                         fn->evalBatchD(in + 2 * i, o, m);
                         for (int j = 0; j < m; ++j) out[i + j] = store->toRGBA(&cs, o + j * k);
                     }
                 }
                 double cost() const override { return fn->cost(); }
                 bool colorsAccel(const double* in, int n, uint32_t* out) const override {
-                    std::vector<float> o(size_t(n) * size_t(fn->nOut), 0.f);
+                    std::vector<float> o(size_t(n) * size_t(fn->nOut) + size_t(kMaxComps), 0.f);
                     if (!fn->evalAccelD(in, o.data(), n)) return false;
                     for (int j = 0; j < n; ++j) out[j] = store->toRGBA(&cs, o.data() + size_t(j) * size_t(fn->nOut));
                     return true;
@@ -5330,7 +5333,7 @@ private:
         if (const Obj* tr = md->get("TR")) {
             if (auto fn = PdfFunction::parse(doc_, *tr); fn && fn->nIn == 1 && fn->nOut >= 1) {
                 sm.transfer.resize(256);
-                float out[16];
+                float out[PdfFunction::kMaxOut];
                 for (int i = 0; i < 256; ++i) {
                     float x = i / 255.f;
                     fn->eval(&x, out);

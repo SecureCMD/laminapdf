@@ -3589,6 +3589,20 @@ TEST_CASE("render: dashes of a pixel with gaps of a pixel stay visible when unit
     CHECK_MSG(hi - lo > 150, "darkest " + std::to_string(lo) + ", lightest " + std::to_string(hi));
 }
 
+TEST_CASE("render: a dash array of over a thousand lengths uses the last ones too") {
+    // Six hundred dash-and-gap pairs of 0.05 (30 units of half tone), then a dash of 200: past x = 30 the line is solid.
+    std::string lens;
+    for (int i = 0; i < 600; ++i) lens += ".05 .05 ";
+    const std::string dash = "[" + lens + "200 .05]";
+    for (const bool viaGs : {false, true}) {
+        const std::string content = viaGs ? "/D gs 0 g 20 w 0 50 m 100 50 l S" : "0 g 20 w " + dash + " 0 d 0 50 m 100 50 l S";
+        const Rendered r = render(onePage(content, viaGs ? "/ExtGState << /D << /D [" + dash + " 0] >> >>" : ""));
+        CHECK(r.ok);
+        CHECK_MSG(G(r.at(70, 50)) < 10, std::string(viaGs ? "ExtGState" : "d") + ": " + std::to_string(G(r.at(70, 50))));
+        CHECK(G(r.at(10, 50)) > 60);  // the fine part stays half tone
+    }
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

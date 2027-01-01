@@ -102,9 +102,10 @@ struct Parser {
 };
 
 // The name whose characters after '/' are [s, e), in the form names are kept in: as written, except that an
-// escape of a character that needs none (ISO 32000-2 7.3.5) is that character, and the hex digits of the others
-// are in upper case, so that /I#6d1 is /Im1, as makeName writes it. A name without '#' is the input itself;
-// otherwise the result is allocated in 'mr'. A '#' not followed by two hex digits is kept.
+// escape of a character that needs none (ISO 32000-2 7.3.5) is that character, a byte past '~' written as itself
+// is escaped, and the hex digits of the others are in upper case, so that /I#6d1 is /Im1, as makeName writes it. A
+// name with neither '#' nor such a byte is the input itself; otherwise the result is allocated in 'mr'. A '#' not
+// followed by two hex digits is kept.
 std::string_view keptName(const uint8_t* s, const uint8_t* e, std::pmr::memory_resource* mr);
 
 // Decodes the raw bytes of a literal string (without the outer parentheses) or a hex string.

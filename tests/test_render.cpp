@@ -6029,6 +6029,16 @@ const std::string kBoxCff(
 
 }  // namespace
 
+TEST_CASE("render: a name with a byte past ASCII is the same name written as the byte or as #xx") {
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 1 rg 0 0 100 100 re f");
+    for (const auto& [use, key] : {std::pair<std::string, std::string>{"/F\xe9", "/F#E9"}, {"/F#e9", "/F\xe9"}}) {
+        const Rendered r = render(onePage("1 0 0 rg 0 0 100 100 re f " + use + " Do", "/XObject << " + key + " 5 0 R >>",
+                                          "", {form}));
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 50), 0, 0, 255, 3));
+    }
+}
+
 TEST_CASE("render: a CID font whose CFF is not CID-keyed maps CIDs through its CIDToGIDMap") {
     // CID 1 maps to glyph 2, the square; glyph 1 is empty.
     const std::string pdf = onePage(

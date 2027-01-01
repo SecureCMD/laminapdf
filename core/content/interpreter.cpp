@@ -3820,8 +3820,16 @@ private:
     }
     // Whether some graphics state in the resources brings transparency (cached per resource dictionary).
     std::unordered_map<const Dict*, bool> transparentGsIn_;
+    const Dict* lastGsRes_ = nullptr;
+    bool lastGsAny_ = false;
     bool transparentGsIn(const Dict* res) {
         if (!res) return false;
+        if (res == lastGsRes_) return lastGsAny_;
+        lastGsRes_ = res;
+        lastGsAny_ = transparentGsIn1(res);
+        return lastGsAny_;
+    }
+    bool transparentGsIn1(const Dict* res) {
         auto it = transparentGsIn_.find(res);
         if (it != transparentGsIn_.end()) return it->second;
         bool any = false;
@@ -3839,7 +3847,7 @@ private:
     int textKnocksAhead(const Ctx& c, const uint8_t* p, const uint8_t* end, bool more) {
         const uint8_t* const stop = size_t(end - p) > kKnockAhead ? p + kKnockAhead : end;
         const int atEnd = stop < end || !more ? 0 : -1;  // what running out of bytes means
-        std::string_view name;  // the last name operand
+        const uint8_t *name0 = nullptr, *name1 = nullptr;  // the last name operand
         while (p < stop) {
             const uint8_t ch = *p;
             if (isWs(ch)) {
@@ -3872,7 +3880,7 @@ private:
                 const uint8_t* s = ++p;
                 while (p < stop && isRegular(*p)) ++p;
                 if (p >= stop) return atEnd;
-                name = std::string_view(reinterpret_cast<const char*>(s), size_t(p - s));
+                name0 = s, name1 = p;
             } else if (!isRegular(ch)) {
                 ++p;  // a stray delimiter
             } else {
@@ -3889,7 +3897,7 @@ private:
                 if (k == K("gs")) {
                     const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
                     const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
-                    const Obj* e = egd ? egd->get(name) : nullptr;
+                    const Obj* e = egd && name0 ? egd->get(keptName(name0, name1, &tmp_)) : nullptr;  // as keys are kept
                     const Dict* d = e ? doc_.resourceDictOf(*e) : nullptr;
                     if (d && d->get("SMask")) return 0;  // ends the group
                     if (gsTransparent(d)) return 1;
@@ -4584,23 +4592,29 @@ private:
     ParallelLexer* parLex_ = nullptr;
     uint64_t knockAt_ = ~uint64_t(0);  // the last position asked about, and the answer
     bool knockWas_ = false;
-    bool knocksAheadAt(const Ctx& c, uint64_t at) {
+    std::vector<uint8_t> knockBuf_;
+    bool knocksAheadAt(const Ctx& c, const ParallelLexer::Chunk& ch, uint64_t at) {
         if (at == knockAt_) return knockWas_;
-        std::vector<uint8_t> b;
-        for (size_t want = 4096;; want = std::min(want * 2, kKnockAhead + 1)) {
+        knockAt_ = at;
+        if (at >= ch.start && at <= ch.start + ch.data.size()) {  // in the chunk's bytes, mostly: read there
+            const uint8_t* p = ch.data.data() + (at - ch.start);
+            const int r = textKnocksAhead(c, p, ch.data.data() + ch.data.size(), true);
+            if (r >= 0) return knockWas_ = r > 0;
+        }
+        std::vector<uint8_t>& b = knockBuf_;
+        for (size_t want = size_t(64) * 1024;; want = std::min(want * 2, kKnockAhead + 1)) {
             b.clear();
             parLex_->copy(at, want, b);
             const uint8_t* p = b.data();
             const int r = textKnocksAhead(c, p, p + b.size(), parLex_->more(at + b.size()));
-            if (r >= 0 || want > kKnockAhead) {
-                knockAt_ = at;
-                return knockWas_ = r > 0;
-            }
+            if (r >= 0 || want > kKnockAhead) return knockWas_ = r > 0;
         }
     }
     // Whether the text object of a BT ending at 'at' has its group start at its first glyph: it is run by the page's
     // thread then, not scanned into a segment.
-    bool knockBTAt(const Ctx& c, uint64_t at) { return parLex_ && transparentGsIn(c.res) && knocksAheadAt(c, at); }
+    bool knockBTAt(const Ctx& c, const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
+        return parLex_ && c.gs.tk && knockoutDepth_ == 0 && transparentGsIn(c.res) && knocksAheadAt(c, ch, ch.endOf(g));
+    }
 
     // One group of the contents, in order: scanned into the open segment, or run here.
     void step(Ctx& c, const ParallelLexer::Chunk& ch, size_t i) {
@@ -4608,7 +4622,7 @@ private:
         // A text object whose group starts at its first glyph (see textKnocksAhead) is run here: the segments'
         // threads do not look ahead.
         bool knockBT = false;
-        if (g.op == K("BT") && !g_lexOnly) knockBT = knockBTAt(c, ch.endOf(g));
+        if (g.op == K("BT") && !g_lexOnly) knockBT = knockBTAt(c, ch, g);
         if (seg_ && !knockBT) {
             mode_ = Mode::Scan;
             const bool scanned = scanGroup(c, ch, g);

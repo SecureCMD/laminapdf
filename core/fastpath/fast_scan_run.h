@@ -97,7 +97,7 @@ public:
                     if (ok) colour = &q;
                     break;
                 case op('B', 'T'):  // not one whose text object the page's thread runs (see Interp::step)
-                    ok = !in.knockBTAt(c, ch.endOf(q));
+                    ok = !in.knockBTAt(c, ch, q);
                     if (ok) inText = true;
                     break;
                 case op('E', 'T'): inText = false; break;

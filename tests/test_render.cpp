@@ -9201,6 +9201,9 @@ TEST_CASE("render: text knockout takes in the glyphs shown before the first tran
     const int busy = centre("0 g BT /F1 40 Tf 30 30 Td [(a\\)\\() 0] TJ /P <</MCID 0>> BDC (\\(>) Tj EMC "
                             "0 0 Td /GS0 gs (a) Tj ET");
     CHECK_MSG(near128(busy), std::to_string(busy));
+    // The gs named with an escape: the same resource key (7.3.5).
+    const int escaped = centre("0 g BT /F1 40 Tf 30 30 Td (a) Tj /GS#30 gs 0 0 Td (a) Tj ET");
+    CHECK_MSG(near128(escaped), std::to_string(escaped));
     CHECK(centre("0 g BT /F1 40 Tf 30 30 Td (a) Tj /GS1 gs 0 0 Td (a) Tj ET") < 10);
     CHECK(centre("0 g BT /F1 40 Tf 30 30 Td (a) Tj ET /GS0 gs BT /F1 40 Tf 30 30 Td (a) Tj ET") < 10);
 }

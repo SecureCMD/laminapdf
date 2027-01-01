@@ -37,6 +37,7 @@
 #include "color/color.h"
 #include "content/interpreter.h"
 #include "cpu/per_thread.h"
+#include "cpu/thread_limit.h"
 #include "displaylist/display_list.h"
 #include "font/font.h"
 #include "image/image.h"
@@ -2266,6 +2267,9 @@ int lp_fit_height(const lp_page_box* b, int width) {
 }
 
 lp_status lp_page_render(const lp_page* page, const lp_render_params* p, lp_bitmap* dst) {
+    // Code that starts threads of its own keeps to those of the call. The view's tiles do not come through here.
+    const bool ok = page && p && p->size >= offsetof(lp_render_params, max_pixels);
+    const ThreadLimit limit(!ok ? 0 : p->threads > 0 ? p->threads : page->doc->ctx->threads);
     return lpPageRender(page, p, dst, 0.f);
 }
 

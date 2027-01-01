@@ -8,6 +8,8 @@
 #include "check.h"
 #include "codec/ccitt.h"
 #include "codec/jbig2.h"
+#include "cpu/fork_join.h"
+#include "cpu/thread_limit.h"
 #include "image/jpx.h"
 #include "fixtures/generated.inc"
 
@@ -198,6 +200,28 @@ TEST_CASE("jpx: a palette is applied to the component its mapping names") {
     CHECK_EQ(im.comps, 3);
     if (im.px.size() < 3) return;
     CHECK(im.px[0] == 0 && im.px[1] == 0 && im.px[2] == 255);  // blue: component 1 read through the palette
+}
+
+TEST_CASE("jpx: a decode keeps to the threads of the call it serves") {
+    using leyenda::ThreadLimit;
+    const int free = leyenda::jpxThreads();  // what the machine gives
+    CHECK(free >= 1);
+    {
+        const ThreadLimit one(1);
+        CHECK(leyenda::jpxThreads() == 1);
+        int seen[3] = {};
+        leyenda::forkJoin(3, [&](int i) { seen[i] = leyenda::jpxThreads(); });  // and on the threads it starts
+        CHECK(seen[0] == 1 && seen[1] == 1 && seen[2] == 1);
+        const ThreadLimit more(8);  // an inner call gets no more than the outer one
+        CHECK(leyenda::jpxThreads() == 1);
+        const ThreadLimit none(0);
+        CHECK(leyenda::jpxThreads() == 1);
+    }
+    CHECK(leyenda::jpxThreads() == free);
+    {
+        const ThreadLimit many(64);
+        CHECK(leyenda::jpxThreads() == free);
+    }
 }
 
 TEST_CASE("jpx: read raw, the palette is left for the PDF's own colour space") {

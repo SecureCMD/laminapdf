@@ -9,6 +9,8 @@
 #include <cstring>
 #include <thread>
 
+#include "cpu/thread_limit.h"
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -91,7 +93,7 @@ struct Codec {
         prm.cp_reduce = OPJ_UINT32(std::max(0, reduce));
         if (indices) prm.flags |= OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG;
         if (!opj_setup_decoder(codec, &prm)) return false;
-        if (reduce >= 0) opj_codec_set_threads(codec, threads());
+        if (reduce >= 0) opj_codec_set_threads(codec, jpxThreads());
         src = {d, n, 0};
         stream = opj_stream_create(1 << 16, OPJ_TRUE);
         if (!stream) return false;
@@ -154,6 +156,8 @@ namespace {
 constexpr int64_t kMaxDecodedBytes = int64_t(1) << 30;
 constexpr int64_t kMaxCodeBlocks = int64_t(1) << 21;
 }  // namespace
+
+int jpxThreads() { return ThreadLimit::cap(threads()); }
 
 bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, bool raw, JpxImage& out) {
     JpxInfo info;

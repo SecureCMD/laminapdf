@@ -569,6 +569,8 @@ struct PtShare {
     std::map<std::pair<uint32_t, int>, PtTex> tex;
     std::atomic<size_t> bytes{0};
     double limit = -1;  // work at most of a point-sampled group on this page (Band::pointLimit; < 0: not set)
+    int k = 8;          // points per pixel side of the point-sampled groups on this page (Band::pointThreshold)
+    double minSide = 2048;  // texels per side of a group texture at least on this page (Band::kPtMinSides)
     // Decided before the bands (Band::planBudget), so that every thread count and band height draws the same page.
     // When the textures the groups ask for exceed the budget, how they are drawn instead: the textures made then
     // take no more than the budget, and none is refused.
@@ -6459,17 +6461,20 @@ private:
     // by sample: the blend of a pixel's mean colour is not the mean of the blends, and for detail finer than
     // a pixel the two differ (for Difference the first is always darker). When such a group's content has
     // detail finer than a pixel and a shape this code knows (forms holding only forms and soft masks, and
-    // forms holding only paint, with rectangle clips), it is evaluated at kPointK x kPointK points per pixel,
-    // every group in it blended point by point, and each pixel is the mean of its points composited one by one.
+    // forms holding only paint, with rectangle clips), it is evaluated at K x K points per pixel, every group in
+    // it blended point by point, and each pixel is the mean of its points composited one by one. K is one of
+    // kPointKs, the same for the whole page: the most whose work and textures fit (pointThreshold).
     // Paint is looked up in textures of each painting command of a form (drawn by coverage, a point standing for
     // a pixel; where two commands share a partial texel, by the 8 x 8 samples each covers in it, see PointOp::mk);
     // the groups inside in textures of their own content evaluated at each texel's centre, shared by
     // every copy at that scale and by every band of the page. Nothing is averaged before the pixel's mean.
     // Over the memory budget, or for content of another shape, the group is drawn as before.
-    static constexpr int kPointK = 8;
+    static constexpr int kPointK = 8;  // the least K: the one the page's work limit is set at
+    static constexpr int kPointKs[] = {32, 24, 16, 8};
+    int pk_ = kPointK;  // this page's K (PtShare::k)
     static constexpr int kPointTile = 8;  // px per side of the blocks a group is evaluated in
     static constexpr int kPointTexMin = 256, kPointTexMax = 2048, kPointMaskSide = 512;
-    static constexpr size_t kPointTexBytes = size_t(128) << 20;
+    static constexpr size_t kPointTexBytes = size_t(512) << 20;
     std::unique_ptr<PtShare> ptOwn_;
     PtShare& ptShare() {
         Band& o = cacheOwner();
@@ -6492,7 +6497,7 @@ private:
         if (!contentBox(dl, box)) return false;
         const double side = std::max(box[2] - box[0], box[3] - box[1]);
         want = kPointTexMin;
-        while (want < kPointTexMax && want < side * devScale * kPointK) want *= 2;
+        while (want < kPointTexMax && want < side * devScale * pk_) want *= 2;
         size_t nops = 0, flat = 0;
         for (const Cmd& c : pd_.dls[dl].cmds)
             if (c.op != Op::ClipPush && c.op != Op::ClipPop && !pd_.hidden(c, opt_.ocgHidden)) {
@@ -6520,9 +6525,10 @@ private:
     static constexpr int kPtTexSide = 16384;
     static constexpr double kPtDirectSide = 2048;  // texels: larger copies are evaluated at their points
     // Texels per side of a group texture at least: every copy of a form at one scale reads the same texels, so
-    // their lattice's error is the same in all of them and does not average out; 256 x 256 points keep it below
-    // the rest of the gap however small the copies are.
-    static constexpr double kPtMinSide = 256;
+    // their lattice's error is the same in all of them and does not average out, and shows as a shift of the
+    // whole page's tone where such copies are many and small. 2048 x 2048 points keep it below a level; a page
+    // whose textures would not fit the budget so takes the largest of these that fits (PtShare::minSide).
+    static constexpr double kPtMinSides[] = {2048, 1024, 512, 256};
 
     static Mat invertMat(const Mat& m) {
         const double det = m.a * m.d - m.b * m.c;
@@ -6667,7 +6673,7 @@ private:
         return tb;
     }
 
-    // The textures of a form that paints, at least kPointK texels per device pixel at scale 'devScale'
+    // The textures of a form that paints, at least K texels per device pixel at scale 'devScale'
     // (null: over the budget; past it, the page's plan may make it at a lower resolution).
     const PointLeaf* pointLeaf(uint32_t dl, double devScale) {
         float box[4];
@@ -6718,7 +6724,7 @@ private:
             // a point stands for a pixel there: lines thinner than the points' spacing keep their true coverage
             const auto scaled = sh.leafScale.find(std::make_pair(dl, want));
             const double ds = scaled != sh.leafScale.end() ? scaled->second : devScale;
-            auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, ds * kPointK));
+            auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, ds * pk_));
             tb->normalOnly_ = true;
             tb->maskSink_ = true;
             const float sc = float(T.scale());
@@ -6850,7 +6856,7 @@ private:
     void pointDraw(uint32_t dl, const Mat& M, int lv, int x0, int y0, int x1, int y1, int depth) {
         const DL& d = pd_.dls[dl];
         if (pointKind(dl) == 1) {
-            const PointLeaf* L = pointLeaf(dl, M.scale() * ptK_ / kPointK);
+            const PointLeaf* L = pointLeaf(dl, M.scale() * ptK_ / pk_);
             if (!L) { ptFail_ = true; return; }
             if (L->n <= 0) return;
             const Mat Q = invertMat(M).mul(Mat{L->k, 0, 0, L->k, -L->box[0] * L->k + L->ox, -L->box[1] * L->k + L->oy});
@@ -6992,7 +6998,7 @@ private:
         any = contentBox(dl, box);
         // Every copy of a form at this scale is looked up in the same texels: too few of them would stand for the
         // form at the same few points in all its copies.
-        if (any) need = std::max(need, kPtMinSide / std::max(1e-6, double(std::max(box[2] - box[0], box[3] - box[1]))));
+        if (any) need = std::max(need, ptShare().minSide / std::max(1e-6, double(std::max(box[2] - box[0], box[3] - box[1]))));
         e = need > 0 && std::isfinite(need) ? int(std::ceil(4 * std::log2(need) - 1e-9)) : 0;
         e = std::clamp(e, -120, 120);
         res = std::exp2(e / 4.0);
@@ -7095,14 +7101,16 @@ private:
     // Before the bands start, each group that would be drawn point by point gets an estimate of its work
     // (pointWork, in units of one of its points: its points, the look-ups of the textures of the groups inside
     // it and the commands of the forms that only paint, evaluated at them). A group whose estimate exceeds
-    // pointLimit() is drawn as before. The limit is kPtGroupWork, lowered for a page whose groups together would
-    // exceed kPtPageWork: they are taken smallest first, and the limit is the largest estimate that fits
-    // (pointThreshold). The estimates are work, not time, and use the boxes of the clip commands, never the
-    // band's: the same page at the same size gives the same pixels on every machine and thread count.
-    // Drawn by four threads of a desktop CPU, a unit takes 1e-10 to 3e-10 s: kPtPageWork adds about 1.5 s to a
-    // page at most, at any size, and keeps on this path a page of 1000 px holding a deep nest of such groups
-    // (5.3e9 in all). A page with more forms than kPtPassVisits to look at is drawn as before.
-    static constexpr double kPtGroupWork = 6e9, kPtPageWork = 6e9;
+    // pointLimit() is drawn as before. The page has one budget of work, pointBudget() (RasterOptions::pointWork):
+    // its K is the most at which every group the bands meet fits it whole, its estimates taken at that K (they
+    // scale with K x K, as the time does); when none does, at kPointK, the groups are taken smallest first and the
+    // limit is the largest estimate that fits (pointThreshold). The estimates are work, not time, and use the
+    // boxes of the clip commands, never the band's: the same page at the same size gives the same pixels on every
+    // machine and thread count. Drawn by ten threads of a desktop CPU a unit takes about 5e-11 s, so kPtPageWork
+    // adds some 20 s to a page at most, at any size. A page with more forms than kPtPassVisits to look at is drawn
+    // as before, and a band drawn outside a page's plan takes kPtGroupWork for each group.
+    static constexpr double kPtGroupWork = 6e9, kPtPageWork = 4e11;
+    double pointBudget() const { return opt_.pointWork > 0 ? opt_.pointWork : kPtPageWork; }
     static constexpr int kPtPassVisits = 1 << 20;  // forms looked at by pointThreshold at most
     static constexpr int kPtPlanVisits = 1 << 16;  // forms at their scales looked at by each walk of planBudget
 
@@ -7135,10 +7143,10 @@ private:
     // pointDraw does it: each form placed in it costs the points of its box, a look-up of a group's texture, a
     // command of a form that only paints, or what its own content costs (forms that place forms, and copies of
     // groups too large for a texture, evaluated at the points themselves).
-    double pointUnits(uint32_t dl, double s, int depth = 0) {
+    double pointUnits(uint32_t dl, double s, int K, int depth = 0) {
         if (dl >= pd_.dls.size() || depth > kListDepth || !(s > 0) || !std::isfinite(s)) return 0;
         auto& memo = cacheOwner().ptUnits_;
-        const uint64_t key = uint64_t(dl) << 32 | uint32_t(int32_t(std::lround(std::log2(s) * 4)));
+        const uint64_t key = uint64_t(dl) << 32 | uint64_t(K) << 24 | (uint32_t(int32_t(std::lround(std::log2(s) * 4))) & 0xffffffu);
         if (auto it = memo.find(key); it != memo.end()) return it->second;
         memo[key] = 0;  // cycles
         const DL& d = pd_.dls[dl];
@@ -7152,10 +7160,10 @@ private:
             const GroupInfo* gi = groupOf(c);
             if (gi && gi->alpha <= 0) continue;
             float cb[4];
-            const bool direct = gi && contentBox(c.b, cb) && std::max(cb[2] - cb[0], cb[3] - cb[1]) * sc * kPointK > kPtDirectSide;
+            const bool direct = gi && contentBox(c.b, cb) && std::max(cb[2] - cb[0], cb[3] - cb[1]) * sc * K > kPtDirectSide;
             if (gi && !direct) v += area * kPtWLook;
             else if (pointKind(c.b) == 1) v += area * kPtWLeaf * paintOps(c.b);
-            else v += (gi ? area * kPtWLook : 0) + det * pointUnits(c.b, sc, depth + 1);
+            else v += (gi ? area * kPtWLook : 0) + det * pointUnits(c.b, sc, K, depth + 1);
         }
         memo[key] = v;
         return v;
@@ -7183,18 +7191,18 @@ private:
 
     // The estimated work of drawing group instance c (in d at M) point by point, in units of one of its points:
     // its points (its area in pixels of the band drawing it, a tile drawing finer than the page, inside the box
-    // 'clip' of the clips in force) and what its content costs at them (pointUnits).
-    double pointWork(const DL& d, const Cmd& c, const Mat& M, const float* clip) {
+    // 'clip' of the clips in force) and what its content costs at them (pointUnits), at K x K points per pixel.
+    double pointWork(const DL& d, const Cmd& c, const Mat& M, const float* clip, int K = kPointK) {
         if (!validBox(d.box(c))) return 0;
         const DevBox b = xfBox(M, d.box(c));
         const double bw = std::min<double>(b.x1, clip[2]) - std::max<double>(b.x0, clip[0]);
         const double bh = std::min<double>(b.y1, clip[3]) - std::max<double>(b.y0, clip[1]);
         if (!(bw > 0 && bh > 0)) return 0;
-        const double full = std::max(1e-12, double(b.x1 - b.x0) * (b.y1 - b.y0)), pts = bw * bh * kPointK * kPointK;
+        const double full = std::max(1e-12, double(b.x1 - b.x0) * (b.y1 - b.y0)), pts = bw * bh * K * K;
         if (pointKind(c.b) == 1) return pts * (1 + kPtWLeaf * paintOps(c.b));
         const Mat M2 = d.mats[c.a].mul(M);
         const double det = std::fabs(M2.a * M2.d - M2.b * M2.c);
-        return pts + kPointK * kPointK * det * pointUnits(c.b, M2.scale()) * (bw * bh / full);
+        return pts + K * K * det * pointUnits(c.b, M2.scale(), K) * (bw * bh / full);
     }
 
     double pointLimit() {
@@ -7202,12 +7210,13 @@ private:
         return l >= 0 ? l : kPtGroupWork;
     }
 
-    // The page's limit: the estimates of the groups the bands will meet, smallest first, until kPtPageWork.
+    // The page's limit: the estimates of the groups the bands will meet, smallest first, until the page's budget.
     // A group over the limit is drawn as before, and the groups inside it are met in turn: they are counted too.
     double pointThreshold(const Mat& M) {
         if (!opt_.pointGroups || pd_.dls.empty() || !nonlinearInside(0)) return kPtGroupWork;
         struct Cand {
             double work;
+            double workK[std::size(kPointKs)];  // its work at each of kPointKs
             uint32_t dl;
             Mat M2;
             double f;
@@ -7244,7 +7253,9 @@ private:
                 if (work <= 0) continue;
                 const Mat M2 = d.mats[c.a].mul(Mx);
                 if (pointGated(d, c, groupOf(c), Mx, M2)) {
-                    cand.push_back(Cand{work, c.b, M2, f, clips.back(), false});
+                    Cand k{work, {}, c.b, M2, f, clips.back(), false};
+                    for (size_t i = 0; i < std::size(kPointKs); ++i) k.workK[i] = pointWork(d, c, Mx, clips.back().data(), kPointKs[i]);
+                    cand.push_back(k);
                     continue;
                 }
                 if (depth >= kListDepth) continue;
@@ -7266,19 +7277,21 @@ private:
             }
         };
         walk(0, M, 1, Box4{0, 0, float(W_), float(pageH_)}, 0);
-        double limit = kPtGroupWork;
+        const std::vector<Cand> roots = cand;  // the groups the bands meet when every one is drawn whole
+        const double budget = pointBudget();
+        double limit = budget;
         for (int round = 0; round < 18; ++round) {
             std::vector<double> e;
             for (const Cand& k : cand) e.push_back(k.work);
             std::sort(e.begin(), e.end());
             double sum = 0, t = 0;
             size_t i = 0;
-            for (; i < e.size() && e[i] <= kPtGroupWork && sum + e[i] <= kPtPageWork; ++i) sum += e[i], t = e[i];
-            if (i < e.size() && e[i] <= kPtGroupWork) {  // the page is full: groups of e[i] and above are not drawn so
+            for (; i < e.size() && e[i] <= budget && sum + e[i] <= budget; ++i) sum += e[i], t = e[i];
+            if (i < e.size() && e[i] <= budget) {  // the page is full: groups of e[i] and above are not drawn so
                 while (i > 0 && e[i - 1] >= e[i]) --i;
                 t = i > 0 ? e[i - 1] : -1;
             } else {
-                t = kPtGroupWork;
+                t = budget;
             }
             limit = visits > kPtPassVisits ? -1 : t;  // too many forms to know: every group as before
             bool more = false;
@@ -7292,7 +7305,36 @@ private:
                 }
             if (!more || limit < 0) break;
         }
-        if (limit >= 0) planBudget(cand, limit);
+        PtShare& sh = ptShare();
+        sh.k = kPointK;
+        sh.minSide = kPtMinSides[0];
+        // The largest texture side at least whose textures fit the budget as they are, for K (false: none does).
+        const auto fitSide = [&](const std::vector<Cand>& cs, double lim, int K) {
+            for (const double side : kPtMinSides) {
+                sh.minSide = side;
+                if (planBudget(cs, lim, K, true) <= ptBytes()) return true;
+            }
+            return false;
+        };
+        // More points per pixel only when every group the bands meet is drawn whole, within the budget at that K
+        // and with its textures within theirs.
+        if (limit >= 0 && !roots.empty()) {
+            double top = 0;
+            for (const Cand& k : roots) top = std::max(top, k.work);
+            for (size_t i = 0; i < std::size(kPointKs) && kPointKs[i] > kPointK; ++i) {
+                double sum = 0;
+                for (const Cand& k : roots) sum += k.workK[i];
+                if (sum <= budget && fitSide(roots, top, kPointKs[i])) {
+                    sh.k = kPointKs[i];
+                    planBudget(roots, top, sh.k);
+                    return top;
+                }
+            }
+        }
+        if (limit >= 0) {
+            if (!fitSide(cand, limit, kPointK)) sh.minSide = kPtMinSides[std::size(kPtMinSides) - 1];
+            planBudget(cand, limit, kPointK);
+        }
         return limit < 0 ? 0 : limit;
     }
 
@@ -7307,13 +7349,17 @@ private:
     // their scales, or cancelled), or the textures do not fit even at the least resolution, there is no plan:
     // the bands take the budget as they ask, the first come first served (so such a page may differ with the
     // threads and bands, but draws its groups point by point as far as the budget goes).
+    // With 'probe', only the first walk, for K: the bytes its textures ask for (SIZE_MAX: not known), nothing decided.
     template <class Cand>
-    void planBudget(const std::vector<Cand>& cand, double limit) {
+    size_t planBudget(const std::vector<Cand>& cand, double limit, int K, bool probe = false) {
         PtShare& sh = ptShare();
-        sh.over = false;
-        sh.leafScale.clear();
-        sh.leafWant.clear();
-        sh.texDirect.clear();
+        pk_ = K;
+        if (!probe) {
+            sh.over = false;
+            sh.leafScale.clear();
+            sh.leafWant.clear();
+            sh.texDirect.clear();
+        }
         using Key = std::pair<uint32_t, int>;
         const size_t cap = ptBytes();
         std::set<std::pair<uint32_t, double>> seen;  // forms walked, at their scale
@@ -7333,7 +7379,7 @@ private:
                 return;
             }
             if (pointKind(dl) == 1) {
-                const double ds = M.scale() * ptK / kPointK;
+                const double ds = M.scale() * ptK / K;
                 float box[4];
                 int want = 0;
                 size_t tb = 0, mb = 0;
@@ -7399,7 +7445,7 @@ private:
         const auto walkAll = [&] {
             for (const Cand& k : cand) {
                 if (k.open || !(k.work <= limit)) continue;
-                walk(k.dl, k.M2, kPointK, 1);
+                walk(k.dl, k.M2, K, 1);
                 if (cut) return false;
             }
             return true;
@@ -7409,7 +7455,9 @@ private:
             sh.leafWant.clear();
             sh.texDirect.clear();
             sh.leafScale.clear();
+            return total;
         };
+        if (probe) return walkAll() ? total : SIZE_MAX;
         if (!walkAll()) return none();
         if (total > cap) {
             // the least drop of the leaves' resolution that lets every one of them fit as it is
@@ -7431,6 +7479,7 @@ private:
             sh.over = true;
         }
         sh.leafScale = std::move(scale);
+        return total;
     }
 
     // Draws group 'dl' (at M2, content box fb) point-sampled; false (nothing drawn) when it cannot.
@@ -7453,27 +7502,27 @@ private:
         for (int y = y0; y < y1; ++y) memcpy(out.data() + size_t(y - y0) * w, rowAt(y) + x0, size_t(w) * 4);
         ptFail_ = false;
         ptMasks_.clear();
-        ptK_ = kPointK;
-        if ((opt_.fastPaths & kFastPointQuadrature) && fastPoints().accepts(dl)) {  // fast path: the same points, by rows
-            if (!pq_->group(dl, M2, gi.blend, gi.alpha, x0, x1, y0, y1, out.data(), mk, W_, Y0_)) return false;
+        pk_ = ptK_ = ptShare().k;
+        if ((opt_.fastPaths & kFastPointQuadrature) && pointKind(dl) != 0) {  // fast path: the same points, by rows
+            if (!fastGroup(dl, M2, gi, x0, x1, y0, y1, out.data(), mk)) return false;
             st.fastPointGroups++;
             for (int y = y0; y < y1; ++y) memcpy(rowAt(y) + x0, out.data() + size_t(y - y0) * w, size_t(w) * 4);
             return true;
         }
-        constexpr int B = kPointTile * kPointK;
+        const int K = pk_, B = kPointTile * K;
         ptW_ = ptH_ = B;
         if (ptBuf_.empty()) ptBuf_.resize(1);
         ptBuf_[0].assign(size_t(B) * B * 4, 0.f);
-        constexpr float inv = 1.f / (kPointK * kPointK);
+        const float inv = 1.f / float(K * K);
         const CompF comp = compositeFn(gi.blend);
         // Tiles on a grid of the page in x: the points of a row are looked up stepping from a tile's left edge, which
         // then does not depend on the band's extent of the clip, so every band height draws the same points.
         for (int by = y0; by < y1 && !ptFail_; by += kPointTile)
             for (int bx = x0 / kPointTile * kPointTile; bx < x1 && !ptFail_; bx += kPointTile) {
                 const int ex = std::min(x1, bx + kPointTile), ey = std::min(y1, by + kPointTile);
-                ptX0_ = bx * kPointK; ptY0_ = by * kPointK;
+                ptX0_ = bx * K; ptY0_ = by * K;
                 std::fill(ptBuf_[0].begin(), ptBuf_[0].end(), 0.f);
-                pointDraw(dl, M2, 0, ptX0_, ptY0_, ex * kPointK, ey * kPointK, 1);
+                pointDraw(dl, M2, 0, ptX0_, ptY0_, ex * K, ey * K, 1);
                 for (int y = by; y < ey; ++y)
                     for (int x = std::max(bx, x0); x < ex; ++x) {
                         uint32_t& o = out[size_t(y - y0) * w + (x - x0)];
@@ -7483,9 +7532,9 @@ private:
                                             float(o >> 24) / 255};
                         float acc[4] = {0, 0, 0, 0};
                         bool any = false;
-                        for (int sy = 0; sy < kPointK; ++sy)
-                            for (int sx = 0; sx < kPointK; ++sx) {
-                                const float* s = ptAt(0, x * kPointK + sx, y * kPointK + sy);
+                        for (int sy = 0; sy < K; ++sy)
+                            for (int sx = 0; sx < K; ++sx) {
+                                const float* s = ptAt(0, x * K + sx, y * K + sy);
                                 float r[4] = {b[0], b[1], b[2], b[3]};
                                 if (s[3] > 0) {
                                     const float cs[3] = {std::min(1.f, s[0] / s[3]), std::min(1.f, s[1] / s[3]), std::min(1.f, s[2] / s[3])};
@@ -7511,7 +7560,7 @@ private:
         using Tex = PtTex;
         using Mask = PointMask;
         using Leaf = PointLeaf;
-        static constexpr int kPointK = Band::kPointK, kTile = Band::kPointTile, kListDepth = Band::kListDepth;
+        static constexpr int kTile = Band::kPointTile, kListDepth = Band::kListDepth;
         static constexpr int kBlock = PtTex::kBlock;
         static constexpr double kDirectSide = Band::kPtDirectSide;
         const DL& dl(uint32_t i) const { return b.pd_.dls[i]; }
@@ -7540,10 +7589,25 @@ private:
         }
     };
     PqHost pqHost_{*this};
-    std::unique_ptr<PointQuadrature<PqHost>> pq_;
-    PointQuadrature<PqHost>& fastPoints() {
-        if (!pq_) pq_ = std::make_unique<PointQuadrature<PqHost>>(pqHost_);
-        return *pq_;
+    template <int K>
+    using Pq = PointQuadrature<PqHost, K>;
+    std::unique_ptr<Pq<8>> pq8_;
+    std::unique_ptr<Pq<16>> pq16_;
+    std::unique_ptr<Pq<24>> pq24_;
+    std::unique_ptr<Pq<32>> pq32_;
+    template <int K>
+    bool fastGroupK(std::unique_ptr<Pq<K>>& q, uint32_t dl, const Mat& M2, const GroupInfo& gi, int x0, int x1, int y0, int y1,
+                    uint32_t* out, const uint8_t* mk) {
+        if (!q) q = std::make_unique<Pq<K>>(pqHost_);
+        return q->group(dl, M2, gi.blend, gi.alpha, x0, x1, y0, y1, out, mk, W_, Y0_);
+    }
+    bool fastGroup(uint32_t dl, const Mat& M2, const GroupInfo& gi, int x0, int x1, int y0, int y1, uint32_t* out, const uint8_t* mk) {
+        switch (pk_) {
+            case 32: return fastGroupK(pq32_, dl, M2, gi, x0, x1, y0, y1, out, mk);
+            case 24: return fastGroupK(pq24_, dl, M2, gi, x0, x1, y0, y1, out, mk);
+            case 16: return fastGroupK(pq16_, dl, M2, gi, x0, x1, y0, y1, out, mk);
+            default: return fastGroupK(pq8_, dl, M2, gi, x0, x1, y0, y1, out, mk);
+        }
     }
 
     // Soft-mask clip: render the mask group into a layer (over the backdrop colour for luminosity

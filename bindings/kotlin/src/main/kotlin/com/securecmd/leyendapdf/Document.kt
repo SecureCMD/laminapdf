@@ -340,6 +340,14 @@ class Document internal constructor(handle: Long) : NativeObject(handle, "Docume
         get() = withHandle { Native.documentIsDirty(it) }
 
     /**
+     * Limits the groups blended point by point, for the renders that start after the call: the memory their textures
+     * may take, in bytes, and their work, in points evaluated (0: the default of each, 512 MB and 4e11). A page that
+     * would need more draws them with fewer points or coarser textures. Throws [LeyendaException] with
+     * [Status.ARGUMENT] for a negative size or a negative or non-finite work.
+     */
+    fun setPointLimits(textureBytes: Long, work: Double = 0.0) = withHandle { Native.documentSetPointLimits(it, textureBytes, work) }
+
+    /**
      * Takes back the newest edit (annotations, form field values, pages) and returns the page it changed, or null when
      * it changed none. Throws [LeyendaException] with [Status.ARGUMENT] when there is nothing to take back.
      */

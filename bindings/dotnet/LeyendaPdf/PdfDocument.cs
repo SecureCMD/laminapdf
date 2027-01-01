@@ -263,6 +263,13 @@ public sealed class PdfDocument : IDisposable
         set => LeyendaException.Check(Native.lp_document_set_compat(Handle, (uint)value));
     }
 
+    /// <summary>Limits the groups blended point by point, for the renders that start after the call: the memory their
+    /// textures may take, in bytes, and their work, in points evaluated (0: the default of each, 512 MB and 4e11). A page
+    /// that would need more draws them with fewer points or coarser textures.</summary>
+    /// <exception cref="LeyendaException">A negative or non-finite work (<see cref="Status.Argument"/>).</exception>
+    public void SetPointLimits(ulong textureBytes, double work = 0) =>
+        LeyendaException.Check(Native.lp_document_set_point_limits(Handle, checked((nuint)textureBytes), work));
+
     /// <summary>Takes back the newest edit (annotations, form field values, pages) and returns the page it changed, or null
     /// when it changed none.</summary>
     /// <exception cref="LeyendaException">There is nothing to take back (<see cref="Status.Argument"/>).</exception>

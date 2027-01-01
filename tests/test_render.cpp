@@ -7773,7 +7773,7 @@ TEST_CASE("render: embedded CMaps that use one another, any number deep") {
             streamObj("/Length1 " + std::to_string(ttf.size()), ttf)};
         for (int i = 0; i < n; ++i) {
             const int up = i + 1 < n ? 10 + i : loop ? 9 : 0;
-            char code[8];
+            char code[16];
             std::snprintf(code, sizeof code, "%04X", 0x2000 + i);
             const std::string name = "/P" + std::to_string(i);
             const std::string use = up ? "/P" + std::to_string(up - 9) + " usecmap " : "";
@@ -7790,7 +7790,7 @@ TEST_CASE("render: embedded CMaps that use one another, any number deep") {
     CHECK(ref.px != none.px);
     for (int n : {5, 20, 300, 1024})
         for (bool loop : {false, true}) {
-            char last[8];
+            char last[16];
             std::snprintf(last, sizeof last, "<%04X>", 0x2000 + n - 1);
             const Rendered r = page("9 0 R", n, loop, last);
             CHECK_MSG(r.ok, std::to_string(n));

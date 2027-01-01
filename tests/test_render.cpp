@@ -3840,6 +3840,31 @@ TEST_CASE("render: a tiling pattern magnified far beyond the view") {
     CHECK(near(r.at(48, 10), 255, 0, 0) && near(r.at(52, 90), 0, 0, 255));
 }
 
+TEST_CASE("render: a narrow pattern cell taller than the view repeats across the page") {
+    // A cell one unit wide holding a bar, repeated over a fill 24 units wide: as tall as the page (over 512 px
+    // from 512 px of page width up) or 20 units tall, the same pixels, at both sizes.
+    auto page = [](int h) {
+        return onePage("/Pattern cs /P scn 30 10 24 4 re f", "/Pattern << /P 5 0 R >>", "",
+                       {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 " +
+                                      std::to_string(h) + "] /XStep 1 /YStep " + std::to_string(h) + " /Resources << >>",
+                                  "0 0 1 rg 0 10 1 4 re f")});
+    };
+    for (int width : {300, 1000}) {
+        RenderSetup rs;
+        rs.width = width;
+        const Rendered tall = render(page(100), rs), low = render(page(20), rs);
+        CHECK(tall.ok && low.ok && tall.px.size() == low.px.size());
+        size_t off = 0, blue = 0;
+        for (size_t i = 0; i < tall.px.size() && i < low.px.size(); ++i) {
+            off += tall.px[i] != low.px[i];
+            blue += near(low.px[i], 0, 0, 255);
+        }
+        const size_t s = size_t(width / 100);
+        CHECK_MSG(blue == 24 * 4 * s * s, std::to_string(width) + " px: " + std::to_string(blue) + " blue");
+        CHECK_MSG(off == 0, std::to_string(width) + " px: " + std::to_string(off) + " pixels differ");
+    }
+}
+
 TEST_CASE("render: an annotation's blend mode works on the page as it lies on its paper") {
     // Yellow with Difference: over the white paper, blue. The page's own content is a group that starts
     // transparent, so the same yellow in it stays yellow (as an annotation over it would see white there).

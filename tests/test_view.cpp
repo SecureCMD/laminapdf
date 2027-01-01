@@ -22,6 +22,7 @@
 #include <lcms2.h>
 
 #include "check.h"
+#include "cmyk_profile.h"
 #include "pdf_builder.h"
 
 using namespace leyenda::test;
@@ -1091,6 +1092,43 @@ std::string intentPage(const std::string& where, const std::string& kind, const 
 }
 
 }  // namespace
+
+TEST_CASE("render: overprint in a PDF/X document whose profile has no tables to its inks keeps RGB colours") {
+    // The output profile converts only from its inks (A2B0). An RGB green page, and black ink overprinted in
+    // mode 1 at half opacity on its left half: overprint is simulated (PDF/X), and the green must stay green.
+    const std::vector<uint8_t> prof = cmykProfile(96, 70);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX "
+          "/OutputConditionIdentifier (test) /DestOutputProfile 5 0 R >>] >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Contents 4 0 R "
+          "/Resources << /ExtGState << /G << /OP true /op true /OPM 1 /ca 0.5 >> >> >> >>");
+    b.add(streamObj("", "0.06 0.56 0.37 rg 0 0 200 60 re f /G gs 0 0 0 1 k 0 0 100 60 re f"));
+    b.add(streamObj("/N 4", std::string(prof.begin(), prof.end())));
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    if (doc) CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    std::vector<uint32_t> px(200 * 60, 0);
+    if (page) {
+        lp_bitmap bm{px.data(), 200, 60, 200 * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.matrix[0] = 1, rp.matrix[3] = -1, rp.matrix[5] = 60;
+        CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+    }
+    const uint32_t bare = px[size_t(30) * 200 + 150], inked = px[size_t(30) * 200 + 50];
+    auto ch = [](uint32_t c, int k) { return int(c >> (8 * k) & 0xff); };
+    CHECK_MSG(ch(bare, 1) > ch(bare, 0) + 60, std::to_string(ch(bare, 0)) + " " + std::to_string(ch(bare, 1)));
+    CHECK_MSG(ch(inked, 1) > ch(inked, 0) + 20, std::to_string(ch(inked, 0)) + " " + std::to_string(ch(inked, 1)));
+    CHECK(ch(inked, 1) < ch(bare, 1));  // the black ink darkens it
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
 
 TEST_CASE("render: output intents of the document and of a page") {
     const std::vector<uint8_t> prof = oddCmykProfile();

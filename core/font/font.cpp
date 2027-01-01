@@ -741,7 +741,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         }
         return code < uint32_t(f->num_glyphs) ? code : 0;
     }
-    // Type 1 / CFF: by glyph name, else the font's built-in encoding.
+    // Type 1 / CFF: by glyph name, else the font's built-in encoding. A code the encoding names .notdef draws the
+    // font's .notdef, not the glyph the built-in encoding gives that code.
+    if (nm == ".notdef") return 0;
     if (!nm.empty())
         if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
     for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_EXPERT, FT_ENCODING_ADOBE_LATIN_1})

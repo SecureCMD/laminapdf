@@ -100,6 +100,8 @@ DevBox xfBox(const Mat& m, const float* b) {
 }
 
 inline bool validBox(const float* b) { return b[0] <= b[2] && b[1] <= b[3]; }
+// Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
+constexpr int kRasterListDepth = 64;
 
 // Tile range [tx0, tx1] x [ty0, ty1] of image 'ie' at 'denom' covering device rect r, for unit->device IM.
 // Samples per device pixel along an image's columns and its rows, each extent at least a pixel (one sample is all
@@ -6835,8 +6837,7 @@ private:
         std::vector<MaskBuf> pool;
         int pendingFrom;
     };
-    // Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
-    static constexpr int kListDepth = 64;
+    static constexpr int kListDepth = kRasterListDepth;
     // Layers: as deep as the lists nest groups. A layer is one band of pixels, allocated on first use. While a soft
     // mask is drawn, no deeper than 32: a mask whose group draws the masked content again draws it twice at each
     // such level, and its cost doubles with every level the limit allows.
@@ -9865,7 +9866,8 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         });
     }
     BoxPlan boxPlan;
-    {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.
+    {   // Decode the visible images at the needed resolution, in parallel, before the bands: those of the page and
+        // those of the forms and groups it draws, at the matrices the bands draw them at.
         struct LevelJob {
             ImageEntry* first;
             float second, u, v;  // need, and along the columns and the rows
@@ -9932,10 +9934,72 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             if (!boxPlan.images.at(ie).page) boxPlan.images.at(ie).page = true, bjobs.push_back(ie);
         }
         boxPlan.share(opt.imageBoxBytes ? opt.imageBoxBytes : BoxPlan::kPageBytes, std::min(T, nb));
+        // The images of the forms and groups the page draws, but for those reduced by the box fast path (above).
+        auto image = [&](const DL& l, const Cmd& c, const Mat& M) {
+            if (c.b >= pd.images.size() || !pd.images[c.b]) return;
+            ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
+            Mat IM = l.mats[c.a].mul(M);
+            if (BoxGrid g; boxed(ie, IM, g)) return;
+            float need = float(std::max(std::hypot(IM.a, IM.b) / std::max(1, ie->w), std::hypot(IM.c, IM.d) / std::max(1, ie->h)));
+            int denom = ie->denomFor(need);
+            if (ie->tiledAt(denom)) {
+                float vr[4] = {0, 0, float(vp.w), float(vp.h)};
+                int tr[4];
+                if (visibleTiles(*ie, denom, IM, vr, tr)) tjobs.push_back({ie, denom, tr[0], tr[1], tr[2], tr[3]});
+            } else {
+                float needU, needV;
+                axisNeeds(IM, *ie, needU, needV);
+                jobs.push_back({ie, need, needU, needV});
+            }
+        };
+        // Which lists draw an image, themselves or in a list they draw (memo: -1 unknown, 0 no, 1 yes).
+        std::vector<int8_t> drawsImage(pd.dls.size(), -1);
+        std::function<bool(uint32_t, int)> hasImage = [&](uint32_t k, int depth) -> bool {
+            if (drawsImage[k] >= 0) return drawsImage[k] != 0;
+            drawsImage[k] = 0;  // a list that draws itself draws nothing more
+            bool yes = false;
+            for (const Cmd& c : pd.dls[k].cmds)
+                if ((c.op == Op::Image && c.b < pd.images.size() && pd.images[c.b]) ||
+                    (c.op == Op::Instance && c.b < pd.dls.size() && depth < kRasterListDepth && hasImage(c.b, depth + 1))) {
+                    yes = true;
+                    break;
+                }
+            drawsImage[k] = int8_t(yes);
+            return yes;
+        };
+        int budget = 1 << 14;  // lists walked: a form drawn thousands of times is left to the bands
+        std::function<void(const DL&, const Cmd&, const Mat&, int)> list = [&](const DL& l, const Cmd& c, const Mat& M, int depth) {
+            if (c.b >= pd.dls.size() || depth > kRasterListDepth || pd.hidden(c, opt.ocgHidden) || --budget < 0) return;
+            if (validBox(l.box(c))) {
+                const DevBox b = xfBox(M, l.box(c));
+                if (b.y1 <= 0 || b.y0 >= float(vp.h) || b.x1 <= 0 || b.x0 >= float(vp.w)) return;
+            }
+            if (!hasImage(c.b, depth + 1)) return;
+            const Mat M2 = l.mats[c.a].mul(M);
+            const DL& sub = pd.dls[c.b];
+            for (const Cmd& s : sub.cmds) {
+                if (s.op == Op::Image && !pd.hidden(s, opt.ocgHidden)) image(sub, s, M2);
+                else if (s.op == Op::Instance) list(sub, s, M2, depth + 1);
+            }
+        };
+        std::vector<uint32_t> forms;  // each top-level form once, though several bands draw it
+        for (auto& bin : bins)
+            for (uint32_t i : bin)
+                if (d.cmds[i].op == Op::Instance) forms.push_back(i);
+        std::sort(forms.begin(), forms.end());
+        forms.erase(std::unique(forms.begin(), forms.end()), forms.end());
+        for (uint32_t i : forms) list(d, d.cmds[i], vp.m, 0);
         std::sort(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return std::tie(a.ie, a.denom) < std::tie(b.ie, b.denom); });
         tjobs.erase(std::unique(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return a.ie == b.ie && a.denom == b.denom; }), tjobs.end());
-        std::sort(jobs.begin(), jobs.end());
-        jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) { return a.first == b.first; }), jobs.end());
+        // One job per decode: an image drawn at two sizes may need two. Of those asking for the same one, the
+        // finest, which adds the halvings only when every band drawing it would.
+        std::sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
+            const int da = a.first->denomFor(a.second), db = b.first->denomFor(b.second);
+            return a.first != b.first ? a.first < b.first : da != db ? da < db : b < a;
+        });
+        jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
+            return a.first == b.first && a.first->denomFor(a.second) == b.first->denomFor(b.second);
+        }), jobs.end());
         // Largest first: the longest decode starts at once and the small ones fill the other threads.
         std::stable_sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
             return int64_t(a.first->w) * a.first->h > int64_t(b.first->w) * b.first->h;

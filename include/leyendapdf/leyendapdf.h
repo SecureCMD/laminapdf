@@ -437,7 +437,8 @@ enum {
     LP_DROP_FORM_DEPTH = 8,
     LP_DROP_MASK_DEPTH = 16,
     LP_DROP_PATTERN_DEPTH = 32,
-    LP_DROP_GROUP_DEPTH = 64
+    LP_DROP_GROUP_DEPTH = 64,
+    LP_DROP_CONTENT_SIZE = 128
 };
 /* LP_DROP_* bits for the page so far, from loading and from every render. */
 LP_API uint32_t lp_page_dropped(const lp_page* page);

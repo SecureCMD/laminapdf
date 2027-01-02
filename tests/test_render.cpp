@@ -1717,6 +1717,41 @@ TEST_CASE("render: contents naming one blank stream many times are read once") {
     CHECK(near(r.at(10, 10), 255, 255, 255));
 }
 
+TEST_CASE("render: contents past the page's budget of decoded bytes are left out and reported") {
+    // A square, then one 1 MB stream of "q Q" named 40 times, then another square. With the budget lowered to
+    // 16 MB, the first square is drawn, the second is not, and the page says why, read serially or in parallel.
+    PdfBuilder b;
+    std::string refs;
+    for (int i = 0; i < 40; ++i) refs += "5 0 R ";
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 7 0 R >>");
+    b.add(streamObj("", "0 0 1 rg 10 10 30 30 re f"));
+    std::string qq;
+    while (qq.size() < (size_t(1) << 20)) qq += "q Q\n";
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(qq)));
+    b.add(streamObj("", "1 0 0 rg 60 60 30 30 re f"));
+    b.add("[4 0 R " + refs + "6 0 R]");
+    const std::string pdf = b.build();
+    const Rendered whole = render(pdf);
+    CHECK(whole.pd.dropped == 0);
+    CHECK(near(whole.at(75, 25), 255, 0, 0));
+    leyenda::g_maxPageContent = uint64_t(16) << 20;
+    for (const int mode : {2, 1}) {
+        const char* how = mode == 1 ? "parallel" : "serial";
+        leyenda::g_parLexMode = mode;
+        const Rendered r = render(pdf);
+        CHECK_MSG(r.ok, how);
+        CHECK_MSG((r.pd.dropped & kDropContentSize) != 0, how);
+        CHECK_MSG(near(r.at(25, 75), 0, 0, 255), how);
+        CHECK_MSG(near(r.at(75, 25), 255, 255, 255), how);
+        CHECK_MSG(r.pd.st.contentBytes <= (uint64_t(17) << 20), how);
+    }
+    leyenda::g_maxPageContent = kMaxPageContent;
+    leyenda::g_parLexMode = 0;
+    CHECK(droppedNames(kDropContentSize) == "content-size");
+}
+
 TEST_CASE("render: form XObject drawn twice") {
     const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 10 10 re f");
     Rendered r = render(onePage("/F0 Do 1 0 0 1 50 50 cm /F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));

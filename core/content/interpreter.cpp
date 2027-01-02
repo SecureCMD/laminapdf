@@ -62,6 +62,7 @@ constexpr size_t kMaxLatticeVertices = size_t(1) << 25;  // lattice vertices (ty
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
 size_t g_parLexChunk = 0;   // its chunk size (0: the default; small in tests)
+uint64_t g_maxPageContent = kMaxPageContent;
 int g_parInterpMode = 0;     // interpreting its segments on other threads: 0 automatic, 1 always (2+ threads), 2 never
 uint32_t g_parInterpOps = 0; // operators per segment (0: the default; small in tests)
 
@@ -90,6 +91,10 @@ public:
             keep_.clear();
         }
         for (;;) {
+            if (bytes >= g_maxPageContent && (single_ || i_ < items_.size())) {  // past the page's budget
+                cut = true;
+                return false;
+            }
             const Stream* s = nullptr;
             if (single_) {
                 s = single_;
@@ -164,12 +169,22 @@ public:
     uint64_t bytes = 0;
     bool missing = false;  // a stream of the contents array is missing
     bool damaged = false;  // a stream's data is damaged
+    bool cut = false;      // the rest of the contents was left out: past g_maxPageContent decoded bytes
 
 private:
     // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
     // separating space).
     void fill(std::vector<uint8_t>& b, size_t want) {
         while (b.size() < want && partial()) {
+            if (bytes >= g_maxPageContent) {  // past the page's budget: the contents end here
+                cut = true;
+                stopPipe();
+                single_ = nullptr;
+                i_ = items_.size();
+                b.push_back('\n');
+                bytes += 1;
+                break;
+            }
             if (!pipe_ || pipeEnd_) {  // the next stream
                 stopPipe();
                 Obj so = doc_.resolve(*items_[i_++]);
@@ -199,7 +214,8 @@ private:
                 continue;
             }
             const size_t at = b.size();
-            const size_t room = std::min(want - at, kMaxDecoded - piped_);
+            const size_t room = size_t(std::min<uint64_t>({uint64_t(want - at), uint64_t(kMaxDecoded - piped_),
+                                                            g_maxPageContent - std::min(bytes, g_maxPageContent)}));
             b.resize(at + room);
             const size_t got = room ? pipe_->read(b.data() + at, room) : 0;
             b.resize(at + got);
@@ -290,7 +306,8 @@ private:
 
 std::string droppedNames(uint32_t dropped) {
     static const char* const kNames[] = {"mesh-size",  "shading-count", "dash-count",   "form-depth",
-                                         "mask-depth", "pattern-depth", "group-depth"};
+                                         "mask-depth", "pattern-depth", "group-depth",
+                                         "content-size"};
     std::string out;
     for (size_t i = 0; i < sizeof kNames / sizeof kNames[0]; ++i)
         if (dropped & (1u << i)) {
@@ -606,6 +623,7 @@ private:
         inContents_ = false;
         out_.st.decodeMs += chain.ms;
         out_.st.contentBytes += chain.bytes;
+        if (chain.cut) out_.dropped |= kDropContentSize;
         if (chain.missing) problem(kProblemMissingContent);
         if (chain.damaged) problem(kProblemStreamData);
     }
@@ -5220,6 +5238,7 @@ private:
         knockAt_ = ~uint64_t(0);
         out_.st.decodeMs += pl.ms;
         out_.st.contentBytes += pl.bytes;
+        if (pl.cut) out_.dropped |= kDropContentSize;
         if (pl.missing) problem(kProblemMissingContent);
         if (pl.damaged) problem(kProblemStreamData);
         while (!c.stack.empty()) {

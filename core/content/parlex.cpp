@@ -116,6 +116,10 @@ void ParallelLexer::produce() {
             missing = true;
             continue;
         }
+        if (bytes >= g_maxPageContent) {  // past the page's budget: the contents end here
+            cut = true;
+            break;
+        }
         auto t0 = std::chrono::steady_clock::now();
         auto took = [&] {
             const auto t1 = std::chrono::steady_clock::now();
@@ -130,7 +134,10 @@ void ParallelLexer::produce() {
         if (pipe) {
             size_t piped = 0;  // of this stream: no more than a stream decoded whole gives (kMaxDecoded)
             for (;;) {
-                const size_t at = pend.size(), room = std::min(InflatePipe::kPiece, kMaxDecoded - piped);
+                const size_t at = pend.size();
+                const uint64_t left = g_maxPageContent - std::min(bytes, g_maxPageContent);
+                const size_t room =
+                    size_t(std::min<uint64_t>({uint64_t(InflatePipe::kPiece), uint64_t(kMaxDecoded - piped), left}));
                 pend.resize(at + room);
                 const size_t got = pipe->read(pend.data() + at, room);
                 pend.resize(at + got);
@@ -146,6 +153,10 @@ void ParallelLexer::produce() {
                     break;
                 }
                 if (got < room) break;
+                if (bytes >= g_maxPageContent) {  // past the page's budget: the contents end here
+                    cut = true;
+                    break;
+                }
             }
         } else {
             bool dmg = false;

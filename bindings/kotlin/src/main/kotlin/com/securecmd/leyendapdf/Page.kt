@@ -788,6 +788,7 @@ class Page internal constructor(handle: Long, val index: Int) : NativeObject(han
         const val DROP_MASK_DEPTH = 16
         const val DROP_PATTERN_DEPTH = 32
         const val DROP_GROUP_DEPTH = 64
+        const val DROP_CONTENT_SIZE = 128
 
         /** [problems]: unknown operators or malformed tokens in the page's content. */
         const val PROBLEM_CONTENT_SYNTAX = 1

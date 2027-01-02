@@ -427,6 +427,7 @@ enum Dropped : uint32_t {
     kDropMaskDepth = 16,     // soft masks nested deeper than the limit
     kDropPatternDepth = 32,  // tiling patterns nested deeper than the limit
     kDropGroupDepth = 64,    // transparency groups nested deeper than the raster layer limit (composited flat)
+    kDropContentSize = 128,  // page contents decoded past kMaxPageContent bytes in all: the rest of the contents
 };
 // Comma-separated names of the bits set in 'dropped'.
 std::string droppedNames(uint32_t dropped);

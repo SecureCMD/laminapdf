@@ -1326,6 +1326,7 @@ private:
         Obj def = csd && csd->get(name) ? doc_.resolve(*csd->get(name)) : Obj();
         if (def.isNull()) problem(kProblemResource);
         describe(def, *info, 0);
+        if (name != "DefaultGray" && name != "DefaultRGB" && name != "DefaultCMYK") defaultBase(c, def, *info);
         CSInfo* r = info.get();
         cs_.emplace(key, std::move(info));
         return r;
@@ -1353,6 +1354,33 @@ private:
         defaultEntry(c, dev, &d);
         return d;
     }
+    // The device space a colour space object names (abbreviations too: inline images use them), or null.
+    static CSInfo* deviceNamed(const Obj& o) {
+        if (o.t != ObjType::Name) return nullptr;
+        const std::string_view n = o.str();
+        return n == "DeviceGray" || n == "G" ? &g_gray : n == "DeviceRGB" || n == "RGB" ? &g_rgb
+             : n == "DeviceCMYK" || n == "CMYK" ? &g_cmyk : nullptr;
+    }
+    // Where colour space array 'a' names the space it is built on: the base of Indexed, the alternate of
+    // Separation and DeviceN (0: none).
+    size_t baseSlot(const Array* a) const {
+        if (!a || a->v.empty()) return 0;
+        const std::string_view fam = doc_.resolve(a->v[0]).str();
+        const size_t k = fam == "Indexed" || fam == "I" ? 1 : fam == "Separation" || fam == "DeviceN" ? 2 : 0;
+        return k < a->v.size() ? k : 0;
+    }
+    // 8.6.5.6: a default colour space also replaces the device space an Indexed space is based on, and the
+    // alternate of a Separation or DeviceN space (used whenever the colorants are not painted as inks).
+    void defaultBase(const Ctx& c, const Obj& def, CSInfo& info) {
+        if (!defaults() || !info.alt) return;
+        if (info.kind != CSKind::Indexed && info.kind != CSKind::Sep && info.kind != CSKind::N) return;
+        const Obj v = doc_.resolve(def);
+        if (v.t != ObjType::Arr) return;
+        const size_t k = baseSlot(v.a);
+        CSInfo* dev = k ? deviceNamed(doc_.resolve(v.a->v[k])) : nullptr;
+        if (!dev) return;
+        if (CSInfo* d = deviceDefault(c, dev); d != dev) info.alt = std::make_shared<CSInfo>(*d);
+    }
     // g, G, rg, RG, k, K under a default colour space: as cs and sc in that space.
     void setDefaultColor(Ctx& c, CSInfo* cs, bool fill) {
         GState& g = c.gs;
@@ -1379,13 +1407,30 @@ private:
         if (const Obj* im = is->dict->get("ImageMask"); im && doc_.resolve(*im).t == ObjType::Bool && doc_.resolve(*im).b)
             return is;
         const Obj v = doc_.resolve(*o);
-        if (v.t != ObjType::Name) return is;
-        const std::string_view n = v.str();
-        const CSInfo* dev = n == "DeviceGray" || n == "G" ? &g_gray : n == "DeviceRGB" || n == "RGB" ? &g_rgb
-                          : n == "DeviceCMYK" || n == "CMYK" ? &g_cmyk : nullptr;
+        if (v.t == ObjType::Arr) {  // Indexed, Separation or DeviceN on a device space: that space replaced
+            const size_t k = baseSlot(v.a);
+            const CSInfo* dev = k ? deviceNamed(doc_.resolve(v.a->v[k])) : nullptr;
+            const Obj* e = dev ? defaultEntry(c, dev) : nullptr;
+            if (!e) return is;
+            const Obj*& built = withBase_[{v.a, e}];
+            if (!built) {
+                auto lk = doc_.editLock();
+                auto* mr = doc_.arena();
+                auto* a = new (mr->allocate(sizeof(Array), alignof(Array))) Array(mr);
+                a->v.assign(v.a->v.begin(), v.a->v.end());
+                a->v[k] = *e;
+                auto* arr = new (mr->allocate(sizeof(Obj), alignof(Obj))) Obj();
+                arr->t = ObjType::Arr;
+                arr->a = a;
+                built = arr;
+            }
+            return doc_.withEntry(is, "ColorSpace", built);
+        }
+        const CSInfo* dev = deviceNamed(v);
         const Obj* e = dev ? defaultEntry(c, dev) : nullptr;
         return e ? doc_.withEntry(is, "ColorSpace", e) : is;
     }
+    std::map<std::pair<const Array*, const Obj*>, const Obj*> withBase_;  // defaultImage: arrays with a default base
 
     void describe(const Obj& def, CSInfo& info, int depth) { color_->describe(def, info, depth); }
 
@@ -1790,6 +1835,7 @@ private:
                 CSInfo* dev = cn == "DeviceGray" ? &g_gray : cn == "DeviceRGB" ? &g_rgb : cn == "DeviceCMYK" ? &g_cmyk : nullptr;
                 if (CSInfo* def = dev ? deviceDefault(c, dev) : nullptr; def && def != dev) cs = *def;
             }
+            else defaultBase(c, cv, cs);
         }
         if (cs.kind == CSKind::Pattern) return 0;
         noteSpots(&cs);

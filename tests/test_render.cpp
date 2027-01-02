@@ -9287,6 +9287,37 @@ TEST_CASE("render: default colour spaces replace the device spaces, unless turne
     CHECK(near(render(wrong).at(50, 50), 255, 0, 0));
 }
 
+TEST_CASE("render: a default colour space also replaces the base of a palette and the alternate of an ink") {
+    // DefaultRGB turns (r,g,b) into (b,r,g): red asked for under it is drawn green. Left to right: a palette colour,
+    // a Separation tint, an image with a palette, each on DeviceRGB. Objects: 5 the turn, 6 the image.
+    const std::string image = streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 "
+                                        "/ColorSpace [/Indexed /DeviceRGB 0 <ff0000>]",
+                                        std::string(1, '\0'));
+    const std::string pdf = onePage(
+        "/X cs 0 sc 0 0 30 100 re f /T cs 1 scn 30 0 30 100 re f q 40 0 0 100 60 0 cm /I Do Q",
+        "/ColorSpace << /DefaultRGB [/DeviceN [/R /G /B] /DeviceRGB 5 0 R] /X [/Indexed /DeviceRGB 0 <ff0000>] "
+        "/T [/Separation /T /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 1 1] /C1 [1 0 0] /N 1 >>] >> "
+        "/XObject << /I 6 0 R >>",
+        "", {kTurn, image});
+    const Rendered on = render(pdf);
+    CHECK(on.ok);
+    CHECK(near(on.at(15, 50), 0, 255, 0));  // palette
+    CHECK(near(on.at(45, 50), 0, 255, 0));  // ink alternate
+    CHECK(near(on.at(80, 50), 0, 255, 0));  // image palette
+    RenderSetup off;
+    off.defaultColorSpaces = false;
+    const Rendered plain = render(pdf, off);
+    CHECK(near(plain.at(15, 50), 255, 0, 0));
+    CHECK(near(plain.at(45, 50), 255, 0, 0));
+    CHECK(near(plain.at(80, 50), 255, 0, 0));
+    // On CalRGB, which is no device space, nothing is replaced.
+    const std::string cal = onePage("/X cs 0 sc 0 0 100 100 re f",
+                                    "/ColorSpace << /DefaultRGB [/DeviceN [/R /G /B] /DeviceRGB 5 0 R] "
+                                    "/X [/Indexed [/CalRGB << /WhitePoint [0.9505 1 1.089] >>] 0 <ff0000>] >>",
+                                    "", {kTurn});
+    CHECK(render(cal).px == render(cal, off).px);
+}
+
 namespace {
 // ICC profiles unlike the device conversions, for the default colour spaces: a linear grey (D50), an RGB with the
 // Adobe RGB (1998) primaries and gamma 2.2, and a CMYK profile.

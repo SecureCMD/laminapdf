@@ -40,7 +40,7 @@ struct Obj {
         const Stream* s;
         StrRef sv;
     };
-    Obj() : i(0) {}
+    Obj() : sv{nullptr, 0} {}  // the widest member: every byte of the value is set
     bool isNull() const { return t == ObjType::Null; }
     bool isNum() const { return t == ObjType::Int || t == ObjType::Real; }
     double num(double def = 0) const { return t == ObjType::Int ? double(i) : t == ObjType::Real ? r : def; }

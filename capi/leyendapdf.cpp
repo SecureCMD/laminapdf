@@ -223,8 +223,6 @@ struct lp_document {
     std::atomic<int> pdfx{-1};  // a PDF/X document (-1: not checked yet)
     std::atomic<uint32_t> strict{0};  // LP_STRICT_* bits pages are loaded with
     std::atomic<uint32_t> compat{0};  // LP_COMPAT_* bits pages are loaded with
-    std::atomic<size_t> pointBytes{0};  // lp_open_options.point_texture_bytes (0: the engine's default)
-    std::atomic<double> pointWork{0};   // lp_open_options.point_work (0: the engine's default)
     // Colour stores of pages with their own /OutputIntents, by the intent's profile stream (null: no CMYK
     // profile there). Kept with the document: the image stores made for them refer to them.
     std::mutex pageColorMu;
@@ -452,14 +450,6 @@ uint32_t strictOf(const lp_open_options* o) {
 uint32_t compatOf(const lp_open_options* o) {
     return o && o->size >= offsetof(lp_open_options, compat) + sizeof o->compat ? o->compat : 0;
 }
-// Open options from before 'point_texture_bytes' or 'point_work' are taken as the default.
-size_t pointBytesOf(const lp_open_options* o) {
-    return o && o->size >= offsetof(lp_open_options, point_texture_bytes) + sizeof o->point_texture_bytes ? o->point_texture_bytes : 0;
-}
-double pointWorkOf(const lp_open_options* o) {
-    const double w = o && o->size >= offsetof(lp_open_options, point_work) + sizeof o->point_work ? o->point_work : 0;
-    return std::isfinite(w) && w > 0 ? w : 0;
-}
 bool strictValid(const lp_open_options* o) {
     return (strictOf(o) & ~uint32_t(LP_STRICT_ALL)) == 0 && (compatOf(o) & ~uint32_t(LP_COMPAT_ALL)) == 0;
 }
@@ -486,8 +476,7 @@ private:
 };
 
 lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const char* password, lp_document** out,
-                     Progress* progress = nullptr, uint32_t strict = 0, uint32_t compat = 0, size_t pointBytes = 0,
-                     double pointWork = 0) {
+                     Progress* progress = nullptr, uint32_t strict = 0, uint32_t compat = 0) {
     std::string err;
     std::unique_ptr<Document> doc = Document::open(std::move(src), err, password ? password : "", progress);
     if (!doc) return fail(openStatus(err), err.empty() ? "cannot open document" : err.c_str());
@@ -501,8 +490,6 @@ lp_status openSource(lp_context* ctx, std::unique_ptr<ByteSource> src, const cha
     d->doc = std::move(doc);
     d->strict.store(strict);
     d->compat.store(compat);
-    d->pointBytes.store(pointBytes);
-    d->pointWork.store(pointWork);
     setPageCount(d.get(), d->doc->pageCount(), true);
     ctx->refs.fetch_add(1);
     {
@@ -1253,7 +1240,7 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const lp_open
     if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
     auto src = mapFile(path, err);
     if (!src) return fail(LP_ERR_IO, err.c_str());
-    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o), compatOf(o), pointBytesOf(o), pointWorkOf(o));
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o), compatOf(o));
     if (s == LP_OK) (*out)->file = std::move(stamp);
     return s;
     LP_GUARD_END
@@ -1274,7 +1261,7 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const lp_open_options* o,
 #else
     if (!src) return fail(LP_ERR_IO, err.c_str());
 #endif
-    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o), compatOf(o), pointBytesOf(o), pointWorkOf(o));
+    lp_status s = openSource(ctx, std::move(src), password, out, &pr, strictOf(o), compatOf(o));
 #ifndef _WIN32
     if (s == LP_OK) {
         FileStamp& f = (*out)->file;
@@ -1296,7 +1283,7 @@ lp_status lp_document_open_memory(lp_context* ctx, const void* data, size_t leng
     Progress pr = progressOf(o);
     lp_status s = pr.cancelled() ? fail(LP_ERR_CANCELLED, "cancelled")
                                  : openSource(ctx, borrowMemory(static_cast<const uint8_t*>(data), length),
-                                              o ? o->password : nullptr, out, &pr, strictOf(o), compatOf(o), pointBytesOf(o), pointWorkOf(o));
+                                              o ? o->password : nullptr, out, &pr, strictOf(o), compatOf(o));
     if (s != LP_OK) {
         if (release) release(user);
         return s;
@@ -1332,7 +1319,7 @@ lp_status lp_document_open_reader(lp_context* ctx, const lp_reader* r, const lp_
     }
     if (pr.cancelled()) return fail(LP_ERR_CANCELLED, "cancelled");
     pr.report(kStageRead, n, n, true);
-    return openSource(ctx, adoptMemory(std::move(buf), n), o ? o->password : nullptr, out, &pr, strictOf(o), compatOf(o), pointBytesOf(o), pointWorkOf(o));
+    return openSource(ctx, adoptMemory(std::move(buf), n), o ? o->password : nullptr, out, &pr, strictOf(o), compatOf(o));
     LP_GUARD_END
 }
 
@@ -1355,14 +1342,6 @@ lp_status lp_document_set_compat(lp_document* doc, uint32_t bits) {
 }
 
 uint32_t lp_document_compat(const lp_document* doc) { return doc ? doc->compat.load() : 0; }
-
-lp_status lp_document_set_point_limits(lp_document* doc, size_t texture_bytes, double work) {
-    if (!doc) return fail(LP_ERR_ARGUMENT, "null document");
-    if (!(work >= 0) || !std::isfinite(work)) return fail(LP_ERR_ARGUMENT, "work must be finite and not negative");
-    doc->pointBytes.store(texture_bytes);
-    doc->pointWork.store(work);
-    return LP_OK;
-}
 
 struct lp_loader {
     lp_context* ctx = nullptr;
@@ -2448,8 +2427,6 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
     ro.hairline = hairline;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
     ro.pointGroups = (page->strict & LP_STRICT_POINT_BLEND) != 0;
-    ro.pointBytes = d->pointBytes.load();
-    ro.pointWork = d->pointWork.load();
     ro.glyphCache = &d->ctx->glyphs;
     ro.glyphPhase = p->glyphs == LP_GLYPHS_FAST ? GlyphPhase::kQuarter : GlyphPhase::kExact;
     ro.stride = int(dst->stride / 4);
@@ -9443,7 +9420,7 @@ lp_status lp_document_open_revision(lp_document* d, int i, const char* password,
         if (d->doc->repaired() || i < 0 || size_t(i) >= revs.size()) return fail(LP_ERR_ARGUMENT, "no such revision");
         end = revs[size_t(i)].end;
     }
-    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out, nullptr, d->strict.load(), d->compat.load(), d->pointBytes.load(), d->pointWork.load());
+    return openSource(d->ctx, std::make_unique<PrefixSource>(d, size_t(end)), password, out, nullptr, d->strict.load(), d->compat.load());
     LP_GUARD_END
 }
 

@@ -109,7 +109,6 @@ struct RenderSetup {
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
     size_t pointBytes = 0;         // budget of point-sampled group textures (0: the default)
-    double pointWork = 0;          // budget of point-sampled groups' work (0: the default)
     bool strictJpx = false;
     std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
     GlyphPhase glyphPhase = GlyphPhase::kExact;
@@ -171,7 +170,6 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.glyphCache = rs.glyphCache;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
     ro.pointBytes = rs.pointBytes;
-    ro.pointWork = rs.pointWork;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
@@ -1157,57 +1155,10 @@ TEST_CASE("render: a Multiply group over detail finer than a pixel blends the gr
     }
 }
 
-TEST_CASE("render: groups blended point by point take enough points per pixel for detail finer than them") {
-    // Black strips 0.185 wide every 0.37 units over white and, in a group composited with Difference over them,
-    // white strips 0.2 wide every 0.37 units, 0.1 further on: at each point the page is white where a white strip
-    // lies on a black one and where nothing lies on the white. A pixel (1 unit) holds 2.7 of each, at a phase
-    // that changes from pixel to pixel, so its mean over too few points is off by a different amount in each:
-    // each pixel is checked against its exact share of white, worked out here.
-    const double pitch = 0.37, wb = 0.185, ww = 0.2, shift = 0.1;
-    std::string black = "0 0 0 RG " + std::to_string(wb) + " w", over = "1 1 1 RG " + std::to_string(ww) + " w";
-    for (int i = 0; i * pitch < 100; ++i) {
-        char seg[96];
-        const double xb = i * pitch + wb / 2, xw = i * pitch + shift + ww / 2;
-        snprintf(seg, sizeof seg, " %.4f 0 m %.4f 100 l", xb, xb);
-        black += seg;
-        snprintf(seg, sizeof seg, " %.4f 0 m %.4f 100 l", xw, xw);
-        over += seg;
-    }
-    const std::string grp = "/Group << /S /Transparency /I true >>";
-    const std::string inner = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + grp, over + " S");
-    const std::string strips = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "1 g 0 0 100 100 re f " + black + " S");
-    const std::string outer = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + grp +
-                                            " /Resources << /XObject << /F1 6 0 R /F2 7 0 R >> /ExtGState << /D << /BM /Difference >> >> >>",
-                                        "/F2 Do /D gs /F1 Do");
-    const std::string page = onePage("1 g 0 0 100 100 re f /F0 Do", "/XObject << /F0 5 0 R >>", "", {outer, inner, strips});
-    // each pixel column's share of white, from 4000 points across it
-    std::vector<double> exact(100);
-    for (int x = 0; x < 100; ++x) {
-        int white = 0;
-        for (int k = 0; k < 4000; ++k) {
-            const double u = x + (k + 0.5) / 4000;
-            const double pb = std::fmod(u, pitch), pw = std::fmod(u - shift + pitch, pitch);
-            white += (pb < wb) == (pw < ww);
-        }
-        exact[size_t(x)] = 255.0 * white / 4000;
-    }
-    for (bool fast : {true, false}) {
-        RenderSetup rs;
-        rs.thinFull = false;
-        if (!fast) rs.fastPaths = 0;
-        const Rendered r = render(page, rs);
-        double err = 0;
-        for (int y = 20; y < 80; ++y)
-            for (int x = 20; x < 80; ++x) err += std::fabs(R(r.at(x, y)) - exact[size_t(x)]);
-        err /= 60 * 60;
-        CHECK_MSG(err < 8, "fast paths " + std::to_string(fast) + ": " + std::to_string(err));
-    }
-}
-
 TEST_CASE("render: groups blended point by point past their texture budget are drawn the same by any threads and bands") {
     // The strips of the previous case twice, as two forms, in the upper and lower halves of a group composited with
     // Difference, turned a little, under a triangular clip, 300 px wide: each form's texture is 2048 texels a side,
-    // 96 MB with its sample masks. Past the budget (64 MB, or 12 MB) the first form met would take it
+    // 96 MB with its sample masks. Past the budget (the default 128 MB, or 12 MB) the first form met would take it
     // and the second be refused, in the bands that reach it only. The page decides before its bands to draw both
     // at 1024 or 512 a side instead: still blended point by point (grey), and the same whatever threads and band
     // heights draw it. Within the budget (1 GB) too, the bands' heights (and the clip's extent in each) do not move
@@ -1238,7 +1189,7 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     };
     RenderSetup big;
     big.pointBytes = size_t(1) << 30;
-    for (size_t budget : {size_t(1) << 30, size_t(64) << 20, size_t(12) << 20}) {
+    for (size_t budget : {size_t(1) << 30, size_t(0), size_t(12) << 20}) {
         for (bool thinFull : {false, true}) {
             RenderSetup rs;
             rs.width = 300;
@@ -1323,8 +1274,7 @@ TEST_CASE("render: small forms past the budget of their tiles are drawn the same
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {
     // A form of 100 abutting white and black strips 0.01 wide, each its own command (finer than the pixels of a
     // small form's tile, too), placed 50 x 32 times by a second form, inside a group composited with Difference:
-    // each point of the group costs the 100 commands of the form it lands in. The page's budget of work is 6e9
-    // here: neither group fits it with more than 8 x 8 points per pixel.
+    // each point of the group costs the 100 commands of the form it lands in.
     std::string strips;
     for (int i = 0; i < 50; ++i) {
         char seg[96];
@@ -1350,7 +1300,6 @@ TEST_CASE("render: groups blended point by point past their work budget are draw
     auto check = [&](int width, const int big[4], const int small[4]) {
         RenderSetup on, off;
         on.width = off.width = width;
-        on.pointWork = off.pointWork = 6e9;
         off.pointGroups = false;
         const std::string page = onePage("0.5 g 0 0 100 100 re f /D gs /G Do q 1 0 0 1 60 60 cm /S Do Q", res, "", objs);
         const Rendered a = render(page, on), b = render(page, off);
@@ -1380,7 +1329,6 @@ TEST_CASE("render: groups blended point by point past their work budget are draw
         RenderSetup rs;
         rs.width = 700;
         rs.thinFull = thinFull;
-        rs.pointWork = 6e9;
         const Rendered r = render(onePage("0.5 g 0 0 100 100 re f /D gs /G Do q 1 0 0 1 60 60 cm /S Do Q", res, "", objs), rs);
         double sum = 0;
         for (int y = small7[1]; y < small7[3]; ++y)

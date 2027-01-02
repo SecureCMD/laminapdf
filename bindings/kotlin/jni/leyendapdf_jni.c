@@ -734,17 +734,6 @@ JNIEXPORT jboolean FN(documentIsDirty)(JNIEnv* env, jclass cls, jlong h) {
     return lp_document_is_dirty(PTR(lp_document, h)) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT void FN(documentSetPointLimits)(JNIEnv* env, jclass cls, jlong h, jlong textureBytes, jdouble work) {
-    lp_status s;
-    (void)cls;
-    if (textureBytes < 0) {
-        throw_status(env, LP_ERR_ARGUMENT);
-        return;
-    }
-    s = lp_document_set_point_limits(PTR(lp_document, h), (size_t)textureBytes, (double)work);
-    if (s != LP_OK) throw_status(env, s);
-}
-
 /* The page the step changed, or -1. */
 JNIEXPORT jint FN(documentUndo)(JNIEnv* env, jclass cls, jlong h) {
     int page = -1;

@@ -108,10 +108,10 @@ inline void comp(f4& d0, f4& d1, f4& d2, f4& d3, f4 c0, f4 c1, f4 c2, f4 a) {
 }  // namespace pq
 #endif
 
-template <class Host, int kPoints>
+template <class Host>
 class PointQuadrature {
 public:
-    static constexpr int K = kPoints;            // points per pixel side (the page's, Band::pointThreshold)
+    static constexpr int K = Host::kPointK;      // points per pixel side
     static constexpr int kTile = Host::kTile;    // pixels per block side
     static constexpr int S = K * kTile;          // points per block side
     static constexpr size_t kPlane = size_t(S) * S;
@@ -545,7 +545,7 @@ private:
     // A form that only paints: each of its commands' textures at the nearest texel of each point (or, in a texel
     // two commands share, the sample nearest to it), composited onto level lv with the command's blend mode.
     void leaf(uint32_t dl, const Mat& M, int lv, int x0, int y0, int x1, int y1) {
-        const Leaf* L = h_.pointLeaf(dl, M.scale() * K / K);  // as the general path asks, with K for its page's K
+        const Leaf* L = h_.pointLeaf(dl, M.scale() * K / Host::kPointK);
         if (!L) { fail_ = true; return; }
         if (L->n <= 0) return;
         const Mat Q = Host::invert(M).mul(Mat{L->k, 0, 0, L->k, -L->box[0] * L->k + L->ox, -L->box[1] * L->k + L->oy});

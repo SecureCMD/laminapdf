@@ -505,15 +505,6 @@ extension Document {
     /// The document has edits not saved yet.
     public var isDirty: Bool { (try? lp_document_is_dirty(handle.get())) ?? 0 != 0 }
 
-    /// Limits the groups blended point by point, for the renders that start after the call: the memory their textures
-    /// may take, in bytes, and their work, in points evaluated (0: the default of each, 512 MB and 4e11). A page that
-    /// would need more draws them with fewer points or coarser textures. Throws `.argument` for a negative or
-    /// non-finite work.
-    public func setPointLimits(textureBytes: Int, work: Double = 0) throws {
-        guard textureBytes >= 0 else { throw LeyendaError(status: .argument, message: "negative texture size") }
-        try check(lp_document_set_point_limits(try handle.get(), textureBytes, work))
-    }
-
     /// Takes back the newest edit (annotations, form field values, pages); returns the page it changed, or nil
     /// when it changed none. Throws `.argument` when there is nothing to take back.
     @discardableResult

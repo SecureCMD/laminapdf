@@ -180,8 +180,6 @@ internal unsafe struct OpenOptions
     public void* progress_user;
     public uint strict;
     public uint compat;
-    public nuint point_texture_bytes;
-    public double point_work;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -1228,7 +1226,6 @@ internal static unsafe partial class Native
     [LibraryImport(Lib)] internal static partial ulong lp_document_page_generation(DocumentHandle doc, int page);
     [LibraryImport(Lib)] internal static partial int lp_document_is_dirty(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial Status lp_document_set_strict(DocumentHandle doc, uint bits);
-    [LibraryImport(Lib)] internal static partial Status lp_document_set_point_limits(DocumentHandle doc, nuint textureBytes, double work);
     [LibraryImport(Lib)] internal static partial uint lp_document_strict(DocumentHandle doc);
     [LibraryImport(Lib)] internal static partial Status lp_document_set_compat(DocumentHandle doc, uint bits);
     [LibraryImport(Lib)] internal static partial uint lp_document_compat(DocumentHandle doc);

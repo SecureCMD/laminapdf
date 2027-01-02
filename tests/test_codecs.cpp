@@ -18,9 +18,14 @@
 #include "content/parlex.h"
 #include "cpu/thread_limit.h"
 #include "fastpath/fast_reduce.h"
+#include "image/for_rows.h"
 #include "image/jpx.h"
 #include "syntax/filters.h"
 #include "openjpeg.h"
+#include "pdf_builder.h"
+#include <leyendapdf/leyendapdf.h>
+#include <atomic>
+#include <mutex>
 #include "fixtures/generated.inc"
 
 using namespace leyenda;
@@ -357,6 +362,102 @@ std::vector<uint8_t> encodeJ2k(int w, int h, int nc, int tile, OPJ_PROG_ORDER pr
 }
 
 }  // namespace
+
+TEST_CASE("forRows: every row once, in bands in order; small images and one thread run on the caller") {
+    using leyenda::forRows;
+    using leyenda::kForRowsMinPx;
+    const int cores = leyenda::ThreadLimit::threads(1024);
+    for (int h : {1, 7, 1000, 4097}) {
+        for (int64_t px : {int64_t(0), kForRowsMinPx - 1, kForRowsMinPx * 2, kForRowsMinPx * 3 + 5, kForRowsMinPx * 1000}) {
+            std::vector<std::atomic<int>> seen(static_cast<size_t>(h));
+            std::mutex mu;
+            std::vector<std::pair<int, int>> bands;
+            forRows(h, px, [&](int y0, int y1) {
+                for (int y = y0; y < y1; ++y) seen[size_t(y)]++;
+                std::lock_guard<std::mutex> lk(mu);
+                bands.push_back({y0, y1});
+            });
+            int once = 0;
+            for (auto& v : seen) once += v.load() == 1;
+            CHECK_EQ(once, h);
+            std::sort(bands.begin(), bands.end());
+            for (size_t i = 0; i < bands.size(); ++i) {
+                CHECK(bands[i].first < bands[i].second);
+                CHECK(bands[i].first == (i ? bands[i - 1].second : 0));
+            }
+            const int64_t want = std::min<int64_t>({int64_t(cores), std::max<int64_t>(1, px / kForRowsMinPx), int64_t(h)});
+            CHECK_EQ(int64_t(bands.size()), want);
+        }
+    }
+    int calls = 0;
+    forRows(0, kForRowsMinPx * 8, [&](int, int) { ++calls; });
+    CHECK_EQ(calls, 0);
+    {
+        const leyenda::ThreadLimit one(1);
+        const std::thread::id me = std::this_thread::get_id();
+        bool here = true;
+        forRows(1000, kForRowsMinPx * 64, [&](int y0, int y1) {
+            ++calls;
+            here = here && std::this_thread::get_id() == me && y0 == 0 && y1 == 1000;
+        });
+        CHECK_EQ(calls, 1);
+        CHECK(here);
+    }
+}
+
+TEST_CASE("jpx: gray, RGB and CMYK images converted in bands of rows give the pixels of one thread") {
+    // Each picture is drawn 1:1 over a page of its size, so every decoded sample reaches a pixel: rendered with
+    // one thread, the rows are converted in one piece; with the machine's threads, in bands.
+    using leyenda::test::PdfBuilder;
+    using leyenda::test::streamObj;
+    const int w = 733, h = 611;  // 447863 pixels: three bands or more where there are the cores
+    struct Case { int nc; const char* cs; };
+    for (const Case c : {Case{1, "/DeviceGray"}, Case{3, "/DeviceRGB"}, Case{4, "/DeviceCMYK"}}) {
+        const std::vector<uint8_t> j2k = encodeJ2k(w, h, c.nc, 256, OPJ_LRCP, false, false, false);
+        CHECK(!j2k.empty());
+        if (j2k.empty()) continue;
+        const std::string W = std::to_string(w), H = std::to_string(h);
+        PdfBuilder pb;
+        pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+        pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + W + " " + H + "] /Contents 4 0 R "
+               "/Resources << /XObject << /Im 5 0 R >> >> >>");
+        pb.add(streamObj("", "q " + W + " 0 0 " + H + " 0 0 cm /Im Do Q"));
+        pb.add(streamObj("/Type /XObject /Subtype /Image /Width " + W + " /Height " + H + " /BitsPerComponent 8 "
+                         "/ColorSpace " + c.cs + " /Filter /JPXDecode",
+                         std::string(j2k.begin(), j2k.end())));
+        const std::string pdf = pb.build();
+        auto draw = [&](int threads) {
+            std::vector<uint32_t> px(size_t(w) * h, 0);
+            lp_context* ctx = nullptr;
+            lp_document* doc = nullptr;
+            lp_page* page = nullptr;
+            bool ok = lp_context_create(nullptr, &ctx) == LP_OK &&
+                      lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK &&
+                      lp_page_load(doc, 0, nullptr, &page) == LP_OK;
+            if (ok) {
+                lp_render_params rp;
+                lp_render_params_init(&rp);
+                const double m[6] = {1, 0, 0, -1, 0, double(h)};
+                std::copy(m, m + 6, rp.matrix);
+                rp.threads = threads;
+                lp_bitmap bm = {reinterpret_cast<unsigned char*>(px.data()), w, h, size_t(w) * 4, LP_RGBA8};
+                ok = lp_page_render(page, &rp, &bm) == LP_OK;
+            }
+            lp_page_close(page);
+            lp_document_close(doc);
+            lp_context_destroy(ctx);
+            CHECK(ok);
+            return px;
+        };
+        const std::vector<uint32_t> one = draw(1), all = draw(0);
+        size_t inked = 0, differ = 0;
+        for (size_t i = 0; i < one.size(); ++i) inked += (one[i] & 0xffffffu) != 0xffffffu, differ += one[i] != all[i];
+        CHECK_MSG(inked > one.size() / 2, c.cs);  // the picture is there
+        CHECK_MSG(differ == 0, c.cs);
+        CHECK_MSG(draw(2) == one, c.cs);
+    }
+}
 
 TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples of one decode") {
     struct Case { int w, h, nc, tile; OPJ_PROG_ORDER prog; bool tp, poc, lossless; };

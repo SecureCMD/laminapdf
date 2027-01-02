@@ -163,7 +163,7 @@ enum {
                                        /* there, up to 2^24 operators (with it, 2^27)                               */
     LP_STRICT_POINT_BLEND = 16,        /* groups with a blend mode that is not linear (Darken, Difference, the non- */
                                        /* separable modes...) over detail finer than a pixel are blended point by   */
-                                       /* point, at 8 x 8 points per pixel, rather than from each pixel's mean      */
+                                       /* point, at 12 x 12 points per pixel, rather than from each pixel's mean    */
                                        /* colour: closer to the infinitely fine result, slower. Now the default:    */
                                        /* the bit applies it even under LP_COMPAT_POINT_BLEND_MEAN. Read at render  */
                                        /* time                                                                      */

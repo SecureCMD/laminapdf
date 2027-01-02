@@ -3397,14 +3397,21 @@ TEST_CASE("render: shadings use the blend mode of the graphics state") {
 }
 
 TEST_CASE("render: content left out at a limit is reported") {
-    // A form that draws itself 70 levels deep (through distinct objects, so not a cycle) passes the form depth.
+    // Isolated groups at half opacity 200 levels deep (distinct objects, so not a cycle) pass the group depth. Plain
+    // forms that deep are drawn whole.
     std::vector<std::string> forms;
-    for (int k = 0; k < 70; ++k)
-        forms.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F "
-                                  + std::to_string(6 + k) + " 0 R >> >>", k == 69 ? "0 0 1 1 re f" : "/F Do"));
-    Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", forms));
-    CHECK((r.pd.dropped & kDropFormDepth) != 0);
-    CHECK(droppedNames(r.pd.dropped) == "form-depth");
+    std::vector<std::string> groups;
+    for (int k = 0; k < 200; ++k) {
+        const std::string head = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /G << /ca 0.5 "
+                                 ">> >> /XObject << /F " + std::to_string(6 + k) + " 0 R >> >>";
+        forms.push_back(streamObj(head, k == 199 ? "0 0 1 1 re f" : "/F Do"));
+        groups.push_back(streamObj(head + " /Group << /S /Transparency /I true >>", k == 199 ? "0 0 1 1 re f" : "0 0 50 50 re f /G gs /F Do"));
+    }
+    CHECK(render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", forms)).pd.dropped == 0);
+    Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", groups));
+    CHECK(r.ok);
+    CHECK(r.pd.dropped == 0);
+    CHECK(droppedNames(r.st.dropped) == "group-depth");
     CHECK(droppedNames(kDropMeshSize | kDropGroupDepth) == "mesh-size,group-depth");
     Rendered ok = render(onePage("0 0 1 1 re f"));
     CHECK(ok.pd.dropped == 0 && ok.st.dropped == 0);
@@ -7976,8 +7983,9 @@ TEST_CASE("render: forty forms with groups nested in each other draw the innermo
 
 #if __has_include(<pthread.h>)
 #include <pthread.h>
-TEST_CASE("render: three hundred nested forms are cut on a 512 KB thread without running out of stack") {
-    // The interpreter's stack guard, not the depth count, has to stop this before a small thread's stack ends.
+TEST_CASE("render: three hundred nested forms are drawn from a 512 KB thread without running out of stack") {
+    // The interpreter's stack guard stops the first reading before a small thread's stack ends; the page is then
+    // read again on a large one.
     struct Job {
         std::string pdf;
         Rendered r;
@@ -7999,8 +8007,9 @@ TEST_CASE("render: three hundred nested forms are cut on a 512 KB thread without
     pthread_attr_destroy(&at);
     if (!started) return;
     CHECK(job.r.ok);
-    CHECK((job.r.pd.dropped & kDropFormDepth) != 0);
-    CHECK(job.r.at(5, 5) == 0xff0000ffu);  // the page is still drawn
+    CHECK(job.r.pd.dropped == 0);
+    CHECK(job.r.at(5, 5) == 0xff0000ffu);
+    CHECK(job.r.at(50, 50) == 0xffff0000u);  // the innermost form
 }
 
 TEST_CASE("render: sixty-four nested forms are drawn whole on a 512 KB thread") {
@@ -9540,15 +9549,14 @@ TEST_CASE("render: Type 3 glyphs follow the invisible text rendering mode only")
     CHECK(darkest(render(onePage("3 Tr 0 g BT /F1 60 Tf 10 20 Td (H) Tj ET", font))) == 255);
 }
 
-
-TEST_CASE("render: strict deep nesting draws three hundred nested forms whole") {
+TEST_CASE("render: three hundred nested forms are drawn whole, strict deep nesting or not") {
     for (int n : {300, 1000}) {
         const std::string pdf = nestedForms(n, "");
         const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictDeepNesting));
         CHECK(plain.ok);
         CHECK(strict.ok);
-        CHECK((plain.pd.dropped & kDropFormDepth) != 0);
-        CHECK(plain.at(50, 50) == 0xff0000ffu);   // cut: the red page shows
+        CHECK(plain.pd.dropped == 0);
+        CHECK(plain.px == strict.px);
         CHECK(strict.pd.dropped == 0);
         CHECK(strict.at(50, 50) == 0xffff0000u);  // the innermost form's blue
         CHECK(strict.at(5, 5) == 0xff0000ffu);
@@ -9557,7 +9565,7 @@ TEST_CASE("render: strict deep nesting draws three hundred nested forms whole") 
     // Groups drawn whole at opacity 1 nest as deep.
     const std::string groups = nestedForms(300, "/Group << /S /Transparency /I true >>");
     const Rendered g0 = render(groups), g1 = render(groups, strictSetup(kStrictDeepNesting));
-    CHECK(g0.at(50, 50) == 0xff0000ffu);
+    CHECK(g0.px == g1.px);
     CHECK(g1.pd.dropped == 0);
     CHECK(g1.at(50, 50) == 0xffff0000u);
     // Within the limit, the same pixels either way.
@@ -9565,8 +9573,7 @@ TEST_CASE("render: strict deep nesting draws three hundred nested forms whole") 
     CHECK(render(pdf).px == render(pdf, strictSetup(kStrictDeepNesting)).px);
 }
 
-TEST_CASE("render: strict deep nesting draws Type 3 glyphs nested in forms past the limit") {
-    // 100 forms, the last showing a Type 3 glyph: past the limit without strict.
+TEST_CASE("render: Type 3 glyphs nested in a hundred forms are drawn, strict deep nesting or not") {
     std::vector<std::string> objs;
     const int n = 100;
     for (int k = 0; k < n; ++k)
@@ -9580,7 +9587,8 @@ TEST_CASE("render: strict deep nesting draws Type 3 glyphs nested in forms past 
     const std::string pdf = onePage("1 0 0 rg 0 0 100 100 re f /F Do", "/XObject << /F 5 0 R >>", "", objs);
     // Objects: the forms 5 .. 4 + n, each naming the next; the font 5 + n; its glyph 6 + n.
     const Rendered plain = render(pdf), strict = render(pdf, strictSetup(kStrictDeepNesting));
-    CHECK(plain.at(50, 50) == 0xff0000ffu);
+    CHECK(plain.pd.dropped == 0);
+    CHECK(plain.px == strict.px);
     CHECK(strict.pd.dropped == 0);
     CHECK(strict.at(50, 50) == 0xffff0000u);
 }

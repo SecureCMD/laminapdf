@@ -2403,9 +2403,10 @@ TEST_CASE("c api: forms nested past the depth limit are reported as dropped, tho
         lp_context_destroy(ctx);
         return d;
     };
-    // Near the limit the interpreter's stack guard may cut sooner, by how much stack each level takes here.
+    // Past the levels this thread's stack holds, the page is read again on a larger one.
     CHECK(dropped(40) == 0);
-    CHECK(dropped(70) == LP_DROP_FORM_DEPTH);
+    CHECK(dropped(70) == 0);
+    CHECK(dropped(700) == 0);
 }
 
 TEST_CASE("c api: the strict profile is set at open, by size, and on the document") {
@@ -2611,25 +2612,15 @@ std::string nestedPage(Nest kind, int n) {
 TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a small stack") {
     // 512 KB: what a secondary thread has on macOS. Larger frames get a larger stack.
     const size_t stack = RELEASE_FRAMES ? size_t(512) << 10 : size_t(16) << 20;
-    constexpr uint32_t kForm = LP_DROP_FORM_DEPTH, kGroup = LP_DROP_GROUP_DEPTH, kMask = LP_DROP_MASK_DEPTH,
-                       kPattern = LP_DROP_PATTERN_DEPTH;
+    constexpr uint32_t kGroup = LP_DROP_GROUP_DEPTH, kPattern = LP_DROP_PATTERN_DEPTH;
     struct Case {
         Nest kind;
-        uint32_t plain, strict;  // what is reported dropped, without and with strict deep nesting
+        uint32_t dropped;  // what is reported dropped, with strict deep nesting and without
     };
     const Case cases[] = {
-        {Nest::Form, kForm, 0},
-        {Nest::Alpha, kForm | kGroup, kGroup},
-        {Nest::Isolated, kForm | kGroup, kGroup},
-        {Nest::Knockout, kForm | kGroup, kGroup},
-        {Nest::Multiply, kForm | kGroup, kGroup},
-        {Nest::Darken, kForm | kGroup, kGroup},
-        {Nest::Hue, kForm | kGroup, kGroup},
-        {Nest::SoftMask, kMask | kGroup, kGroup},
-        {Nest::Mix, kForm | kGroup, kGroup},
-        {Nest::Clip, kForm, 0},
-        {Nest::Type3, kForm, 0},
-        {Nest::Pattern, kPattern, kPattern},
+        {Nest::Form, 0},          {Nest::Alpha, kGroup}, {Nest::Isolated, kGroup}, {Nest::Knockout, kGroup},
+        {Nest::Multiply, kGroup}, {Nest::Darken, kGroup}, {Nest::Hue, kGroup},     {Nest::SoftMask, kGroup},
+        {Nest::Mix, kGroup},      {Nest::Clip, 0},       {Nest::Type3, 0},         {Nest::Pattern, kPattern},
     };
     struct Run {
         lp_document* doc;
@@ -2655,17 +2646,10 @@ TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a 
                 lp_page_close(page);
             }, &run));
             CHECK(run.drawn);
-            const uint32_t want = strict ? c.strict : c.plain;
 #if RELEASE_FRAMES
-            if (c.kind == Nest::SoftMask && !strict) {
-                // Each level is a mask and a form: which of their limits comes first depends on the frames.
-                CHECK((run.dropped & ~kForm & ~kMask) == (want & ~kForm & ~kMask));
-                CHECK((run.dropped & (kForm | kMask)) != 0);
-            } else {
-                CHECK(run.dropped == want);
-            }
+            CHECK(run.dropped == c.dropped);
 #else
-            CHECK((run.dropped != 0) == (want != 0));  // the levels that fit vary with the size of the frames
+            CHECK((run.dropped != 0) == (c.dropped != 0));  // the levels that fit vary with the size of the frames
 #endif
             lp_document_close(run.doc);
         }

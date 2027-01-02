@@ -556,7 +556,8 @@ public enum StrictSpec : uint
     DefaultColorSpaces = 2,
     /// <summary>No effect: Type 3 glyphs are always painted in every text rendering mode but the invisible mode 3, the only one that applies to them.</summary>
     Type3RenderModes = 4,
-    /// <summary>Forms, Type 3 glyphs and soft masks nest without the depth limit of 64.</summary>
+    /// <summary>Every page is read on a thread with a large stack, rather than only those whose forms, Type 3 glyphs or soft
+    /// masks nest past 64 levels.</summary>
     DeepNesting = 8,
     /// <summary>Groups with a nonlinear blend mode over detail finer than a pixel are blended point by point rather
     /// than from each pixel's mean colour: closer to the infinitely fine result, slower.</summary>

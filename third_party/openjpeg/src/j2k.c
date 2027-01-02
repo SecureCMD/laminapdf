@@ -11763,9 +11763,11 @@ opj_codestream_info_v2_t* j2k_get_cstr_info(void* j2k)
         l_tccp_info->cblkh = l_tccp->cblkh;
         l_tccp_info->cblksty = l_tccp->cblksty;
         l_tccp_info->qmfbid = l_tccp->qmfbid;
-        if (l_tccp->numresolutions < OPJ_J2K_MAXRLVLS) {
-            memcpy(l_tccp_info->prch, l_tccp->prch, l_tccp->numresolutions);
-            memcpy(l_tccp_info->prcw, l_tccp->prcw, l_tccp->numresolutions);
+        if (l_tccp->numresolutions <= OPJ_J2K_MAXRLVLS) {
+            memcpy(l_tccp_info->prch, l_tccp->prch,
+                   l_tccp->numresolutions * sizeof(OPJ_UINT32));
+            memcpy(l_tccp_info->prcw, l_tccp->prcw,
+                   l_tccp->numresolutions * sizeof(OPJ_UINT32));
         }
 
         /* quantization style*/

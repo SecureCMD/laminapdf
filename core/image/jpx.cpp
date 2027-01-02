@@ -131,15 +131,29 @@ void fillInfo(Codec& c, JpxInfo& info) {
     if (opj_codestream_info_v2_t* ci = opj_get_cstr_info(c.codec)) {
         if (const opj_tccp_info_t* tc = ci->m_default_tile_info.tccp_info) {
             info.levels = int(tc[0].numresolutions) - 1;
-            // Each resolution's subbands are cut in code-blocks; with the coarser levels they add up to about
-            // 4/3 of the finest one's count, set up whatever region or reduction is decoded.
+            // Each resolution is cut in precincts, and its subbands in code-blocks no larger than a precinct (half
+            // one past the lowest resolution), all set up whatever region or reduction is decoded: tiny precincts
+            // over a huge image make as many blocks as pixels.
             info.codeBlocks = 0;
+            const auto cells = [](int64_t n, int e) { return (n + (int64_t(1) << e) - 1) >> e; };
             for (OPJ_UINT32 i = 0; i < im->numcomps && i < ci->nbcomps; ++i) {
-                const int64_t cw = int64_t(1) << std::min<OPJ_UINT32>(tc[i].cblkw, 15);
-                const int64_t ch = int64_t(1) << std::min<OPJ_UINT32>(tc[i].cblkh, 15);
+                const opj_tccp_info_t& t = tc[i];
                 const int64_t dx = std::max<OPJ_UINT32>(1, im->comps[i].dx), dy = std::max<OPJ_UINT32>(1, im->comps[i].dy);
                 const int64_t w = (int64_t(info.w) + dx - 1) / dx, h = (int64_t(info.h) + dy - 1) / dy;
-                info.codeBlocks += ((w + cw - 1) / cw) * ((h + ch - 1) / ch) * 4 / 3;
+                const int res = int(std::clamp<OPJ_UINT32>(t.numresolutions, 1, OPJ_J2K_MAXRLVLS));
+                for (int r = 0; r < res; ++r) {
+                    const int down = res - 1 - r;
+                    const int64_t rw = cells(w, down), rh = cells(h, down);
+                    // Without the precinct flag the precincts are as large as they can be.
+                    const bool prc = t.csty & 0x01;
+                    const int px = prc ? int(std::min<OPJ_UINT32>(t.prcw[r], 15)) : 15;
+                    const int py = prc ? int(std::min<OPJ_UINT32>(t.prch[r], 15)) : 15;
+                    const int bandX = r ? std::max(px - 1, 0) : px, bandY = r ? std::max(py - 1, 0) : py;
+                    const int cbx = std::min(int(std::min<OPJ_UINT32>(t.cblkw, 15)), bandX);
+                    const int cby = std::min(int(std::min<OPJ_UINT32>(t.cblkh, 15)), bandY);
+                    const int64_t bw = r ? cells(rw, 1) : rw, bh = r ? cells(rh, 1) : rh;
+                    info.codeBlocks += cells(rw, px) * cells(rh, py) + (r ? 3 : 1) * cells(bw, cbx) * cells(bh, cby);
+                }
             }
         }
         opj_destroy_cstr_info(&ci);
@@ -279,7 +293,7 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
         hdr.numcomps = probe.image->numcomps;
     }
     if (info.w <= 0 || info.h <= 0) return false;
-    // Tiny code-blocks over a huge image: OpenJPEG sets every one of them up before decoding anything.
+    // Tiny code-blocks or precincts over a huge image: OpenJPEG sets every one of them up before decoding anything.
     if (info.codeBlocks > kMaxCodeBlocks) return false;
     reduce = std::clamp(reduce, 0, std::max(0, info.levels));
     {

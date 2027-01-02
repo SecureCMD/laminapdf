@@ -30,7 +30,7 @@ add_executable(leyenda_tests
   test_certinfo.cpp
   test_subset.cpp
   test_color_profiles.cpp)
-target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf Leyenda::turbojpeg)
+target_link_libraries(leyenda_tests PRIVATE Leyenda::core Leyenda::zlib Leyenda::lcms2 LeyendaPDF::leyendapdf Leyenda::turbojpeg Leyenda::openjp2)
 target_compile_definitions(leyenda_tests PRIVATE LEYENDA_TEST_FONT_DIR_BUILT="${LEYENDA_SUBSTITUTE_FONT_DIR}"
   LEYENDA_TEST_TMP_DIR_BUILT="${CMAKE_CURRENT_BINARY_DIR}")
 if(NOT LEYENDA_PATTERN_AREA_AVERAGE)

@@ -20,6 +20,7 @@
 #include "fastpath/fast_reduce.h"
 #include "image/jpx.h"
 #include "syntax/filters.h"
+#include "openjpeg.h"
 #include "fixtures/generated.inc"
 
 using namespace leyenda;
@@ -287,6 +288,111 @@ TEST_CASE("whole numbers: rounding and counting bits as the standard library doe
     CHECK(floorIntSat(inf) == INT_MAX && ceilIntSat(inf) == INT_MAX && floorIntSat(-inf) == INT_MIN && ceilIntSat(-inf) == INT_MIN);
     CHECK(floorIntSat(nan) == INT_MAX && ceilIntSat(nan) == INT_MAX);
     CHECK(bitsSet(0) == 0 && bitsSet(~uint64_t(0)) == 64);
+}
+
+namespace {
+
+// A JPEG 2000 codestream of a w x h test picture (nc components of 8 bits, smooth and noisy parts), in tiles
+// of tile x tile (0: one tile), with the given progression, tile-parts split by resolution when tp, and a
+// progression order change halfway through the resolutions when poc.
+std::vector<uint8_t> encodeJ2k(int w, int h, int nc, int tile, OPJ_PROG_ORDER prog, bool tp, bool poc, bool lossless) {
+    std::vector<opj_image_cmptparm_t> cp(static_cast<size_t>(nc));
+    for (auto& c : cp) {
+        c = opj_image_cmptparm_t{};
+        c.dx = c.dy = 1, c.w = OPJ_UINT32(w), c.h = OPJ_UINT32(h), c.prec = 8, c.sgnd = 0;
+    }
+    opj_image_t* im = opj_image_create(OPJ_UINT32(nc), cp.data(), nc == 3 ? OPJ_CLRSPC_SRGB : OPJ_CLRSPC_GRAY);
+    if (!im) return {};
+    im->x1 = OPJ_UINT32(w), im->y1 = OPJ_UINT32(h);
+    uint32_t r = 12345;
+    for (int c = 0; c < nc; ++c)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                r = r * 1103515245u + 12345u;
+                const int v = x < w / 2 ? (x * 3 + y * (c + 1)) & 255 : int(r >> 24);
+                im->comps[c].data[size_t(y) * w + x] = v;
+            }
+    opj_cparameters_t prm;
+    opj_set_default_encoder_parameters(&prm);
+    prm.prog_order = prog;
+    prm.numresolution = 5;
+    prm.irreversible = lossless ? 0 : 1;
+    prm.tcp_numlayers = 3;
+    prm.tcp_rates[0] = 40, prm.tcp_rates[1] = 10, prm.tcp_rates[2] = lossless ? 0 : 4;
+    prm.cp_disto_alloc = 1;
+    prm.tcp_mct = nc == 3 ? 1 : 0;
+    if (tile > 0) prm.tile_size_on = OPJ_TRUE, prm.cp_tdx = tile, prm.cp_tdy = tile;
+    if (tp) prm.tp_on = 1, prm.tp_flag = 'R';
+    if (poc) {
+        prm.numpocs = 2;
+        prm.POC[0] = {};
+        prm.POC[0].tile = 1, prm.POC[0].resno0 = 0, prm.POC[0].compno0 = 0, prm.POC[0].layno1 = 3, prm.POC[0].resno1 = 3;
+        prm.POC[0].compno1 = OPJ_UINT32(nc), prm.POC[0].prg1 = OPJ_RLCP;
+        prm.POC[1] = {};
+        prm.POC[1].tile = 1, prm.POC[1].resno0 = 3, prm.POC[1].compno0 = 0, prm.POC[1].layno1 = 3, prm.POC[1].resno1 = 5;
+        prm.POC[1].compno1 = OPJ_UINT32(nc), prm.POC[1].prg1 = OPJ_CPRL;
+    }
+    std::vector<uint8_t> out;
+    opj_codec_t* codec = opj_create_compress(OPJ_CODEC_J2K);
+    opj_stream_t* st = opj_stream_create(1 << 16, OPJ_FALSE);
+    opj_stream_set_user_data(st, &out, nullptr);
+    opj_stream_set_write_function(st, [](void* buf, OPJ_SIZE_T n, void* u) -> OPJ_SIZE_T {
+        auto* v = static_cast<std::vector<uint8_t>*>(u);
+        v->insert(v->end(), static_cast<uint8_t*>(buf), static_cast<uint8_t*>(buf) + n);
+        return n;
+    });
+    opj_stream_set_skip_function(st, [](OPJ_OFF_T n, void* u) -> OPJ_OFF_T {
+        auto* v = static_cast<std::vector<uint8_t>*>(u);
+        v->resize(v->size() + size_t(n));
+        return n;
+    });
+    opj_stream_set_seek_function(st, [](OPJ_OFF_T, void*) -> OPJ_BOOL { return OPJ_FALSE; });
+    const bool ok = opj_setup_encoder(codec, &prm, im) && opj_start_compress(codec, im, st) && opj_encode(codec, st) &&
+                    opj_end_compress(codec, st);
+    opj_stream_destroy(st);
+    opj_destroy_codec(codec);
+    opj_image_destroy(im);
+    if (!ok) out.clear();
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples of one decode") {
+    struct Case { int w, h, nc, tile; OPJ_PROG_ORDER prog; bool tp, poc, lossless; };
+    const Case cases[] = {
+        {1129, 793, 3, 256, OPJ_LRCP, false, false, false},   // a grid with partial tiles at the right and bottom
+        {1024, 768, 1, 128, OPJ_RPCL, true, false, false},    // tile-parts, resolution first
+        {900, 700, 3, 200, OPJ_PCRL, false, true, false},     // a progression order change in every tile
+        {777, 1001, 3, 160, OPJ_CPRL, true, false, true},     // reversible, component first
+        {300, 260, 1, 128, OPJ_LRCP, false, false, false},    // small: 3 x 3 tiles just over the least size
+        {800, 640, 3, 0, OPJ_LRCP, false, false, false},      // one tile: decoded whole either way
+    };
+    if (leyenda::jpxThreads() < 2) return;  // one core: nothing is decoded in pieces
+    for (const Case& c : cases) {
+        const std::vector<uint8_t> j2k = encodeJ2k(c.w, c.h, c.nc, c.tile, c.prog, c.tp, c.poc, c.lossless);
+        CHECK(!j2k.empty());
+        if (j2k.empty()) continue;
+        for (int reduce : {0, 1, 2}) {
+            leyenda::JpxImage whole, pieces;
+            {
+                const leyenda::ThreadLimit one(1);  // one thread: one decode of the whole image
+                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, whole));
+            }
+            {
+                const leyenda::ThreadLimit three(3);  // another cut: three threads
+                leyenda::JpxImage third;
+                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, third));
+                CHECK(third.px == whole.px);
+            }
+            CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, pieces));
+            CHECK_EQ(pieces.w, whole.w);
+            CHECK_EQ(pieces.h, whole.h);
+            CHECK_EQ(pieces.comps, whole.comps);
+            CHECK(!whole.px.empty());
+            CHECK(pieces.px == whole.px);
+        }
+    }
 }
 
 TEST_CASE("jpx: read raw, the palette is left for the PDF's own colour space") {

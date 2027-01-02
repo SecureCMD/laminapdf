@@ -1566,7 +1566,9 @@ else
 
 // ---- fonts
 {
-    using var doc = PdfDocument.Open(ctx, Build([
+    // without installed fonts: the substitutes' names are the same on every machine
+    using var own = new LeyendaContext(systemFonts: false);
+    using var doc = PdfDocument.Open(own, Build([
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR << /Font << /ZaDb 9 0 R >> >> >> >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /A 4 0 R /B 5 0 R /C 6 0 R >> >> >>",

@@ -22,7 +22,7 @@ public final class Context: @unchecked Sendable {
     ///   - systemFonts: draw a font that is not embedded with the same font installed on the device when
     ///     there is one, before the substitutes; off, the output is the same on every device.
     public init(threads: Int = 0, fontDirectory: String? = nil, cacheBudget: Int = 0,
-                diskCacheDirectory: String? = nil, diskCacheLimit: UInt64 = 0, systemFonts: Bool = false) throws {
+                diskCacheDirectory: String? = nil, diskCacheLimit: UInt64 = 0, systemFonts: Bool = true) throws {
         var options = lp_context_options()
         lp_context_options_init(&options)
         options.system_fonts = systemFonts ? 1 : 0

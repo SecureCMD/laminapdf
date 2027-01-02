@@ -5423,6 +5423,9 @@ TEST_CASE("fonts: installed fonts by PostScript name, then family and style") {
     CHECK_EQ(q("TimesNewRomanPS-ItalicMT").familyKey, std::string("timesnewroman"));
     CHECK_EQ(q("TimesNewRoman,Bold").familyKey, std::string("timesnewroman"));
     CHECK_EQ(q("Arial-Black").psKey, std::string("arialblack"));
+    CHECK_EQ(q("Arial-Black").familyKey, std::string("arialblack"));  // another family, not a style of Arial
+    CHECK_EQ(q("Helvetica-Narrow-Bold").familyKey, std::string("helveticanarrowbold"));
+    CHECK_EQ(q("Times-BoldItalic").familyKey, std::string("times"));
     const std::vector<SystemFace> faces = {{"a", "Arial-Black", "Arial Black", true, false},
                                            {"b", "Arial-BoldMT", "Arial", true, false},
                                            {"c", "ArialMT", "Arial", false, false}};
@@ -5471,6 +5474,11 @@ TEST_CASE("fonts: this platform's installed fonts answer by name") {
             CHECK((normName(f.psName) == q.psKey || normName(f.family) == q.familyKey));
             CHECK(!f.path.empty());
             ++found;
+            // Asked for by its own PostScript name, the same face comes back.
+            const FontQuery own = parseFontName(f.psName, f.bold, f.italic);
+            const std::vector<SystemFace> again = src->candidates(own);
+            const SystemFace* p = pickFace(again, own);
+            CHECK((p && p->psName == f.psName));
         }
     }
     std::printf("  installed fonts: %d faces for common names\n", found);

@@ -45,6 +45,7 @@ struct Doc {
         lp_context_options co;
         lp_context_options_init(&co);
         co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context_create(&co, &ctx);
         if (lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc) == LP_OK)
             lp_page_load(doc, 0, nullptr, &pg);

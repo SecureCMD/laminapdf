@@ -806,6 +806,7 @@ TEST_CASE("c api: text drawn exactly or fast, the same each time") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -1057,6 +1058,7 @@ TEST_CASE("c api: a font's glyphs added on one thread while another draws with i
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -1209,6 +1211,7 @@ TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers")
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     PdfBuilder a;
@@ -1492,6 +1495,7 @@ TEST_CASE("c api: visual diff of two pages") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     const std::string text = "BT /F1 14 Tf 20 150 Td (Total: 1,250 EUR) Tj ET ";
@@ -1719,6 +1723,7 @@ TEST_CASE("c api: loading a document in pieces") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
 

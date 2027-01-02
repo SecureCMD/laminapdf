@@ -1163,7 +1163,8 @@ private fun testForms(ctx: Context) {
     }
 }
 
-private fun testFonts(ctx: Context) {
+// Without installed fonts: the substitutes' names are the same on every machine.
+private fun testFonts() = Context(systemFonts = false).use { ctx ->
     val fontsPdf = pdf(
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -2922,7 +2923,7 @@ fun main(args: Array<String>) {
             testProgress(ctx)
             testPages(ctx)
             testForms(ctx)
-            testFonts(ctx)
+            testFonts()
             testSignatures(ctx)
             testContainers(ctx)
             testContainerSigning(ctx)

@@ -82,9 +82,9 @@ typedef struct lp_context_options {
     const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
                           /* missing; NULL = none. Best in a folder the system may clear and does not back up */
     uint64_t disk_cache_limit;  /* bytes the disk cache may use; 0 = 1 GB; least recently used go first    */
-    int system_fonts;     /* 1: a font that is not embedded is drawn with the same font installed on the     */
-                          /* device when there is one (same name and style), before the substitutes in       */
-                          /* font_dir. 0 (default): substitutes only, the same output on every device.       */
+    int system_fonts;     /* 1 (default): a font that is not embedded is drawn with the same font installed  */
+                          /* on the device when there is one (same name and style), before the substitutes   */
+                          /* in font_dir. 0: substitutes only, the same output on every device.              */
                           /* Installed fonts are found on Apple systems, Windows, Linux (fontconfig) and     */
                           /* Android; elsewhere this changes nothing.                                        */
 } lp_context_options;

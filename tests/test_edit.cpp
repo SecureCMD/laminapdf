@@ -420,6 +420,7 @@ TEST_CASE("edit: markup annotations of every kind, drawn, read, changed and save
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -629,6 +630,7 @@ TEST_CASE("edit: form fields filled, drawn and saved") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -835,6 +837,7 @@ TEST_CASE("edit: undo of markup and form values") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -1313,6 +1316,7 @@ TEST_CASE("edit: text boxes, typewriter, callouts, replace text") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;  // Helvetica, which the text is drawn in
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/edit-freetext.pdf";

@@ -2008,7 +2008,7 @@ private:
             }
             if (!dash && wdev >= 1.f && !pen_ && !p.strokeShade && coverStroke(d, c, M, hw, p.cap)) {
                 // fast path kFastCoverRows: one segment whose outline covers the clip's rows whole
-                composite(false, p.stroke, alpha);
+                composite(false, p.stroke, 1.f, alpha);
                 dotScale_ = 1.f;
                 sampling_ = combining_ = false;
                 return;
@@ -2144,7 +2144,7 @@ private:
             }
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             wideOp_ = wdev < 1.f && hw >= 0.5f * vpx_ - 1e-6f;  // drawn wider than it is: its samples are not its shape
-            composite(false, p.stroke, alpha);
+            composite(false, p.stroke, 1.f, alpha);
             wideOp_ = false;
             sampling_ = combining_ = false;
             shade_ = nullptr;
@@ -2427,7 +2427,7 @@ private:
             }
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
-            composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
+            composite(false, isStroke ? p.stroke : p.fill, 1.f, thinAlpha);
             sampling_ = combining_ = false;
             shade_ = nullptr;
         };
@@ -4697,14 +4697,17 @@ private:
         rmax_ = -1;
     }
 
-    void composite(bool eo, uint32_t color, float alpha) {
+    // alpha: the element's opacity besides its colour's; cov: coverage that thins it without being opacity (a line
+    // narrower than a pixel, fine dashes drawn solid at their mean). In a knockout group coverage is shape: the
+    // element replaces what is below in proportion to it, where opacity only changes what it replaces it with.
+    void composite(bool eo, uint32_t color, float alpha, float cov = 1.f) {
         const Clip& cl = clips_.back();
         alpha *= (color >> 24) / 255.f;
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         int cx0 = cl.x0, cx1 = cl.x1, cy0 = cl.y0 - Y0_, cy1 = cl.y1 - Y0_;
         auto rowPtr = [&](int r) { return rowAt(Y0_ + r); };
         const bool plain = mode_ == kBlendNormal && !grp_;
-        alpha = elementAlpha(alpha);
+        alpha = elementAlpha(alpha) * cov;
         const bool sink = sinking();
         // A fill of a clip chain (fast path): where it covers pixels whole and the clip is whole, it writes its
         // colour whatever was there (as Normal at alpha 1 does, on the page or in the page's own layer), so they

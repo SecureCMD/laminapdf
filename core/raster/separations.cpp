@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "raster/separations.h"
+#include "cpu/thread_limit.h"
 
 #include <algorithm>
 #include <atomic>
@@ -60,10 +61,11 @@ bool buildSeparations(Document& doc, const Page& page, const PageDL& pd, const I
     };
     {
         std::atomic<size_t> next{0};
-        auto worker = [&] {
+        auto worker = [&, limit = ThreadLimit::current()] {
+            const ThreadLimit keep(limit);
             for (size_t i; (i = next.fetch_add(1)) < todo.size();) one(i);
         };
-        const size_t nt = std::min<size_t>(todo.size(), std::max(1u, std::thread::hardware_concurrency()));
+        const size_t nt = std::min<size_t>(todo.size(), size_t(ThreadLimit::threads(1024)));
         std::vector<std::thread> ts;
         for (size_t t = 1; t < nt; ++t) ts.emplace_back(worker);
         worker();

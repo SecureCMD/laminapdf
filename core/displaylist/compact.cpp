@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "displaylist/display_list.h"
+#include "cpu/thread_limit.h"
 #include "fastpath/fast_short_paths.h"
 #include "cpu/per_thread.h"
 
@@ -442,15 +443,20 @@ void encodeRange(DL& d, CompactState& s) {
     s.done = uint32_t(d.cmds.size());
 }
 
-// Waits for the batch being encoded, if any, and puts its encoded commands in place.
-void settle(DL& d, CompactState& s) {
-    if (!s.job.joinable()) return;
-    s.job.join();
+// The encoded batch back over the commands it was copied from.
+void place(DL& d, CompactState& s) {
     std::copy(s.batch.begin(), s.batch.end(), d.cmds.begin() + s.batchFrom);
     s.done = s.batchFrom + uint32_t(s.batch.size());
     s.batch.clear();
     s.batchVerbs.clear();
     s.batchPts.clear();
+}
+
+// Waits for the batch being encoded, if any, and puts its encoded commands in place.
+void settle(DL& d, CompactState& s) {
+    if (!s.job.joinable()) return;
+    s.job.join();
+    place(d, s);
 }
 
 // Back to the raw encoding (a batch found coordinates the chosen quantum cannot hold): the encoded paths are
@@ -536,9 +542,15 @@ void compactPartial(DL& d) {
     d.rawReplaced();
     CompactState* sp = &s;  // lives as long as the DL holds it, and its destructor waits for the thread
     const float fs = d.fs;
-    s.job = std::thread([sp, fs] {
+    auto encode = [sp, fs] {
         encodeCmds(sp->batch.data(), uint32_t(sp->batch.size()), sp->batchVerbs.data(), sp->batchPts.data(), fs, *sp);
-    });
+    };
+    if (ThreadLimit::alone()) {
+        encode();
+        place(d, s);
+    } else {
+        s.job = std::thread(encode);
+    }
 }
 
 bool compactGrid(DL& d, float& q, int32_t& ox, int32_t& oy) {

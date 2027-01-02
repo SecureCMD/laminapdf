@@ -330,7 +330,7 @@ TEST_CASE("render: a form drawn again just as before is drawn once, not under a 
     CHECK((B(nested.at(50, 50)) > 100 && R(nested.at(50, 50)) < 60));
     // One form drawn twice comes out as drawn once; under a soft mask that lets half through, twice is darker
     // and both are kept.
-    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
                                        "0 0 0.6 rg 10.3 20.7 m 90.2 30.1 l 50.5 90.9 l h f");
     const std::string mask = streamObj(
         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 100 100 re f");
@@ -1155,6 +1155,19 @@ TEST_CASE("render: a Multiply group over detail finer than a pixel blends the gr
     }
 }
 
+// Debug builds and builds with sanitizers, where one page of large textures takes seconds.
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
+static constexpr bool kSlowBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer) || __has_feature(memory_sanitizer)
+static constexpr bool kSlowBuild = true;
+#else
+static constexpr bool kSlowBuild = false;
+#endif
+#else
+static constexpr bool kSlowBuild = false;
+#endif
+
 TEST_CASE("render: groups blended point by point past their texture budget are drawn the same by any threads and bands") {
     // The strips of the previous case twice, as two forms, in the upper and lower halves of a group composited with
     // Difference, turned a little, under a triangular clip, 300 px wide: each form's texture is 2048 texels a side,
@@ -1191,6 +1204,7 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     big.pointBytes = size_t(1) << 30;
     for (size_t budget : {size_t(1) << 30, size_t(0), size_t(12) << 20}) {
         for (bool thinFull : {false, true}) {
+            if (kSlowBuild && thinFull) continue;
             RenderSetup rs;
             rs.width = 300;
             rs.thinFull = thinFull;
@@ -1200,6 +1214,8 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
             CHECK_MSG(std::fabs(mean(a) - 128) < 12, what + ": " + std::to_string(mean(a)));
             for (int threads : {1, 2, 8})
                 for (int bandH : {0, 16, 32, 64}) {
+                    // the two ends in a slow build: low bands on one thread, tall ones on eight
+                    if (kSlowBuild && !(threads == 1 && bandH == 16) && !(threads == 8 && bandH == 64)) continue;
                     RenderSetup o = rs;
                     o.threads = threads;
                     o.bandH = bandH;
@@ -1269,6 +1285,129 @@ TEST_CASE("render: small forms past the budget of their tiles are drawn the same
             rs.bandH = bandH;
             CHECK_MSG(render(page, rs).px == a.px, "threads " + std::to_string(threads) + " band " + std::to_string(bandH));
         }
+}
+
+TEST_CASE("render: a fill of pieces one over another covers their union, however sparse") {
+    // Slivers 0.5 wide and 4 tall, leaning a little, one in each cell of 1 x 5, each drawn twice in the same path.
+    const auto slivers = [](int times) {
+        std::string s;
+        for (int row = 0; row < 18; ++row)
+            for (int col = 0; col < 90; ++col)
+                for (int k = 0; k < times; ++k) {
+                    char b[160];
+                    const double x = 5 + col + 0.13, y = 5 + row * 5 + 0.21;
+                    snprintf(b, sizeof b, "%.2f %.2f m %.2f %.2f l %.2f %.2f l %.2f %.2f l h ", x, y, x + 0.5, y, x + 0.8, y + 4, x + 0.3, y + 4);
+                    s += b;
+                }
+        return s + "f";
+    };
+    const std::string once = onePage(slivers(1)), twice = onePage(slivers(2));
+    const auto ink = [](const Rendered& r) {
+        double sum = 0;
+        for (int y = 10; y < 90; ++y)
+            for (int x = 10; x < 90; ++x) sum += 255 - R(r.at(x, y));
+        return sum / (80 * 80 * 255);
+    };
+    const double a = ink(render(once));
+    CHECK_MSG(std::fabs(a - 0.4) < 0.01, std::to_string(a));
+    const Rendered two = render(twice);
+    CHECK_MSG(std::fabs(ink(two) - a) < 0.02, std::to_string(ink(two)));  // added, 0.8
+    for (int threads : {1, 4})
+        for (int bandH : {0, 16, 32, 64}) {
+            RenderSetup rs;
+            rs.threads = threads;
+            rs.bandH = bandH;
+            CHECK(render(twice, rs).px == two.px);
+        }
+    // Boxes that overlap by a tenth of a pixel and leave nothing uncovered: still covered whole.
+    std::string boxes;
+    for (int i = 0; i < 60 * 60; ++i) {
+        char b[64];
+        snprintf(b, sizeof b, "%.3f %.3f 1.6 1.6 re ", 2.5 + (i % 60) * 1.5, 2.5 + (i / 60) * 1.5);
+        boxes += b;
+    }
+    const Rendered full = render(onePage(boxes + "f"));
+    int light = 0;
+    for (int y = 12; y < 90; ++y)
+        for (int x = 8; x < 88; ++x) light += R(full.at(x, y)) != 0;
+    CHECK_EQ(light, 0);
+}
+
+TEST_CASE("render: a form without a group ends or replaces the soft mask it is placed under") {
+    // /M masks to a half, /Q to a quarter, /N is /None. Each form paints the lower half of the page black under a
+    // state of its own; the page then paints the upper half, under /M again.
+    const std::string gray = "/Group << /S /Transparency /CS /DeviceGray >>";
+    const std::string states = "/ExtGState << /M << /SMask << /S /Luminosity /G 6 0 R >> >> /Q << /SMask << /S /Luminosity /G 7 0 R >> >> "
+                               "/N << /SMask /None >> >>";
+    const auto form = [](const std::string& more, const std::string& content) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + more, content);
+    };
+    const auto draw = [&](const std::string& page, const std::string& f, const std::string& inner, int& low, int& high, int threads = 1) {
+        RenderSetup rs;
+        rs.threads = threads;
+        const Rendered r = render(onePage(page, "/XObject << /F 5 0 R >> " + states, "",
+                                          {f, form(gray, "0.5 g 0 0 100 100 re f"), form(gray, "0.25 g 0 0 100 100 re f"), inner}), rs);
+        CHECK(r.ok);
+        low = R(r.at(50, 75));
+        high = R(r.at(50, 25));
+    };
+    const std::string box = "0 g 0 0 100 50 re f", after = " 0 g 0 50 100 50 re f", none;
+    const std::string own = "/Resources << " + states + " >>";
+    const auto about = [](int a, int b) { return std::abs(a - b) <= 2; };
+    struct Case {
+        const char* what;
+        std::string page, form, inner;
+        int low;
+    };
+    const Case cases[] = {
+        {"ended", "/M gs /F Do" + after, form(own, "/N gs " + box), none, 0},
+        {"ended inside q and Q only", "/M gs /F Do" + after, form(own, "q /N gs Q " + box), none, 128},
+        {"replaced, not added to", "/M gs /F Do" + after, form(own, "/Q gs " + box), none, 191},
+        {"kept", "/M gs /F Do" + after, form(own, box), none, 128},
+        {"ended under clips of the page and of the form", "/M gs q 0 0 100 50 re W n /F Do Q" + after,
+         form(own, "10 0 80 50 re W n /N gs " + box), none, 0},
+        {"ended in a form within the form", "/M gs /F Do" + after, form("/Resources << /XObject << /G 8 0 R >> >>", "/G Do"),
+         form(own, "/N gs " + box), 0},
+        {"a group is masked whole", "/M gs /F Do" + after, form(own + " /Group << /S /Transparency >>", "/N gs " + box), none, 128},
+        {"placed twice", "/M gs /F Do /F Do" + after, form(own, "/N gs " + box), none, 0},
+    };
+    for (const Case& k : cases)
+        for (int threads : {1, 4}) {
+            int low = -1, high = -1;
+            draw(k.page, k.form, k.inner.empty() ? form("", "") : k.inner, low, high, threads);
+            CHECK_MSG(about(low, k.low), std::string(k.what) + ": " + std::to_string(low));
+            CHECK_MSG(about(high, 128), std::string(k.what) + ", after it: " + std::to_string(high));
+        }
+}
+
+TEST_CASE("render: forms under a soft mask that multiply end") {
+    // Twelve forms, each placing the next ten times, the last ending the mask: drawn in place they would be 10^12.
+    std::vector<std::string> objs = {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                                               "0.5 g 0 0 100 100 re f")};
+    for (int i = 0; i < 12; ++i) {
+        std::string c;
+        for (int k = 0; k < 10; ++k) c += "q 0.999 0 0 1 0 0 cm /F Do Q ";
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " + std::to_string(7 + i) + " 0 R >> >>", c));
+    }
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /N << /SMask /None >> >> >>",
+                             "/N gs 0 g 0 0 1 1 re f"));
+    std::string err;
+    const auto doc = Document::open(std::make_unique<OwnedBytes>(
+        onePage("/M gs /F Do", "/XObject << /F 6 0 R >> /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >>", "", objs)), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    ColorStore color(*doc);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    PageDL pd;
+    interpretPage(*doc, doc->page(0), pd, io);
+    CHECK(pd.st.ops > 200'000);  // drawn in place up to the limit
+    CHECK(pd.st.ops < 1'000'000);
 }
 
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {

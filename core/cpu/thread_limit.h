@@ -3,6 +3,7 @@
 // How many threads a call may use, for code far below it that starts threads of its own.
 #pragma once
 #include <algorithm>
+#include <thread>
 
 namespace leyenda {
 
@@ -19,6 +20,10 @@ public:
 
     static int current() { return now_; }  // 0: none
     static int cap(int want) { return now_ > 0 ? std::min(want, now_) : want; }
+    // Whether the call may use no thread but its own.
+    static bool alone() { return now_ == 1; }
+    // The threads to split work over here: the machine's, no more than 'most' nor than the call may use. At least 1.
+    static int threads(int most) { return cap(int(std::clamp<unsigned>(std::thread::hardware_concurrency(), 1u, unsigned(most)))); }
 
 private:
     int was_;

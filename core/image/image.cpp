@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 // Image decoding (raw/Flate/LZW, DCT via libjpeg-turbo, JPX via OpenJPEG), colour conversion, masks, mips.
 #include "image/image.h"
+#include "cpu/thread_limit.h"
 #include "image/jpx.h"
+#include "cpu/whole.h"
 #include "color/cmyk.h"
 #include "color/color.h"
 #include "fastpath/fast_reduce.h"
@@ -15,6 +17,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -42,6 +45,13 @@ void unpackCodes(const uint8_t* row, int w, int bpc, uint8_t* out) {
     const int per = 8 / bpc, mask = (1 << bpc) - 1;
     for (int x = 0; x < w; ++x) out[x] = uint8_t((row[x / per] >> (8 - bpc * (x % per + 1))) & mask);
 }
+
+// The bits set in each byte.
+constexpr std::array<uint8_t, 256> kByteBits = [] {
+    std::array<uint8_t, 256> t{};
+    for (unsigned v = 0; v < 256; ++v) t[v] = uint8_t(std::popcount(v));
+    return t;
+}();
 
 // Unpacks one row of 'n' components at 'bpc' bits into normalized floats after applying Decode.
 void unpackRow(const uint8_t* row, int w, int comps, int bpc, const float* dmin, const float* dmax, float* out) {
@@ -121,7 +131,7 @@ bool hasAdobeMarker(const uint8_t* d, size_t n) {
 // decodes with a warning; the caller then decodes the image whole.
 constexpr int64_t kJpegParallelMin = int64_t(1) << 21;  // pixels from which an image is decoded in pieces
 bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* dst, int w, int h) {
-    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned hw = unsigned(ThreadLimit::threads(1024));
     if (hw < 2 || int64_t(w) * h < kJpegParallelMin || n < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
     size_t sofH = 0, sos = 0;
     int ri = 0, nf = 0, hmax = 1, vmax = 1;
@@ -1276,7 +1286,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
                         for (int b8 = 0; b8 < whole; ++b8) {
                             const unsigned byte = r[b8];
                             for (int g = 0; g < per; ++g)
-                                *o1++ += uint32_t(std::popcount((byte >> (8 - f * (g + 1))) & groupMask));
+                                *o1++ += uint32_t(kByteBits[(byte >> (8 - f * (g + 1))) & groupMask]);
                         }
                         x0 = whole * 8;
                     }
@@ -1285,7 +1295,12 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
                         uint32_t one = 0;
                         int x = x0;
                         for (; x < x1 && (x & 7); ++x) one += (r[x >> 3] >> (7 - (x & 7))) & 1;
-                        for (; x + 8 <= x1; x += 8) one += uint32_t(std::popcount(unsigned(r[x >> 3])));
+                        for (; x + 64 <= x1; x += 64) {
+                            uint64_t bits;
+                            std::memcpy(&bits, r + (x >> 3), 8);
+                            one += uint32_t(bitsSet(bits));
+                        }
+                        for (; x + 8 <= x1; x += 8) one += kByteBits[r[x >> 3]];
                         for (; x < x1; ++x) one += (r[x >> 3] >> (7 - (x & 7))) & 1;
                         *o1 += one;
                     }

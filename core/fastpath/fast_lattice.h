@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "cpu/fork_join.h"
+#include "cpu/thread_limit.h"
 
 namespace leyenda {
 
@@ -109,7 +110,7 @@ struct LatticeRows {
         auto whole = [](int k) { return k == 8 || k == 16 || k == 32; };
         const bool aligned = whole(bpc) && (nc == 0 || whole(bpcomp));
         const double* d = dec;
-        const int parts = int(std::clamp<size_t>((r1 - r0) / 32, 1, std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8)));
+        const int parts = int(std::clamp<size_t>((r1 - r0) / 32, 1, size_t(ThreadLimit::threads(8))));
         float boxes[8][4];
         auto run = [&](int part, auto&& get) {
             const size_t a = r0 + (r1 - r0) * size_t(part) / size_t(parts), e = r0 + (r1 - r0) * size_t(part + 1) / size_t(parts);

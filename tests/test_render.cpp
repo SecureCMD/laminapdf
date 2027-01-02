@@ -5628,6 +5628,24 @@ TEST_CASE("render: a tiny pattern cell half filled with another tiny pattern sho
     }
 }
 
+TEST_CASE("render: a pattern cell smaller than a pixel shows the exact mean of its area, curves included") {
+    // Cells of 100 units drawn a hundredth of a pixel wide, so each pixel is their average colour: white, with eight
+    // black discs of radius 9 (four Bezier arcs each), a black frame 3 wide along the edges and a block that falls
+    // between the pixels of any coarse grid. The discs keep their area however small the cell is drawn to average it.
+    std::string cell = "1 g 0 0 100 100 re f 0 g 3 w 1.5 1.5 97 97 re S 25.37 12.61 13 10 re f";
+    for (const char* at : {"-20 -36", "0 -36", "20 -36", "40 -36", "-20 -6", "0 -6", "20 -6", "40 -6"})
+        cell += std::string(" q 1 0 0 1 ") + at + " cm 44 81 m 44 85.9706 39.9706 90 35 90 c 30.0294 90 26 85.9706 26 81 c "
+                "26 76.0294 30.0294 72 35 72 c 39.9706 72 44 76.0294 44 81 c h f Q";
+    const Rendered r = render(onePage("/Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+        {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 "
+                   "/Resources << >> /Matrix [.01 0 0 .01 0 0]", cell)}));
+    CHECK(r.ok);
+    // the four arcs enclose pi r^2 to within 0.03 %
+    const double black = (1 - 0.94 * 0.94) + (130.0 + 8 * 3.14159265 * 81) / 1e4;
+    const double grey = 255.0 * (1 - black);
+    for (int k = 0; k < 3; ++k) CHECK(std::abs(int(r.at(50, 50) >> (8 * k) & 0xff) - grey) <= 0.75);
+}
+
 TEST_CASE("render: a turned pattern nested in a turned pattern is filtered once") {
     // Cells of 8 units turned 30 degrees, each a red square on stripes from a pattern turned 30 degrees more: drawn at
     // 200 px, the picture stays near the same page drawn 4 times finer and box-reduced (a nested tile filtered on

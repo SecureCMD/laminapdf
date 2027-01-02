@@ -658,7 +658,7 @@ public:
         // 11.4.7). Only blend modes painted onto the page itself can tell: then the page is drawn in a layer.
         // Annotations are not part of that group: they go over the page on its paper (a Difference over a
         // blank page shows), as mature readers draw them.
-        if (!pageBlends() || nest_ >= kMaxNest) {
+        if (!pageBlends() || nest_ >= maxNest()) {
             runTopIn(bin, M);
             return;
         }
@@ -848,8 +848,8 @@ private:
                 const bool needsLayer =
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)) ||
                            (grp_ && grp_->knockout) || (softMasked() && paintsSeveral(c.b)));
-                if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
-                if (needsLayer && nest_ < kMaxNest) {
+                if (needsLayer && nest_ >= maxNest()) st.dropped |= kDropGroupDepth;
+                if (needsLayer && nest_ < maxNest()) {
                     if (gi->alpha <= 0 && !(grp_ && grp_->knockout)) return;  // in a knockout group it still knocks out
                     DevBox fb{0, 0, float(W_), float(Y1_)};
                     if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
@@ -6472,9 +6472,15 @@ private:
         std::vector<MaskBuf> pool;
         int pendingFrom;
     };
-    static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
     // Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
     static constexpr int kListDepth = 64;
+    // Layers: as deep as the lists nest groups. A layer is one band of pixels, allocated on first use. While a soft
+    // mask is drawn, no deeper than 32: a mask whose group draws the masked content again draws it twice at each
+    // such level, and its cost doubles with every level the limit allows.
+    static constexpr int kMaxNest = kListDepth;
+    static constexpr int kMaxMaskNest = 32;
+    int maskNest_ = 0;  // soft masks being drawn
+    int maxNest() const { return maskNest_ > 0 ? kMaxMaskNest : kMaxNest; }
 
     // Only the rectangle [x0, x1) x [y0, y1) is cleared, drawn and read.
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
@@ -7820,7 +7826,7 @@ private:
     void renderSoftMask(Clip& cl, std::vector<uint8_t>& m, const uint8_t* pm, int sr0, int sr1) {
         const SoftMask& sm = pd_.softMasks[size_t(cl.soft)];
         if (sm.dl >= pd_.dls.size()) return;
-        if (nest_ >= kMaxNest) {
+        if (nest_ >= kMaxMaskNest) {
             st.dropped |= kDropGroupDepth;
             return;
         }
@@ -7836,8 +7842,10 @@ private:
             paints_ = glyphPaints_ = &pd_.paints;
             shadings_ = &pd_.shadings;
             groups_ = &pd_.groups;
+            ++maskNest_;
             for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
             flushTiny();
+            --maskNest_;
             std::tie(paints_, glyphPaints_, shadings_, groups_) = saved;
         }
         endLayer();

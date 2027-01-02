@@ -195,6 +195,9 @@ struct Shading {
     static constexpr uint8_t kTiling = 32;
     uint32_t cell = 0;
     float xstep = 0, ystep = 0;
+    // Patterns: the blend mode everything they paint is composited with; kMixedBlend: a cell with several.
+    static constexpr uint8_t kMixedBlend = 255;
+    uint8_t blend = kBlendNormal;
 };
 
 // Transparency group parameters of an Instance (alpha and blend mode in effect at the Do).

@@ -528,6 +528,7 @@ public:
         out_.annotFrom = uint32_t(out_.dls[0].cmds.size());
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
+        blendPatterns();
         if (opt_.progress && !cancelled_) opt_.progress->report(kStageContents, contentTotal_, contentTotal_, true);
     }
 
@@ -1605,7 +1606,11 @@ private:
         double m6[6] = {1, 0, 0, 1, 0, 0};
         numArray(d->get("Matrix"), m6, 6);
         Mat pm{m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]};
-        return shadingRef(c, *sh, pm.mul(c.baseCtm), true);
+        uint8_t blend = kBlendNormal;  // of the pattern's own graphics state
+        if (const Obj* g = d->get("ExtGState"))
+            if (const Dict* gd = doc_.resourceDictOf(*g))
+                if (const Obj* bm = gd->get("BM")) blend = blendMode(doc_.resolve(*bm));
+        return shadingRef(c, *sh, pm.mul(c.baseCtm), true, blend);
     }
 
     // Tiling pattern (8.7.3): the cell content becomes a sub-DL in pattern space. Uncoloured cells
@@ -1638,6 +1643,144 @@ private:
         }
         pendingTiles_.clear();
         tileDepth_ = 0;
+    }
+
+    // ---- blend modes of patterns
+    // What a pattern paints is composited with the page in the blend modes set inside it (8.7.3.1, 11.6.7). One
+    // mode for all of it becomes the mode of whatever is painted with the pattern. A fill whose cells use several
+    // is replaced by the copies of the cell it shows, clipped to it: each then meets the page in its own mode.
+    static constexpr double kMaxBlendCopies = 4096;  // of a fill; more keep the cell composited as a whole
+    size_t blendCopies_ = 0;                         // made so far, at most kMaxAllBlendCopies
+    static constexpr size_t kMaxAllBlendCopies = size_t(1) << 16;
+    std::unordered_map<uint32_t, int> cellBlend_;    // per list: a mode, or Shading::kMixedBlend
+
+    // The mode of the patterns a command paints with (Normal when its fill's and its stroke's are not the same).
+    int patternBlend(const Cmd& c) const {
+        if (c.op != Op::Path && c.op != Op::Glyphs && !(c.op == Op::Image && (c.flags & kStencil))) return kBlendNormal;
+        if (c.paint >= out_.paints.size()) return kBlendNormal;
+        const Paint& p = out_.paints[c.paint];
+        if (p.blend != kBlendNormal) return kBlendNormal;
+        auto of = [&](uint16_t r) { return r && r <= out_.shadings.size() ? int(out_.shadings[r - 1u].blend) : int(kBlendNormal); };
+        const bool image = c.op == Op::Image, fill = image || (c.flags & kFill), stroke = !image && (c.flags & kStroke);
+        if (fill && stroke) return of(p.fillShade) == of(p.strokeShade) ? of(p.fillShade) : int(kBlendNormal);
+        return fill ? of(p.fillShade) : stroke ? of(p.strokeShade) : int(kBlendNormal);
+    }
+
+    int cellBlend(uint32_t dl, int depth = 0) {
+        if (auto it = cellBlend_.find(dl); it != cellBlend_.end()) return it->second;
+        cellBlend_[dl] = kBlendNormal;  // a list that reaches itself
+        int mode = -1;
+        for (const Cmd& c : out_.dls[dl].cmds) {
+            int m;
+            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+                m = c.paint < out_.paints.size() ? int(out_.paints[c.paint].blend) : int(kBlendNormal);
+                if (m == kBlendNormal) m = patternBlend(c);
+            } else if (c.op == Op::Instance && c.b < out_.dls.size()) {
+                if ((c.flags & kGroup) && c.paint > 0 && c.paint <= out_.groups.size()) m = out_.groups[c.paint - 1].blend;
+                else m = depth < 16 ? cellBlend(c.b, depth + 1) : int(kBlendNormal);
+            } else {
+                continue;
+            }
+            if (mode < 0) mode = m;
+            if (m != mode) mode = Shading::kMixedBlend;
+            if (mode == Shading::kMixedBlend) break;
+        }
+        return cellBlend_[dl] = mode < 0 ? int(kBlendNormal) : mode;
+    }
+
+    void blendPatterns() {
+        bool any = false;
+        for (size_t k = out_.shadings.size(); k-- > 0;) {  // a pattern met in a cell comes after the cell's own
+            Shading& S = out_.shadings[k];
+            if (S.type == Shading::kTiling && S.cell < out_.dls.size()) S.blend = uint8_t(cellBlend(S.cell));
+            any |= S.blend != kBlendNormal;
+        }
+        if (!any) return;
+        for (size_t l = 0, lists = out_.dls.size(); l < lists; ++l)
+            for (size_t i = 0; i < out_.dls[l].cmds.size(); ++i) {
+                Cmd& c = out_.dls[l].cmds[i];
+                const int m = patternBlend(c);
+                if (m == kBlendNormal) continue;
+                if (m == Shading::kMixedBlend) {
+                    copiesOfCell(uint32_t(l), i);
+                    continue;
+                }
+                Paint p = out_.paints[c.paint];
+                p.blend = uint8_t(m);
+                c.paint = paintIndex(p);
+            }
+    }
+
+    // Replaces a fill with a tiling pattern (command i of list l) by the copies of the cell.
+    void copiesOfCell(uint32_t l, size_t i) {
+        const Cmd c = out_.dls[l].cmds[i];
+        if (c.op != Op::Path || (c.flags & (kStroke | kChunked)) || !(c.flags & kFill)) return;
+        const Paint& p = out_.paints[c.paint];
+        if ((p.fill >> 24) != 255) return;
+        const Shading& S = out_.shadings[p.fillShade - 1u];
+        const Mat pm = S.m;
+        const uint32_t cell = S.cell;
+        const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep), det = pm.a * pm.d - pm.b * pm.c;
+        const float bb[4] = {S.bbox[0], S.bbox[1], S.bbox[2], S.bbox[3]};
+        if (!(std::fabs(det) > 1e-30) || !std::isfinite(det) || !(bb[2] > bb[0]) || !(bb[3] > bb[1])) return;
+        const Box fb = out_.dls[l].box(c);
+        double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;  // the fill's box in pattern space
+        for (int k = 0; k < 4; ++k) {
+            const double x = fb[k & 1 ? 2 : 0] - pm.e, y = fb[k & 2 ? 3 : 1] - pm.f;
+            const double u = (pm.d * x - pm.c * y) / det, v = (pm.a * y - pm.b * x) / det;
+            u0 = std::min(u0, u), u1 = std::max(u1, u), v0 = std::min(v0, v), v1 = std::max(v1, v);
+        }
+        const double ka = std::ceil((u0 - bb[2]) / ax), kb = std::floor((u1 - bb[0]) / ax);
+        const double la = std::ceil((v0 - bb[3]) / ay), lb = std::floor((v1 - bb[1]) / ay);
+        const double n = (kb - ka + 1) * (lb - la + 1);
+        if (!(kb >= ka) || !(lb >= la) || !(n <= kMaxBlendCopies) || double(blendCopies_) + n > double(kMaxAllBlendCopies)) return;
+        blendCopies_ += size_t(n);
+        const uint8_t box[] = {uint8_t(Verb::Move), uint8_t(Verb::Line), uint8_t(Verb::Line), uint8_t(Verb::Line), uint8_t(Verb::Close)};
+        const uint32_t one = uint32_t(out_.dls.size()), all = one + 1;
+        out_.dls.resize(out_.dls.size() + 2);
+        {  // a copy: the cell within its box
+            DL& o = out_.dls[one];
+            o.setFrame(bb[0], bb[1], bb[2], bb[3]);
+            o.verbs.assign(box, box + 5);
+            for (float v : {bb[0], bb[1], bb[2], bb[1], bb[2], bb[3], bb[0], bb[3]}) o.pts.push_back(v);
+            Cmd push{Op::ClipPush, 0, 0, 0, 0, 5, 0, {}}, in{Op::Instance, 0, 0, 0, matIndex(one, Mat{}), cell, 0, {}};
+            o.setBox(push, bb[0], bb[1], bb[2], bb[3]);
+            o.setBox(in, bb[0], bb[1], bb[2], bb[3]);
+            o.cmds.push_back(push);
+            o.cmds.push_back(in);
+            o.cmds.push_back(Cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {}});
+        }
+        const DL& from = out_.dls[l];
+        DL& o = out_.dls[all];
+        o.setFrame(fb[0], fb[1], fb[2], fb[3]);
+        size_t np = 0;
+        for (uint32_t k = 0; k < c.b; ++k) {
+            const Verb v = Verb(from.verbs[c.a + k]);
+            o.verbs.push_back(from.verbs[c.a + k]);
+            np += v == Verb::Cubic ? 3 : v == Verb::Close ? 0 : 1;
+        }
+        for (size_t k = 0; k < np * 2; ++k) o.pts.push_back(from.pts[size_t(c.c) * 2 + k]);
+        const uint8_t cf = uint8_t((c.flags & kEvenOdd ? kClipEvenOdd : 0) | (c.flags & kOpposite ? kClipOpposite : 0));
+        Cmd push{Op::ClipPush, cf, 0, 0, 0, c.b, 0, {}};
+        o.setBox(push, fb[0], fb[1], fb[2], fb[3]);
+        o.cmds.push_back(push);
+        for (double y = la; y <= lb; ++y)
+            for (double x = ka; x <= kb; ++x) {
+                const Mat at = Mat{1, 0, 0, 1, x * ax, y * ay}.mul(pm);
+                float q[4] = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
+                for (int k = 0; k < 4; ++k) {
+                    const double px = bb[k & 1 ? 2 : 0], py = bb[k & 2 ? 3 : 1];
+                    const float X = float(at.a * px + at.c * py + at.e), Y = float(at.b * px + at.d * py + at.f);
+                    q[0] = std::min(q[0], X), q[1] = std::min(q[1], Y), q[2] = std::max(q[2], X), q[3] = std::max(q[3], Y);
+                }
+                Cmd in{Op::Instance, 0, 0, 0, matIndex(all, at), one, 0, {}};
+                o.setBox(in, q[0], q[1], q[2], q[3]);
+                o.cmds.push_back(in);
+            }
+        o.cmds.push_back(Cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {}});
+        Cmd in{Op::Instance, 0, c.ocg, 0, matIndex(l, Mat{}), all, 0, {}};
+        out_.dls[l].setBox(in, fb[0], fb[1], fb[2], fb[3]);
+        out_.dls[l].cmds[i] = in;
     }
 
     uint16_t tilingRef(Ctx& c, const Obj& ref, bool fill) {
@@ -1700,7 +1843,7 @@ private:
     }
 
     // ------------------------------------------------------------- shadings
-    std::map<std::tuple<uint64_t, double, double, double, double, double, double, bool>, uint16_t> shadeIdx_;
+    std::map<std::tuple<uint64_t, double, double, double, double, double, double, int>, uint16_t> shadeIdx_;
 
     template <int N>
     struct MeshV { float x, y; float c[N]; };
@@ -1752,17 +1895,18 @@ private:
 
     // Resolves a shading into PageDL::shadings (m: shading space -> DL space). Returns 1 + index, 0 if
     // unsupported. 'pattern': used as a shading pattern (Background applies).
-    uint16_t shadingRef(Ctx& c, const Obj& ref, const Mat& m, bool pattern) {
+    uint16_t shadingRef(Ctx& c, const Obj& ref, const Mat& m, bool pattern, uint8_t blend = kBlendNormal) {
         Obj sh = doc_.resolve(ref);
         const Dict* d = sh.t == ObjType::Strm ? sh.s->dict : sh.t == ObjType::Dct ? sh.d : nullptr;
         if (!d) return 0;
         uint64_t key = ref.t == ObjType::Ref ? ref.ref.num : uint64_t(reinterpret_cast<uintptr_t>(d));
-        auto ck = std::make_tuple(key ^ maskKey(), m.a, m.b, m.c, m.d, m.e, m.f, pattern);
+        auto ck = std::make_tuple(key ^ maskKey(), m.a, m.b, m.c, m.d, m.e, m.f, int(pattern) | blend << 1);
         if (auto it = shadeIdx_.find(ck); it != shadeIdx_.end()) return it->second;
         lastShadeInks_ = ~uint64_t(0);
         lastShadeUse_ = InkUse{};
         uint16_t r = buildShading(c, sh, d, m, pattern);
         if (r) {
+            out_.shadings[r - 1u].blend = blend;
             shadeInks_.resize(out_.shadings.size(), ~uint64_t(0));
             shadeInks_[r - 1u] = lastShadeInks_;
             shadeUse_.resize(out_.shadings.size());

@@ -1311,6 +1311,56 @@ TEST_CASE("render: groups blended point by point draw the same page every time, 
     }
 }
 
+TEST_CASE("render: paths that go over the same edges very many times draw as edge by edge") {
+    // Straight edges between a few points, 70,000 of them: lines across the page, and a walk on a coarse grid that
+    // comes back over its own edges and winds both ways. As fills and as clips, under both rules, each different edge
+    // drawn once with its count gives what the edges give one by one, but for what those round off. A path that does
+    // not repeat its edges, or has a curve, is drawn as ever.
+    const int n = kSlowBuild ? 66000 : 70000;
+    auto zigzag = [&](int step) {
+        std::string c = "0 0 m ";
+        for (int i = 0; i < n; ++i) c += std::to_string(i * step % 100) + (i & 1 ? " 100 l " : " 0 l ");
+        return c;
+    };
+    uint32_t seed = 99;
+    auto rnd = [&](uint32_t k) { seed = seed * 1664525u + 1013904223u; return int((seed >> 12) % k); };
+    std::string walk = "50 50 m ";
+    for (int i = 0, x = 50, y = 50; i < n; ++i) {
+        x = std::clamp(x + 7 * (rnd(3) - 1), 8, 92);
+        y = std::clamp(y + 7 * (rnd(3) - 1), 8, 92);
+        walk += std::to_string(x) + " " + std::to_string(y) + (i % 5000 == 4999 ? " m " : " l ");
+    }
+    std::string once = "0 0 m ";
+    for (int i = 0; i < n; ++i) once += std::to_string(rnd(100000) / 1000.0) + " " + std::to_string(rnd(100000) / 1000.0) + " l ";
+    struct Case { const char* name; std::string path; bool merged; };
+    const std::vector<Case> cases = {{"lines", zigzag(37), true},
+                                     {"walk", walk, true},
+                                     {"no repeats", once, false},
+                                     {"a curve", zigzag(37) + "10 10 20 90 90 20 c ", false}};
+    for (const Case& c : cases)
+        for (const char* op : {"h 1 0 0 rg f", "h 1 0 0 rg f*", "h W n 1 0 0 rg 0 0 100 100 re f", "h W* n 1 0 0 rg 0 0 100 100 re f"}) {
+            const std::string pdf = onePage(c.path + op);
+            RenderSetup off;
+            off.width = 150;
+            off.fastPaths = kFastAll & ~uint32_t(kFastRepeatedEdges);
+            const Rendered b = render(pdf, off);
+            CHECK_EQ(b.st.mergedFills, uint64_t(0));
+            for (int threads : {1, 4}) {
+                RenderSetup on = off;
+                on.fastPaths = kFastAll;
+                on.threads = threads;
+                const Rendered a = render(pdf, on);
+                const std::string what = std::string(c.name) + ", " + op + ", threads " + std::to_string(threads);
+                CHECK_MSG((a.st.mergedFills > 0) == c.merged, what + ": merged " + std::to_string(a.st.mergedFills));
+                if (!c.merged) CHECK_MSG(a.px == b.px, what);
+                int most = 0;
+                for (size_t i = 0; i < a.px.size(); ++i)
+                    most = std::max({most, std::abs(R(a.px[i]) - R(b.px[i])), std::abs(G(a.px[i]) - G(b.px[i])), std::abs(B(a.px[i]) - B(b.px[i]))});
+                CHECK_MSG(most <= 2, what + ": " + std::to_string(most) + " levels apart");
+            }
+        }
+}
+
 TEST_CASE("render: small forms held by copies of a larger one placed a little larger all get their tiles") {
     // A form of 60 small copies of a three-square form, too large for a tile itself, placed twice: at scale 1, and 3 % larger. The
     // two placements fall in one scale bin, but the small copies in them in two: each gets its tile, drawn once,

@@ -1282,7 +1282,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));
     if (!face && P.cid_ && P.coll_) {  // a Chinese, Japanese or Korean font from the system
         // The name decides (Latin words, or the ideographs in Shift-JIS, GBK or Big5); the flags only when it does not.
-        std::string low = P.name_;
+        std::string low = programGlyphName(P.name_);  // its bytes, escaped in the name or not (7.3.5)
         for (char& ch : low)
             if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
         auto any = [&](std::initializer_list<const char*> ws) {

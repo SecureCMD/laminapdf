@@ -237,15 +237,26 @@ void decodeLiteral(std::string_view raw, std::string& out) {
 }
 
 std::string_view keptName(const uint8_t* s, const uint8_t* e, std::pmr::memory_resource* mr) {
+    // Kept in one form: a byte outside ! to ~ as #XX, whether written so or as the byte itself (7.3.5: both are
+    // the same name).
     const size_t n = size_t(e - s);
-    const auto* h = static_cast<const uint8_t*>(n ? std::memchr(s, '#', n) : nullptr);
-    if (!h) return {reinterpret_cast<const char*>(s), n};
+    const uint8_t* h = s;
+    while (h < e && *h != '#' && *h < 0x7f) ++h;
+    if (h == e) return {reinterpret_cast<const char*>(s), n};
     static constexpr char kHex[] = "0123456789ABCDEF";
-    char* out = static_cast<char*>(mr->allocate(n, 1));
+    size_t raw = 0;
+    for (const uint8_t* q = h; q < e; ++q) raw += *q >= 0x7f;
+    char* out = static_cast<char*>(mr->allocate(n + 2 * raw, 1));
     size_t k = size_t(h - s);
     std::memcpy(out, s, k);
     for (const uint8_t* q = h; q < e; ++q) {
         int hi, lo;
+        if (*q >= 0x7f) {
+            out[k++] = '#';
+            out[k++] = kHex[*q >> 4];
+            out[k++] = kHex[*q & 15];
+            continue;
+        }
         if (*q != '#' || e - q < 3 || (hi = hexValue(char(q[1]))) < 0 || (lo = hexValue(char(q[2]))) < 0) {
             out[k++] = char(*q);
             continue;

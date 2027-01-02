@@ -24,6 +24,7 @@
 #include "content/far_path.h"
 #include "fastpath/fast_lattice.h"
 #include "fastpath/fast_mask_clips.h"
+#include "fastpath/fast_patches.h"
 #include "cpu/big_stack.h"
 #include "cpu/per_thread.h"
 #include "content/parlex.h"
@@ -57,6 +58,7 @@ namespace leyenda {
 
 // Compressed size from which a mesh shading stream is inflated as it is read rather than whole.
 constexpr size_t kMeshPipeMin = size_t(8) << 20;
+constexpr size_t kSplitVertices = size_t(1) << 12;  // lattice vertices from which they are read on several threads
 constexpr size_t kMaxLatticeVertices = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
 
 bool g_lexOnly = false;
@@ -2194,10 +2196,10 @@ private:
         if (byT) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric (or tint) range of the vertex data
         if (byT) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
         using V = MeshV<N>;
-        auto readV = [&](V& o) {
-            o.x = float(dec[0] + B.get(bpc) * (dec[1] - dec[0]));
-            o.y = float(dec[2] + B.get(bpc) * (dec[3] - dec[2]));
-            for (int i = 0; i < nc; ++i) o.c[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
+        auto readV = [&](V& o, MeshBits& in) {
+            o.x = float(dec[0] + in.get(bpc) * (dec[1] - dec[0]));
+            o.y = float(dec[2] + in.get(bpc) * (dec[3] - dec[2]));
+            for (int i = 0; i < nc; ++i) o.c[i] = float(dec[4 + 2 * i] + in.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
         };
         const size_t maxV = 3u << 21;          // triangle vertices (types 4, 6, 7): 75 MB
         const size_t maxLattice = kMaxLatticeVertices;  // lattice vertices (type 5): 400 MB with its levels
@@ -2282,14 +2284,90 @@ private:
             else triangle(a, b, cc);
         };
         int vbits = 2 * bpc + nc * bpcomp;
-        if (S.type == 4) {
+        // Fast path kFastMeshSplit: the same triangles, made on several threads. Not the separations' planes, whose
+        // colours are worked out on one, nor the triangles of curved colours, cut as the mesh so far allows.
+        const bool split = (opt_.fastPaths & kFastMeshSplit) && plane_ < 0 && !curved && ThreadLimit::threads(8) > 1;
+        bool wide = false;  // worked on by several threads
+        struct Count {
+            const bool& on;
+            uint64_t& n;
+            ~Count() { n += on; }
+        } count{wide, out_.st.splitMeshes};
+        // More of a large stream after the bits of B not read yet; false when there is none.
+        auto refill = [&](size_t bytes) { return B.src && B.more(bytes * 8); };
+        if (S.type == 4 && split) {
+            // Every record begins on a byte: a flag and a vertex. The vertices are worked out on the threads, and the
+            // flags tell which three make each triangle.
+            const size_t rec = (size_t(bpf + vbits) + 7) / 8, need = size_t(bpf + vbits);
+            std::vector<MeshE> v(3);  // the last three so far, then those of the records at hand
+            std::vector<uint32_t> tri;
+            uint32_t a = 0, b = 1, e = 2;
+            int have = 0;
+            for (bool any = B.has(int(need)); any && !(out_.dropped & kDropMeshSize);) {
+                const size_t left = B.n - (B.bit >> 3);
+                const size_t n = left * 8 < need ? 0 : (left * 8 - need) / (rec * 8) + 1;
+                const uint8_t* p0 = B.p + (B.bit >> 3);
+                v.resize(3 + n);
+                const int nt = MeshSplit::threads(n);
+                wide = wide || nt > 1;
+                forkJoin(nt, [&](int i) {
+                    MeshBits in{p0, left, 0, nullptr, {}};
+                    for (size_t k = n * size_t(i) / size_t(nt), k1 = n * size_t(i + 1) / size_t(nt); k < k1; ++k) {
+                        in.bit = k * rec * 8 + size_t(bpf);
+                        V nv{};
+                        readV(nv, in);
+                        v[3 + k] = prep(nv);
+                    }
+                });
+                tri.clear();
+                const size_t room = (maxV - std::min(maxV, S.tri.size() / 2) + 2) / 3;
+                MeshBits in{p0, left, 0, nullptr, {}};
+                for (size_t k = 0; k < n; ++k) {
+                    in.bit = k * rec * 8;
+                    const int f = int(in.raw(bpf) & 3);
+                    const uint32_t at = uint32_t(3 + k);
+                    if (f != 0 && have == 0) continue;
+                    if (f == 0 || have < 3) {
+                        if (f == 0 && have >= 3) have = 0;
+                        (have == 0 ? a : have == 1 ? b : e) = at;
+                        if (++have < 3) continue;
+                    } else if (f == 1) {
+                        a = b; b = e; e = at;
+                    } else {
+                        b = e; e = at;
+                    }
+                    if (tri.size() / 3 >= room) {
+                        out_.dropped |= kDropMeshSize;
+                        break;
+                    }
+                    tri.insert(tri.end(), {a, b, e});
+                }
+                const size_t base = S.tri.size() / 2;
+                S.tri.resize((base + tri.size()) * 2);
+                if (byT) S.triT.resize(base + tri.size());
+                else S.triC.resize(base + tri.size());
+                forkJoin(nt, [&](int i) {
+                    for (size_t k = tri.size() * size_t(i) / size_t(nt), k1 = tri.size() * size_t(i + 1) / size_t(nt); k < k1; ++k) {
+                        const MeshE& q = v[tri[k]];
+                        S.tri[(base + k) * 2] = q.x; S.tri[(base + k) * 2 + 1] = q.y;
+                        if (byT) S.triT[base + k] = q.t;
+                        else S.triC[base + k] = q.c;
+                    }
+                });
+                const MeshE last[3] = {v[a], v[b], v[e]};
+                std::copy(last, last + 3, v.begin());
+                a = 0, b = 1, e = 2;
+                B.bit += n * rec * 8;
+                any = B.bit <= B.n * 8 && refill(size_t(4) << 20) && B.has(int(need));
+            }
+        } else if (S.type == 4) {
             // other readers start each vertex on a byte boundary
             V va{}, vb{}, vc{};
             int have = 0;
             while (B.has(bpf + vbits)) {
                 int f = int(B.raw(bpf) & 3);  // only the two low bits count
                 V nv{};
-                readV(nv);
+                readV(nv, B);
                 B.align();
                 if (have < 3 && f != 0 && have == 0) continue;  // must start with a free vertex
                 if (f == 0 || have < 3) {
@@ -2310,7 +2388,7 @@ private:
                 row.clear();
                 for (int i = 0; i < vpr && B.has(vbits); ++i) {
                     row.emplace_back();
-                    readV(row.back());
+                    readV(row.back(), B);
                 }
                 if (row.size() < size_t(vpr)) break;
                 for (size_t i = 0; i + 1 < above.size(); ++i) {
@@ -2375,6 +2453,29 @@ private:
                 buildLatticeLevels(S);
                 return true;
             }
+            if (split && !reader && nc <= 8 && data.size() * 8 / size_t(vbits) >= kSplitVertices) {
+                LatticeRows in;
+                in.vpr = vpr; in.bpc = bpc; in.bpcomp = bpcomp; in.nc = nc; in.dec = dec;
+                in.byT = byT; in.t0 = t0; in.t1 = t1;
+                size_t rows = data.size() * 8 / rowBits;
+                if (rows > maxLattice / size_t(vpr)) {
+                    out_.dropped |= kDropMeshSize;
+                    rows = maxLattice / size_t(vpr);
+                }
+                if (rows < 2) {
+                    S.lattice.clear();
+                    return true;
+                }
+                wide = true;
+                L.h = int(rows);
+                L.xy.resize(rows * size_t(vpr) * 2);
+                if (byT) L.t.resize(rows * size_t(vpr));
+                else L.c.resize(rows * size_t(vpr));
+                in.read(data.data(), data.size(), 0, rows, L.xy, L.c, L.t, [&](const float* comp) { return colorOf(comp); });
+                std::copy(in.box, in.box + 4, S.latBox);
+                buildLatticeLevels(S);
+                return true;
+            }
             float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
             if (!reader) {  // the row count is known from the data size: no regrowth
                 const size_t rows = std::min(data.size() * 8 / rowBits, maxLattice / size_t(vpr));
@@ -2389,7 +2490,7 @@ private:
                 }
                 for (int i = 0; i < vpr; ++i) {
                     V nv{};
-                    readV(nv);
+                    readV(nv, B);
                     L.xy.push_back(nv.x);
                     L.xy.push_back(nv.y);
                     bx0 = std::min(bx0, nv.x); bx1 = std::max(bx1, nv.x);
@@ -2408,39 +2509,37 @@ private:
         } else {  // 6 Coons, 7 tensor
             const bool tensor = S.type == 7;
             struct P { float x, y; };
-            P pt[4][4] = {}, prevP[4][4] = {};
-            float col[4][N] = {}, prevC[4][N] = {};  // corners: 0 = p00, 1 = p03, 2 = p33, 3 = p30
             bool havePrev = false;
             // stream order of the 12 boundary points and 4 interior points
             static const int ord[16][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 3}, {2, 3}, {3, 3}, {3, 2},
                                            {3, 1}, {3, 0}, {2, 0}, {1, 0}, {1, 1}, {1, 2}, {2, 2}, {2, 1}};
-            auto readP = [&](P& o) {
-                o.x = float(dec[0] + B.get(bpc) * (dec[1] - dec[0]));
-                o.y = float(dec[2] + B.get(bpc) * (dec[3] - dec[2]));
+            auto readP = [&](P& o, MeshBits& in) {
+                o.x = float(dec[0] + in.get(bpc) * (dec[1] - dec[0]));
+                o.y = float(dec[2] + in.get(bpc) * (dec[3] - dec[2]));
             };
-            auto readC = [&](float* o) {
-                for (int i = 0; i < nc; ++i) o[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
+            auto readC = [&](float* o, MeshBits& in) {
+                for (int i = 0; i < nc; ++i) o[i] = float(dec[4 + 2 * i] + in.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
             };
-            while (B.has(bpf)) {
-                int f = int(B.raw(bpf) & 3);  // only the two low bits count
-                int npts = (f == 0 ? 12 : 8) + (tensor ? 4 : 0), ncol = f == 0 ? 4 : 2;
-                if (!B.has(npts * 2 * bpc + ncol * nc * bpcomp)) break;
-                if (f != 0 && !havePrev) break;
+            // The edge of the patch before that one of flag f shares, as its points and its corners.
+            static const int e[4][4][2] = {{}, {{0, 3}, {1, 3}, {2, 3}, {3, 3}},
+                                           {{3, 3}, {3, 2}, {3, 1}, {3, 0}},
+                                           {{3, 0}, {2, 0}, {1, 0}, {0, 0}}};
+            static const int ec[4][2] = {{0, 0}, {1, 2}, {2, 3}, {3, 0}};
+            auto points = [&](int f) { return (f == 0 ? 12 : 8) + (tensor ? 4 : 0); };
+            auto bitsAfterFlag = [&](int f) { return points(f) * 2 * bpc + (f == 0 ? 4 : 2) * nc * bpcomp; };
+            // One patch after its flag, given the one before it.
+            auto readPatch = [&](MeshBits& in, int f, P (&pt)[4][4], float (&col)[4][N], const P (&beforeP)[4][4], const float (&beforeC)[4][N]) {
                 int first = 0;
                 if (f != 0) {
                     // shared edge of the previous patch becomes p00..p03 and the colours c00, c03
-                    static const int e[4][4][2] = {{}, {{0, 3}, {1, 3}, {2, 3}, {3, 3}},
-                                                   {{3, 3}, {3, 2}, {3, 1}, {3, 0}},
-                                                   {{3, 0}, {2, 0}, {1, 0}, {0, 0}}};
-                    static const int ec[4][2] = {{0, 0}, {1, 2}, {2, 3}, {3, 0}};
-                    for (int k = 0; k < 4; ++k) pt[0][k] = prevP[e[f][k][0]][e[f][k][1]];
-                    std::copy(prevC[ec[f][0]], prevC[ec[f][0]] + nc, col[0]);
-                    std::copy(prevC[ec[f][1]], prevC[ec[f][1]] + nc, col[1]);
+                    for (int k = 0; k < 4; ++k) pt[0][k] = beforeP[e[f][k][0]][e[f][k][1]];
+                    std::copy(beforeC[ec[f][0]], beforeC[ec[f][0]] + nc, col[0]);
+                    std::copy(beforeC[ec[f][1]], beforeC[ec[f][1]] + nc, col[1]);
                     first = 4;
                 }
-                for (int k = first; k < 12; ++k) readP(pt[ord[k][0]][ord[k][1]]);
-                if (tensor) for (int k = 12; k < 16; ++k) readP(pt[ord[k][0]][ord[k][1]]);
-                for (int k = f == 0 ? 0 : 2; k < 4; ++k) readC(col[k]);
+                for (int k = first; k < 12; ++k) readP(pt[ord[k][0]][ord[k][1]], in);
+                if (tensor) for (int k = 12; k < 16; ++k) readP(pt[ord[k][0]][ord[k][1]], in);
+                for (int k = f == 0 ? 0 : 2; k < 4; ++k) readC(col[k], in);
                 if (!tensor) {  // Coons: interior points of the equivalent tensor patch
                     auto I = [&](int a0, int a1, int b0, int b1, int c0, int c1, int d0, int d1, int e0, int e1,
                                  int f0, int f1, int g0, int g1, int h0, int h1, int j0, int j1) {
@@ -2457,7 +2556,108 @@ private:
                     pt[2][1] = I(3, 0, 3, 1, 2, 0, 3, 3, 0, 0, 0, 1, 2, 3, 0, 3, 0, 0);
                     pt[2][2] = I(3, 3, 3, 2, 2, 3, 3, 0, 0, 3, 0, 2, 2, 0, 0, 0, 0, 0);
                 }
-                tessellate(pt, col, nc, curved, fillTriangle, prep, put, S);
+            };
+            if (split) {
+                struct Before { P p[4][4] = {}; float c[4][N] = {}; } before;  // the last patch of the bits dropped
+                std::vector<size_t> pos;    // where each patch at hand begins, and its flag
+                std::vector<uint8_t> flag;
+                for (bool any = B.has(bpf); any && S.tri.size() / 2 < maxV;) {
+                    pos.clear();
+                    flag.clear();
+                    MeshBits in{B.p, B.n, B.bit, nullptr, {}};
+                    bool over = false;  // nothing after this is drawn
+                    while (in.has(bpf)) {
+                        const size_t at = in.bit;
+                        const int f = int(in.raw(bpf) & 3);
+                        if (!in.has(bitsAfterFlag(f))) {
+                            in.bit = at;
+                            break;
+                        }
+                        if (f != 0 && !havePrev) {
+                            over = true;
+                            break;
+                        }
+                        in.bit += size_t(bitsAfterFlag(f));
+                        pos.push_back(at);
+                        flag.push_back(uint8_t(f));
+                        havePrev = true;
+                    }
+                    // The point (r, c) of a boundary, or the colour of a corner, of patch k: read where it is stored,
+                    // in that patch or in the one it takes its edge from.
+                    auto boundary = [&](size_t k, int r, int c) {  // k: 1 + the patch's place, 0 the one before all
+                        for (; k > 0; --k) {
+                            const int f = flag[k - 1];
+                            if (f == 0 || r != 0) {
+                                int i = 0;
+                                while (ord[i][0] != r || ord[i][1] != c) ++i;
+                                MeshBits b{B.p, B.n, pos[k - 1] + size_t(bpf) + size_t(i - (f ? 4 : 0)) * 2 * size_t(bpc), nullptr, {}};
+                                P q;
+                                readP(q, b);
+                                return q;
+                            }
+                            const int* to = e[f][c];
+                            r = to[0], c = to[1];
+                        }
+                        return before.p[r][c];
+                    };
+                    auto corner = [&](size_t k, int i, float* o) {
+                        for (; k > 0; --k) {
+                            const int f = flag[k - 1];
+                            if (f == 0 || i >= 2) {
+                                MeshBits b{B.p, B.n, pos[k - 1] + size_t(bpf) + size_t(points(f)) * 2 * size_t(bpc) +
+                                                         size_t(i - (f ? 2 : 0)) * size_t(nc) * size_t(bpcomp), nullptr, {}};
+                                readC(o, b);
+                                return;
+                            }
+                            i = ec[f][i];
+                        }
+                        std::copy(before.c[i], before.c[i] + nc, o);
+                    };
+                    auto upTo = [&](size_t k) {  // the boundary and the corners of the patch before k
+                        Before b;
+                        for (int i = 0; i < 12; ++i) b.p[ord[i][0]][ord[i][1]] = boundary(k, ord[i][0], ord[i][1]);
+                        for (int i = 0; i < 4; ++i) corner(k, i, b.c[i]);
+                        return b;
+                    };
+                    const size_t n = pos.size();
+                    const int nt = MeshSplit::threads(n);
+                    wide = wide || nt > 1;
+                    auto next = [&](size_t k, Before& b) {  // patch k, from the one before it
+                        MeshBits at{B.p, B.n, pos[k] + size_t(bpf), nullptr, {}};
+                        Before q;
+                        readPatch(at, flag[k], q.p, q.c, b.p, b.c);
+                        b = q;
+                    };
+                    const bool full = MeshSplit::append(S, n, maxV, nt, upTo,
+                        [&](size_t k, Before& b) {
+                            next(k, b);
+                            return patchGrid(b.p, b.c, nc, false, S).vertices();
+                        },
+                        [&](size_t k, Before& b, size_t at) {
+                            next(k, b);
+                            auto store = [&](const MeshE& v) {
+                                S.tri[at * 2] = v.x; S.tri[at * 2 + 1] = v.y;
+                                if (byT) S.triT[at] = v.t;
+                                else S.triC[at] = v.c;
+                                ++at;
+                            };
+                            tessellate(patchGrid(b.p, b.c, nc, false, S), b.p, b.c, nc, false, fillTriangle, prep, store);
+                        });
+                    if (over || full) break;
+                    before = upTo(n);
+                    B.bit = in.bit;
+                    any = refill(size_t(4) << 20) && B.has(bpf);
+                }
+                return true;
+            }
+            P pt[4][4] = {}, prevP[4][4] = {};
+            float col[4][N] = {}, prevC[4][N] = {};  // corners: 0 = p00, 1 = p03, 2 = p33, 3 = p30
+            while (B.has(bpf)) {
+                int f = int(B.raw(bpf) & 3);  // only the two low bits count
+                if (!B.has(bitsAfterFlag(f))) break;
+                if (f != 0 && !havePrev) break;
+                readPatch(B, f, pt, col, prevP, prevC);
+                tessellate(patchGrid(pt, col, nc, curved, S), pt, col, nc, curved, fillTriangle, prep, put);
                 std::copy(&pt[0][0], &pt[0][0] + 16, &prevP[0][0]);
                 std::copy(&col[0][0], &col[0][0] + 4 * N, &prevC[0][0]);
                 havePrev = true;
@@ -2495,9 +2695,13 @@ private:
         }
     }
 
-    template <class P, int N, class Fill, class Prep, class Put>
-    void tessellate(const P (&pt)[4][4], const float (&col)[4][N], int nc, bool curved, Fill& fill, Prep& prep, Put& put,
-                    Shading& S) {
+    // The grid a patch is cut in: its steps each way, and those its four edges need by themselves.
+    struct PatchGrid {
+        int NU, NV, eV0, eV1, eU0, eU1;
+        size_t vertices() const { return size_t(NU) * size_t(NV) * 6; }  // of its triangles
+    };
+    template <class P, int N>
+    static PatchGrid patchGrid(const P (&pt)[4][4], const float (&col)[4][N], int nc, bool curved, const Shading& S) {
         // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
         // the shading matrix): the patch on the other side of an edge works out the same number from the same
         // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
@@ -2511,11 +2715,13 @@ private:
             return steps(double(std::max(ex, ey)) * sc);
         };
         // edges: v = 0 and v = 1 run along u; u = 0 and u = 1 along v
-        const int eV0 = edgeSteps(pt[0][0], pt[1][0], pt[2][0], pt[3][0]), eV1 = edgeSteps(pt[0][3], pt[1][3], pt[2][3], pt[3][3]);
-        const int eU0 = edgeSteps(pt[0][0], pt[0][1], pt[0][2], pt[0][3]), eU1 = edgeSteps(pt[3][0], pt[3][1], pt[3][2], pt[3][3]);
-        int NU = std::max(eV0, eV1), NV = std::max(eU0, eU1);
+        PatchGrid r;
+        r.eV0 = edgeSteps(pt[0][0], pt[1][0], pt[2][0], pt[3][0]), r.eV1 = edgeSteps(pt[0][3], pt[1][3], pt[2][3], pt[3][3]);
+        r.eU0 = edgeSteps(pt[0][0], pt[0][1], pt[0][2], pt[0][3]), r.eU1 = edgeSteps(pt[3][0], pt[3][1], pt[3][2], pt[3][3]);
+        r.NU = std::max(r.eV0, r.eV1);
+        r.NV = std::max(r.eU0, r.eU1);
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
-        for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
+        for (auto& line : pt) for (auto& q : line) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
         // A parallelogram with its control points at the thirds and colours that vary linearly is drawn exactly by
         // two triangles, unless the space is not linear in RGB.
         if (!curved) {
@@ -2532,9 +2738,16 @@ private:
                 bool linear = true;
                 for (int k = 0; k < nc && linear; ++k)
                     linear = col[0][k] + col[2][k] == col[1][k] + col[3][k];
-                if (linear) NU = NV = 1;
+                if (linear) r.NU = r.NV = 1;
             }
         }
+        return r;
+    }
+
+    template <class P, int N, class Fill, class Prep, class Put>
+    static void tessellate(const PatchGrid& grid, const P (&pt)[4][4], const float (&col)[4][N], int nc, bool curved, Fill& fill,
+                           Prep& prep, Put& put) {
+        const int NU = grid.NU, NV = grid.NV;
         auto bern = [](float t, float* b) { float u = 1 - t; b[0] = u * u * u; b[1] = 3 * u * u * t; b[2] = 3 * u * t * t; b[3] = t * t * t; };
         using V = MeshV<N>;
         std::vector<V> g(size_t((NU + 1) * (NV + 1)));
@@ -2585,10 +2798,10 @@ private:
                 o.y = ay + (by - ay) * f;
             }
         };
-        snap(0, eV0, NU);
-        snap(1, eV1, NU);
-        snap(2, eU0, NV);
-        snap(3, eU1, NV);
+        snap(0, grid.eV0, NU);
+        snap(1, grid.eV1, NU);
+        snap(2, grid.eU0, NV);
+        snap(3, grid.eU1, NV);
         if (curved) {
             for (int j = 0; j < NV; ++j)
                 for (int i = 0; i < NU; ++i) {

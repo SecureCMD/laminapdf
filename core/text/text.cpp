@@ -38,10 +38,10 @@ void TextSink::glyph(uint32_t dl, const Quad& q, float size, const char32_t* u, 
     else l.push_back({kGlyphs, gi, 1, Mat{}});
 }
 
-void TextSink::appendPage(std::unique_ptr<TextSink> o, std::vector<uint16_t> fontMap) {
+void TextSink::appendPiece(uint32_t dl, std::unique_ptr<TextSink> o, std::vector<uint16_t> fontMap) {
     if (!o || o->lists_.empty() || o->lists_[0].empty()) return;
-    if (lists_.empty()) lists_.resize(1);
-    lists_[0].push_back({kPart, uint32_t(parts_.size()), 0, Mat{}});
+    if (dl >= lists_.size()) lists_.resize(size_t(dl) + 1);
+    lists_[dl].push_back({kPart, uint32_t(parts_.size()), 0, Mat{}});
     parts_.push_back({std::move(o), std::move(fontMap)});
 }
 

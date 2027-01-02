@@ -1253,7 +1253,7 @@ private:
             }
         };
         bounds();
-        const double far = FarPath::farOf(dl, c.dl == 0);
+        const double far = FarPath::farOf(dl, c.dl == 0 && !ofForm_);
         if (std::max({-x0, -y0, x1, y1}) >= far && bringNear(c, flags, far)) bounds();
         int windsBothWays = -1;  // fillWindsBothWays, worked out once for the fill and the clip
         auto bothWays = [&] {
@@ -3766,13 +3766,16 @@ private:
             else out_.dropped |= kDropFormDepth;
             return;
         }
+        const bool split = formParallel(s, dl, g0, uncolored);
         std::vector<uint8_t> buf;
-        auto t0 = std::chrono::steady_clock::now();
-        bool damaged = false;
-        doc_.decode(s, buf, true, &damaged);
-        if (damaged) problem(kProblemStreamData);
-        out_.st.decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        out_.st.contentBytes += buf.size();
+        if (!split) {
+            auto t0 = std::chrono::steady_clock::now();
+            bool damaged = false;
+            doc_.decode(s, buf, true, &damaged);
+            if (damaged) problem(kProblemStreamData);
+            out_.st.decodeMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            out_.st.contentBytes += buf.size();
+        }
         // No copy of g0 here: every byte of this frame is taken again at each level of nesting.
         const int baseDepth = g0.clipDepth;
         if (bb) {  // clip to BBox
@@ -3788,6 +3791,14 @@ private:
             Cmd cmd{Op::ClipPush, 0, 0, 0, v0, 5, p0, {}};
             { float tb[4]; transformBox(bbm, bb[0], bb[1], bb[2], bb[3], tb); d.setBox(cmd, tb); }
             d.cmds.push_back(cmd);
+        }
+        if (split) {
+            const bool in = inContents_;
+            inContents_ = false;  // progress is the page's contents'
+            out_.st.splitForms++;
+            runParallel({s}, s->len < ParallelLexer::kLarge, res, g0, dl, depth, bb != nullptr);
+            inContents_ = in;
+            return;
         }
         run(buf.data(), buf.size(), res, dl, g0, depth, baseDepth, uncolored, nullptr, bb != nullptr);
     }
@@ -4754,6 +4765,7 @@ private:
         float cq = 0;
         int32_t cox = 0, coy = 0;
         CompactPiece piece;
+        uint64_t textShown = 0, strokes = 0;
         bool compacted = false;
         bool done = false;  // under SegPool::mu
         uint64_t seq = 0;   // its place among the segments given out
@@ -4798,6 +4810,7 @@ private:
         uint32_t problems = 0, dropped = 0;
         bool overprint = false, cmykBlend = false, rgbBlend = false;
         uint64_t inkMarks = 0, inkLeaves = 0;
+        uint64_t text = 0, strokes = 0;  // see textShown_
     } placed_;
     // The path left unfinished by the segments in place (see takeCarry): changed by the placer, or by this
     // thread when it runs a segment the placer left to it or no segment waits.
@@ -4825,6 +4838,9 @@ private:
     // Contents that need this thread every few hundred operators (optional content, pattern colours) would wait
     // for a tiny segment each time: after one that ends early the next takes twice the operators to begin.
     uint32_t serialWait_ = 1;
+    uint32_t parDl_ = 0;       // the list the contents read on several threads draw in: the page's or a form's
+    float parFrame_[3] = {};   // its frame (fcx, fcy, fs)
+    bool ofForm_ = false;      // Worker: its list is a piece of a form's
     MaskClipCopies maskClips_;  // left by the segments in place, until the page's thread takes them
     int aborts_ = 0;           // segments in a row that had to be run here
     size_t maxSegs_ = 4;
@@ -4891,7 +4907,7 @@ private:
                 // The placer changes the page DL's compaction state: its grid is read when the placer is idle
                 // (no segment waiting). The grid does not change once made; when compaction is given up later,
                 // a piece encoded with it is not used and its raw paths are placed instead.
-                if (segs_.empty()) gridOk_ = compactGrid(out_.dls[0], gridQ_, gridOx_, gridOy_);
+                if (segs_.empty()) gridOk_ = parDl_ == 0 && compactGrid(out_.dls[0], gridQ_, gridOx_, gridOy_);
                 if (gridOk_) {
                     s->cq = gridQ_;
                     s->cox = gridOx_;
@@ -4945,6 +4961,8 @@ private:
         out_.rgbBlend |= placed_.rgbBlend;
         out_.inkMarks |= placed_.inkMarks;
         out_.inkLeaves |= placed_.inkLeaves;
+        textShown_ += placed_.text;
+        strokes_ += placed_.strokes;
         placed_ = Placed{};
     }
     uint64_t keepFrom(uint64_t at) {
@@ -5029,17 +5047,21 @@ private:
         o.text = s.text.get();
         o.color = color_;
         s.frag.dls.emplace_back();
-        s.frag.dls[0].setFrame(pageFrame_[0], pageFrame_[1], pageFrame_[2], pageFrame_[3]);
+        s.frag.dls[0].fcx = parFrame_[0];
+        s.frag.dls[0].fcy = parFrame_[1];
+        s.frag.dls[0].fs = parFrame_[2];
         Interp w(doc_, s.frag, o);
         w.stackTop_ = interpStackHere();  // this thread's own stack
         w.mode_ = Mode::Worker;
         w.parent_ = this;
+        w.ofForm_ = parDl_ != 0;
         w.curSeg_ = &s;
         w.segFonts_ = &s.fonts;
         w.compat_ = s.compat;
         w.cmykSpace_ = cmykSpace_;
         memcpy(w.pageFrame_, pageFrame_, sizeof pageFrame_);
         Ctx c = s.start;
+        c.dl = 0;  // its own
         const auto mine = [&s](FontInfo* f) -> FontInfo* {
             auto it = s.byInfo.find(f);
             return it == s.byInfo.end() ? nullptr : it->second;
@@ -5060,6 +5082,13 @@ private:
                 w.replay(c, *pc.ch, pc.ch->groups[i++]);
             }
         s.aborted = w.abort_ || w.cancelled_;
+        s.textShown = w.textShown_;
+        s.strokes = w.strokes_;
+        for (const Cmd& cmd : s.frag.dls[0].cmds)  // runs of shapes are not counted one by one
+            if ((cmd.op == Op::Path || cmd.op == Op::Glyphs) && (cmd.flags & kStroke)) {
+                ++s.strokes;
+                break;
+            }
         if (!s.aborted) {
             s.contOut = !c.verbs.empty() || c.contPath;
             s.tailExtends = c.contPath;
@@ -5139,7 +5168,7 @@ private:
     void place(Segment& s) {
         PageDL& f = s.frag;
         DL& fd = f.dls[0];
-        DL& d = out_.dls[0];
+        DL& d = out_.dls[parDl_];
         const uint32_t cmd0 = uint32_t(d.cmds.size()), v0 = uint32_t(d.verbs.size()), p0 = uint32_t(d.pts.size() / 2),
                        g0 = uint32_t(d.glyphs.size()), q0 = uint32_t(d.glyphPos.size());
         // The segment's paints follow the page's (a paint used by two segments is listed twice).
@@ -5161,6 +5190,12 @@ private:
             out_.paints.push_back(p);
         }
 
+        if (parDl_ != 0) {  // what a form covers, as setBox keeps it
+            for (int k = 0; k < 2; ++k) {
+                d.ext[k] = std::min(d.ext[k], fd.ext[k]);
+                d.ext[k + 2] = std::max(d.ext[k + 2], fd.ext[k + 2]);
+            }
+        }
         d.glyphs.insert(d.glyphs.end(), fd.glyphs.begin(), fd.glyphs.end());
         d.glyphPos.insert(d.glyphPos.end(), fd.glyphPos.begin(), fd.glyphPos.end());
         // Paints and glyphs as the page's; path geometry (raw only) after the page's raw paths.
@@ -5178,7 +5213,7 @@ private:
                     cmd.paint += paint0;
                     uint32_t mi;
                     memcpy(&mi, &fd.glyphPos[cmd.c], sizeof mi);
-                    const uint32_t gm = matIndex(0, fd.mats[mi]);
+                    const uint32_t gm = matIndex(parDl_, fd.mats[mi]);
                     memcpy(&d.glyphPos[q0 + cmd.c], &gm, sizeof gm);
                     cmd.a += g0;
                     cmd.c += q0;
@@ -5201,7 +5236,7 @@ private:
             }
         }
         if (opt_.text && s.text) {
-            opt_.text->appendPage(std::move(s.text), [&s](const void* k) -> const void* {
+            opt_.text->appendPiece(parDl_, std::move(s.text), [&s](const void* k) -> const void* {
                 for (const auto& [mine, copy] : s.byInfo)
                     if (copy == k) return mine;
                 return k;
@@ -5218,6 +5253,8 @@ private:
         a.paths += b.paths; a.segments += b.segments; a.curves += b.curves; a.clips += b.clips;
         a.glyphs += b.glyphs; a.ops += b.ops; a.qOps += b.qOps; a.tinyShapes += b.tinyShapes;
         a.fillRuns += b.fillRuns;
+        placed_.text += s.textShown;
+        placed_.strokes += s.strokes;
         placed_.problems |= f.problems;
         placed_.dropped |= f.dropped;
         placed_.overprint |= f.overprint;
@@ -5225,7 +5262,7 @@ private:
         placed_.rgbBlend |= f.rgbBlend;
         placed_.inkMarks |= f.inkMarks;
         placed_.inkLeaves |= f.inkLeaves;
-        if (!encoded && opt_.compact && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
+        if (!encoded && opt_.compact && parDl_ == 0 && d.pts.size() >= opt_.compactBatchPts) compactPartial(d);
     }
     // A segment run here after all, from the state it starts in (the page's fonts and tables).
     // With 'into', the segment is the open one and the state it leaves is wanted (in the middle of a path or
@@ -5387,21 +5424,47 @@ private:
         }
     }
 
-    // mid: contents under ParallelLexer::kLarge, cut smaller.
-    void runParallel(std::vector<const Stream*> streams, bool mid, const Dict* res, const GState& g0) {
+    // Whether a form's contents, drawn into a list of their own, are read on several threads: of a page's size
+    // (ParallelLexer::wanted), outside any other contents read so, and with nothing around that the segments'
+    // threads do not know of (a knockout group, a soft mask to begin with, a pattern's colour).
+    bool formParallel(const Stream* s, uint32_t dl, const GState& g0, bool uncolored) const {
+        return (opt_.fastPaths & kFastFormThreads) && dl != 0 && mode_ == Mode::Normal && !pool_ && !parLex_ && !uncolored && plane_ < 0 &&
+               !g_lexOnly && knockoutDepth_ == 0 && !knockCtx_ && !formMask_ && !glyphRun_ && !coverRun_ && g0.clipDepth == 0 &&
+               g0.smaskDepth == 0 && out_.dls[dl].cmds.empty() && ParallelLexer::wanted(s->len, g_parLexMode);
+    }
+
+    // mid: contents under ParallelLexer::kLarge, cut smaller. The page's contents, or those of a form (dl not 0).
+    // 'clipped': the form's box is pushed as its first clip.
+    void runParallel(std::vector<const Stream*> streams, bool mid, const Dict* res, const GState& g0, uint32_t dl = 0, int depth = 0,
+                     bool clipped = false) {
+        const OperandScope scope(*this);
+        parDl_ = dl;
+        {
+            const DL& d = out_.dls[dl];
+            parFrame_[0] = d.fcx;
+            parFrame_[1] = d.fcy;
+            parFrame_[2] = d.fs;
+        }
+        lastPathCh_ = lastMoveCh_ = nullptr;
+        lastPathG_ = lastMoveG_ = nullptr;
+        pathOps_ = 0;
+        serialRun_ = 0;
+        serialWait_ = 1;
+        aborts_ = 0;
         const size_t chunk = g_parLexChunk ? g_parLexChunk : mid ? ParallelLexer::kMidChunk : 0;
-        ParallelLexer pl(doc_, std::move(streams), chunk, opt_.progress ? &contentProgress_ : nullptr,
+        ParallelLexer pl(doc_, std::move(streams), chunk, opt_.progress && dl == 0 ? &contentProgress_ : nullptr,
                          (opt_.fastPaths & kFastNumbers) != 0, (opt_.fastPaths & kFastFlateBytes) != 0);
         ParWindow win(pl);
         parLex_ = &pl;
         Ctx c;
         c.uncolored = false;
-        c.dl = 0;
+        c.dl = dl;
         c.res = res;
         c.gs = g0;
+        c.gs.clipDepth += clipped;
         c.baseCtm = g0.ctm;
         c.ocg = g0.ocgBase;
-        c.depth = 0;
+        c.depth = depth;
         nops_ = 0;
         arr_.clear();
         // Segments interpreted on other threads (see Mode); not for a separation plane, whose inks the page's
@@ -5410,7 +5473,7 @@ private:
         parInterp_ = !serial_ && g_parInterpMode != 2 && plane_ < 0 && !g_lexOnly;
         if (parInterp_) {
             pool_ = &pool;
-            if (mid) segOps_ = 16384;
+            segOps_ = mid ? 16384 : 32768;
             if (g_parInterpOps) segOps_ = g_parInterpOps;
             const unsigned hw = unsigned(ThreadLimit::threads(1024));
             const unsigned n = g_parInterpMode == 1 ? std::max(2u, std::min(4u, hw / 2)) : std::min(4u, hw / 2);
@@ -5477,8 +5540,10 @@ private:
         if ((nops_ > 0 || !arr_.empty() || trailing) && !cancelled_) problem(kProblemSyntax);
         nops_ = 0;
         arr_.clear();
+        if (knockCtx_ == &c) endTextGroup(c);
         pl.finish();
         parLex_ = nullptr;
+        parDl_ = 0;
         knockAt_ = ~uint64_t(0);
         out_.st.decodeMs += pl.ms;
         out_.st.contentBytes += pl.bytes;
@@ -5560,6 +5625,28 @@ private:
     }
 
     // clipped: a clip was pushed for this content (a form's BBox), one level above g0's.
+    // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
+    // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
+    // A few operands are kept in place (a Do has one); more go to the heap: a nested run is a level of
+    // recursion, and every byte of this frame is taken again at each level.
+    struct OperandScope {
+        Interp& in;
+        int n;
+        Operand few[4];
+        std::vector<Operand> many;
+        std::vector<Operand> arr;
+        explicit OperandScope(Interp& i) : in(i), n(i.nops_) {
+            if (n <= 4) std::copy(i.ops_, i.ops_ + n, few);
+            else many.assign(i.ops_, i.ops_ + n);
+            arr.swap(i.arr_);
+        }
+        ~OperandScope() {
+            if (n <= 4) std::copy(few, few + n, in.ops_);
+            else std::copy(many.begin(), many.end(), in.ops_);
+            in.nops_ = n;
+            in.arr_.swap(arr);
+        }
+    };
     void run(const uint8_t* p, size_t n, const Dict* res, uint32_t dl, const GState& g0, int depth, int baseClip = 0,
              bool uncolored = false, ContentChain* chain = nullptr, bool clipped = false) {
         Ctx c;
@@ -5585,28 +5672,7 @@ private:
             c.gs.smaskDepth = ++c.gs.clipDepth;
         }
         const uint8_t* end = p + n;
-        // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
-        // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
-        // A few operands are kept in place (a Do has one); more go to the heap: a nested run is a level of
-        // recursion, and every byte of this frame is taken again at each level.
-        struct OperandScope {
-            Interp& in;
-            int n;
-            Operand few[4];
-            std::vector<Operand> many;
-            std::vector<Operand> arr;
-            explicit OperandScope(Interp& i) : in(i), n(i.nops_) {
-                if (n <= 4) std::copy(i.ops_, i.ops_ + n, few);
-                else many.assign(i.ops_, i.ops_ + n);
-                arr.swap(i.arr_);
-            }
-            ~OperandScope() {
-                if (n <= 4) std::copy(few, few + n, in.ops_);
-                else std::copy(many.begin(), many.end(), in.ops_);
-                in.nops_ = n;
-                in.arr_.swap(arr);
-            }
-        } scope(*this);
+        const OperandScope scope(*this);
         nops_ = 0;
         arr_.clear();
         for (;;) {

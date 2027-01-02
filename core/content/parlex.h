@@ -76,7 +76,7 @@ public:
         std::atomic<bool> lexed{false};
     };
 
-    // Whether page contents of this compressed size are worth it on this machine (mode: 0 automatic, 1 always,
+    // Whether contents (a page's or a form's) of this compressed size are worth it on this machine (mode: 0 automatic, 1 always,
     // 2 never).
     static bool wanted(uint64_t compressedSize, int mode);
     // Contents of fewer compressed bytes are read in smaller chunks (kMidChunk), so that there are some for

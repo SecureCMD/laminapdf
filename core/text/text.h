@@ -54,16 +54,16 @@ public:
     // A form's glyphs take the instance's mcid (the ids inside a form are not the page's), and 'flags' (a form
     // drawn inside an ActualText span: kTextCovered).
     void instance(uint32_t dl, uint32_t sub, const Mat& m, uint16_t ocg = 0, int32_t mcid = -1, uint8_t flags = 0);
-    // Appends the glyphs 'o' collected for the page's own content (display list 0, no instances) after this
-    // sink's, with o's fonts added here in the order o first used them; 'key' gives the key to add each under.
+    // Appends the glyphs 'o' collected in its list 0 (no instances), a piece of the contents drawn in list 'dl',
+    // after those of this sink's list 'dl', with o's fonts added here in the order o first used them; 'key' gives the key to add each under.
     // 'o' is kept as it is, not copied.
     template <class KeyOf>
-    void appendPage(std::unique_ptr<TextSink> o, KeyOf key) {
+    void appendPiece(uint32_t dl, std::unique_ptr<TextSink> o, KeyOf key) {
         std::vector<uint16_t> fm(o->fonts_.size(), 0);
         std::vector<const void*> keys(o->fonts_.size(), nullptr);
         for (const auto& [k, i] : o->fontIndex_) keys[i] = k;
         for (size_t i = 1; i < o->fonts_.size(); ++i) fm[i] = font(key(keys[i]), o->fonts_[i].name, o->fonts_[i].style);
-        appendPage(std::move(o), std::move(fm));
+        appendPiece(dl, std::move(o), std::move(fm));
     }
     // Glyphs of the page in content order, in page space. With 'hidden' (per optional content index - 1),
     // glyphs of hidden content are left out.
@@ -94,7 +94,7 @@ private:
     void flattenList(uint32_t dl, const Mat& m, int depth, int32_t mcid, uint8_t flags, std::vector<Glyph>& out,
                      std::vector<char32_t>& uni, const std::vector<uint8_t>* hidden,
                      const std::vector<uint16_t>* fontMap = nullptr) const;
-    void appendPage(std::unique_ptr<TextSink> o, std::vector<uint16_t> fontMap);
+    void appendPiece(uint32_t dl, std::unique_ptr<TextSink> o, std::vector<uint16_t> fontMap);
 };
 
 struct SearchOptions {

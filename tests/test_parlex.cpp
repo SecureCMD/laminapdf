@@ -308,6 +308,54 @@ TEST_CASE("parallel lexing: a string of many MB, across many windows, reads as o
     std::remove(path.c_str());
 }
 
+TEST_CASE("parlex: a form read in chunks and segments of any size gives its text and pixels") {
+    // Of the size forms are split from, in a page too small to be: there the form would be read on one thread.
+    std::string s;
+    for (int part = 0; s.size() < (size_t(270) << 10); ++part) s += contents(part);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 280] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> "
+          "/XObject << /F 6 0 R >> >> >>");
+    b.add(streamObj("", "BT /F1 9 Tf 20 20 Td (before) Tj ET /F Do q 0.5 0 0 0.5 50 50 cm /F Do Q BT /F1 9 Tf 20 200 Td (after) Tj ET"));
+    b.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 190 270] /Resources << /Font << /F1 5 0 R >> >>",
+                    s));
+    const std::string path = std::string(LEYENDA_TEST_TMP_DIR) + "/parlex-form.pdf";
+    {
+        const std::string bytes = b.build();
+        std::ofstream(path, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+    }
+    lp_context_options co;
+    lp_context_options_init(&co);
+    co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(&co, &ctx) == LP_OK);
+    leyenda::g_parLexMode = 2;
+    uint32_t p0 = 0;
+    std::string t0;
+    const std::vector<uint8_t> one = render(ctx, path, p0, &t0);
+    CHECK(!one.empty());
+    CHECK(t0.size() > 2000);
+    leyenda::g_parLexMode = 0;
+    for (size_t chunk : {size_t(512), size_t(0)})
+        for (uint32_t ops : {1u, 200u}) {
+            leyenda::g_parLexChunk = chunk;
+            leyenda::g_parInterpOps = ops;
+            uint32_t p1 = 0;
+            std::string t1;
+            const std::vector<uint8_t> par = render(ctx, path, p1, &t1);
+            CHECK(par == one);
+            CHECK(t1 == t0);
+            CHECK_EQ(p1, p0);
+        }
+    leyenda::g_parLexChunk = 0;
+    leyenda::g_parInterpOps = 0;
+    lp_context_destroy(ctx);
+    std::remove(path.c_str());
+}
+
 TEST_CASE("fork-join: a piece's exception reaches the caller once every piece has run") {
     for (int thrower : {0, 3}) {  // the caller's own piece, then a thread's
         std::atomic<int> ran{0};

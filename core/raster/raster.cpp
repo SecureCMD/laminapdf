@@ -887,6 +887,13 @@ private:
                     st.dropped |= groupOf(c) ? kDropGroupDepth : kDropFormDepth;
                     return;
                 }
+                if (depth >= copyDepth_ && firstCopy_) {  // past the page's budget of work: the first copy only
+                    const size_t di = size_t(&d - pd_.dls.data());
+                    if (di < firstCopy_->size() && (*firstCopy_)[di] != int32_t(&c - d.cmds.data())) {
+                        st.dropped |= kDropFormDepth;
+                        return;
+                    }
+                }
                 if (test && validBox(d.box(c))) {
                     DevBox b = xfBox(M, d.box(c));
                     if (b.y1 + 2 <= Y0_ || b.y0 - 2 >= Y1_ || b.x1 + 2 <= 0 || b.x0 - 2 >= W_) return;
@@ -6719,6 +6726,106 @@ private:
     int maskNest_ = 0;  // soft masks being drawn
     int maxNest() const { return maskNest_ > 0 ? kMaxMaskNest : kMaxNest; }
 
+public:
+    // Forms that place each other several times multiply: 40 levels of two copies each are 2^40 copies to draw,
+    // written in a few KB. The work a page asks for (the area its shapes cover, in device pixels, and a cost per
+    // operation) is added up before the bands, through every copy. Past the budget (kCopyWork page areas, and
+    // kCopyMul times the operations the lists hold, so that a page large without copies is never cut), a list
+    // placed at the depth returned or deeper draws only the first of the form copies it places (the others are
+    // left out, kDropFormDepth): the depth is the least that keeps the work within the budget, and never less than
+    // kCopyDepthFloor. Nesting one copy deep is never cut, however deep. Worked out for the page, so every band and
+    // thread draws the same. kListDepth + 1: no limit. 'first': per list, the index of its first copy (-1: none).
+    int pageCopyDepth(const Mat& M, std::vector<int32_t>& first) const {
+        const size_t n = pd_.dls.size();
+        if (n < 2) return kListDepth + 1;  // no form to copy
+        double held = 0;  // operations the lists hold, each drawn once
+        for (const DL& d : pd_.dls) held += double(d.cmds.size());
+        const double budget = kCopyWork * double(W_) * double(pageH_ > 0 ? pageH_ : W_);
+        const double pageDet = std::abs(M.a * M.d - M.b * M.c);
+        const auto boxArea = [](const DL& d, const Cmd& c) {
+            const Box& b = d.box(c);
+            return validBox(b) ? double(b[2] - b[0]) * double(b[3] - b[1]) : 0.0;
+        };
+        const auto det = [](const Mat& m) { return std::abs(m.a * m.d - m.b * m.c); };
+        const auto cost = [&](double a, double o) { return a * pageDet + kCopyOpCost * o; };
+        // Each list drawn with all its copies (as deep as kListDepth): the common answer, in one pass.
+        std::vector<double> area(n, -1), ops(n, 0);
+        std::function<void(uint32_t, int)> full = [&](uint32_t dl, int depth) {
+            if (area[dl] >= 0) return;
+            area[dl] = 0;  // a form inside itself adds nothing more
+            double a = 0, o = 0;
+            const DL& d = pd_.dls[dl];
+            for (const Cmd& c : d.cmds) {
+                if (pd_.hidden(c, opt_.ocgHidden)) continue;
+                o += 1;
+                if (c.op != Op::Instance) {
+                    a += boxArea(d, c);
+                } else if (c.b < n && c.a < d.mats.size() && depth < kListDepth) {
+                    full(c.b, depth + 1);
+                    a += area[c.b] * det(d.mats[c.a]);
+                    o += ops[c.b];
+                }
+            }
+            area[dl] = a, ops[dl] = o;
+        };
+        full(0, 0);
+        const double opsAllowed = kCopyMul * held;
+        const auto within = [&](double a, double o) { return o <= opsAllowed || cost(a, o) <= budget; };
+        if (within(area[0], ops[0])) return kListDepth + 1;
+        // Over the budget: the same when only the first copy of each list is drawn from L levels below it on,
+        // L = 0 .. kListDepth + 1.
+        first.assign(n, -1);
+        for (size_t i = 0; i < n; ++i) {
+            const DL& d = pd_.dls[i];
+            for (size_t k = 0; k < d.cmds.size(); ++k)
+                if (d.cmds[k].op == Op::Instance && !pd_.hidden(d.cmds[k], opt_.ocgHidden)) {
+                    first[i] = int32_t(k);
+                    break;
+                }
+        }
+        constexpr size_t kL = kListDepth + 2;
+        using Levels = std::vector<double>;
+        std::vector<Levels> la(n), lo(n);
+        const Levels none(kL, 0.0);
+        std::function<const Levels*(uint32_t, int, bool)> byLevel = [&](uint32_t dl, int depth,
+                                                                         bool wantOps) -> const Levels* {
+            if (depth > kListDepth) return &none;  // drawn no deeper
+            if (!la[dl].empty()) return wantOps ? &lo[dl] : &la[dl];
+            la[dl].assign(kL, 0.0), lo[dl].assign(kL, 0.0);  // a form inside itself adds nothing more
+            Levels a(kL, 0.0), o(kL, 0.0);
+            const DL& d = pd_.dls[dl];
+            for (size_t k = 0; k < d.cmds.size(); ++k) {
+                const Cmd& c = d.cmds[k];
+                if (pd_.hidden(c, opt_.ocgHidden)) continue;
+                for (double& v : o) v += 1;
+                if (c.op != Op::Instance) {
+                    const double ba = boxArea(d, c);
+                    for (double& v : a) v += ba;
+                } else if (c.b < n && c.a < d.mats.size()) {
+                    const Levels& ca = *byLevel(c.b, depth + 1, false);
+                    const Levels& co = *byLevel(c.b, depth + 1, true);
+                    const double m = det(d.mats[c.a]);
+                    const bool only = int32_t(k) == first[dl];  // drawn at L = 0 too
+                    for (size_t L = only ? 0 : 1; L < kL; ++L) a[L] += ca[L ? L - 1 : 0] * m, o[L] += co[L ? L - 1 : 0];
+                }
+            }
+            la[dl] = std::move(a), lo[dl] = std::move(o);
+            return wantOps ? &lo[dl] : &la[dl];
+        };
+        byLevel(0, 0, false);
+        // Lists at depth >= D draw their first copy only: the budget L below the top is D = L.
+        int L = kListDepth + 1;
+        while (L > kCopyDepthFloor && !within(la[0][size_t(L)], lo[0][size_t(L)])) --L;
+        return L;
+    }
+    static constexpr double kCopyWork = 256;      // page areas of work a page may ask for through form copies
+    static constexpr double kCopyOpCost = 256;    // an operation drawn, in device pixels covered
+    static constexpr int kCopyDepthFloor = 8;     // every copy is drawn this deep
+    static constexpr double kCopyMul = 64;        // times the operations the lists hold, always drawn
+    int copyDepth_ = kListDepth + 1;
+    const std::vector<int32_t>* firstCopy_ = nullptr;  // pageCopyDepth's 'first', with copyDepth_
+private:
+
     // Only the rectangle [x0, x1) x [y0, y1) is cleared, drawn and read.
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
         int lv = nest_++;
@@ -9736,12 +9843,15 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     PtShare ptShare;
     InstancePlan instPlan;
+    int copyDepth = 0;
+    std::vector<int32_t> firstCopy;
     {
         Band pre(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         pre.pageH_ = vp.h;
         pre.ptShare_ = &ptShare;
         ptShare.limit = pre.pagePointLimit(vp.m);
         pre.planTiles(vp.m, instPlan);
+        copyDepth = pre.pageCopyDepth(vp.m, firstCopy);
     }
     // Fast path for chains of nested star-shaped clips: settled once for the page, copied by each band.
     fastpath::ClipRings rings;
@@ -9764,6 +9874,8 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
         band.instPlan_ = &instPlan;
+        band.copyDepth_ = copyDepth;
+        band.firstCopy_ = &firstCopy;
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;

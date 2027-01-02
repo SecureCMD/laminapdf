@@ -219,6 +219,7 @@ struct SoftMask {
 struct DashPattern {
     float phase = 0;
     std::vector<float> len;
+    float period = 0;  // the sum of len
 };
 
 // How far a stroke reaches beyond its centre line, in units of the half width: miter joins up to

@@ -3843,6 +3843,72 @@ TEST_CASE("render: dashes of a pixel with gaps of a pixel stay visible when unit
     CHECK_MSG(hi - lo > 150, "darkest " + std::to_string(lo) + ", lightest " + std::to_string(hi));
 }
 
+TEST_CASE("render: a dash array of over a thousand lengths uses the last ones too") {
+    // Six hundred dash-and-gap pairs of 0.05 (30 units of half tone), then a dash of 200: past x = 30 the line is solid.
+    std::string lens;
+    for (int i = 0; i < 600; ++i) lens += ".05 .05 ";
+    const std::string dash = "[" + lens + "200 .05]";
+    for (const bool viaGs : {false, true}) {
+        const std::string content = viaGs ? "/D gs 0 g 20 w 0 50 m 100 50 l S" : "0 g 20 w " + dash + " 0 d 0 50 m 100 50 l S";
+        const Rendered r = render(onePage(content, viaGs ? "/ExtGState << /D << /D [" + dash + " 0] >> >>" : ""));
+        CHECK(r.ok);
+        CHECK_MSG(G(r.at(70, 50)) < 10, std::string(viaGs ? "ExtGState" : "d") + ": " + std::to_string(G(r.at(70, 50))));
+        CHECK(G(r.at(10, 50)) > 60);  // the fine part stays half tone
+    }
+    // Two long arrays that differ only at the end, in turn, and under a form drawn with each: none takes the other's.
+    const std::string other = "[" + lens + ".05 200]";
+    const std::string states = "/ExtGState << /D << /D [" + dash + " 0] >> /E << /D [" + other + " 0] >> >>";
+    const std::string line = "0 g 10 w 0 50 m 100 50 l S";
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", line);
+    const std::string down = " 1 0 0 1 0 -30 cm ";
+    for (const bool viaForm : {false, true}) {
+        const std::string mark = viaForm ? "/F Do" : line;
+        const Rendered r = render(onePage("/D gs " + mark + down + "/E gs " + mark, states + " /XObject << /F 5 0 R >>", "", {form}));
+        CHECK(r.ok);
+        CHECK(G(r.at(70, 50)) < 10);
+        CHECK(G(r.at(70, 80)) > 245);
+    }
+}
+
+TEST_CASE("render: a long dash array set or stroked many times is read once") {
+    std::string lens;
+    for (int i = 0; i < 32768; ++i) lens += "1 2 ";
+    const std::string res = "/ExtGState << /G << /D [[" + lens + "] 0] >> >>";
+    const auto read = [&](const std::string& content, PageDL& pd) {
+        std::string err;
+        const auto doc = Document::open(std::make_unique<OwnedBytes>(onePage(content, res)), err, "");
+        CHECK(doc);
+        if (!doc) return 1e9;
+        FontStore fonts(LEYENDA_TEST_FONT_DIR);
+        ColorStore color(*doc);
+        ImageStore images;
+        images.color = &color;
+        InterpOptions io;
+        io.fonts = &fonts;
+        io.images = &images;
+        io.color = &color;
+        const auto t0 = std::chrono::steady_clock::now();
+        interpretPage(*doc, doc->page(0), pd, io);
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    // Reading the lengths each time takes minutes for the first and the second.
+    std::string set, saved, strokes;
+    for (int i = 0; i < 1000000; ++i) set += "/G gs\n";
+    saved = "/G gs\n";
+    for (int i = 0; i < 300000; ++i) saved += "q Q\n";
+    for (int i = 0; i < 20000; ++i) strokes += "/G gs 0 50 m 9 50 l S\n";
+    for (const std::string* c : {&set, &saved, &strokes}) {
+        PageDL pd;
+        const double s = read(*c, pd);
+        CHECK_MSG(s < 10, std::to_string(s));
+        CHECK(pd.dashes.size() == (c == &strokes ? 1u : 0u));
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(render(onePage(strokes, res)).ok);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK_MSG(s < 10, std::to_string(s));
+}
+
 TEST_CASE("render: dashes finer than a pixel cover the line their caps fill") {
     // Dashes and gaps of 0.001 on a 20-unit line: with square caps each dash reaches 10 past its ends, so the
     // line is solid; with butt caps it is half covered.

@@ -9856,11 +9856,50 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     std::thread gpuThread;
     if (!planes.empty()) gpuThread = std::thread([&] { Band::fillPlanes(planes, shadings, gpuStop); });
     auto t1 = clk::now();
-    // Bands are taken largest list first, so that the long ones start at once and the short ones fill the
-    // threads at the end. Each band's pixels are its own: the order changes no pixel.
+    // Bands are taken largest first, so that the long ones start at once and the short ones fill the threads at
+    // the end. Each band's pixels are its own: the order changes no pixel. A band is as large as its list or, on
+    // pages of up to kWeighed commands with those of the forms placed in them, as what these draw in it: a form
+    // is one command however much it holds.
+    static constexpr size_t kWeighed = size_t(1) << 15;
+    std::vector<double> weight(static_cast<size_t>(nb));
+    for (int b = 0; b < nb; ++b) weight[size_t(b)] = double(bins[size_t(b)].size());
+    if (T > 1 && nb > 2 && ncand <= kWeighed && pd.dls.size() > 1) {
+        std::vector<double> sum(static_cast<size_t>(nb), 0.0);
+        size_t left = kWeighed;
+        auto weigh = [&](auto& self, const DL& l, const Mat& m, int depth, const uint32_t* some, size_t n, int top, int end) -> bool {
+            if (n > left || depth > 16) return false;
+            left -= n;
+            for (size_t k = 0; k < n; ++k) {
+                const Cmd& c = l.cmds[some ? some[k] : k];
+                if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+                if (pd.hidden(c, opt.ocgHidden)) continue;
+                int b0 = top, b1 = end;
+                if (validBox(l.box(c))) {
+                    const DevBox bx = xfBox(m, l.box(c));
+                    if (bx.x1 <= 0 || bx.x0 >= float(vp.w) || bx.y1 <= 0 || bx.y0 >= float(vp.h)) continue;
+                    b0 = std::max(b0, bandOf(bx.y0));
+                    b1 = bx.y1 < float(vp.h) ? std::min(b1, bandOf(bx.y1)) : b1;
+                    if (b0 > b1) continue;
+                }
+                double w = 8;
+                if (c.op == Op::Instance) {
+                    if (c.b >= pd.dls.size() || c.a >= l.mats.size()) continue;
+                    const DL& sub = pd.dls[c.b];
+                    if (!self(self, sub, l.mats[c.a].mul(m), depth + 1, nullptr, sub.cmds.size(), b0, b1)) return false;
+                } else if (c.op == Op::Path) {
+                    w += double(c.b) / double(b1 - b0 + 1);  // its pieces, spread over the bands it crosses
+                } else if (c.op == Op::Glyphs) {
+                    w += double(c.b & 0xffff);
+                }
+                for (int b = b0; b <= b1; ++b) sum[size_t(b)] += w;
+            }
+            return true;
+        };
+        if (weigh(weigh, d, vp.m, 0, useIx ? visible.data() : nullptr, ncand, 0, nb - 1)) weight = std::move(sum);
+    }
     std::vector<int> order(static_cast<size_t>(nb));
     for (int b = 0; b < nb; ++b) order[size_t(b)] = b;
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bins[size_t(a)].size() > bins[size_t(b)].size(); });
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return weight[size_t(a)] > weight[size_t(b)]; });
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
@@ -9930,6 +9969,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     if (st) {
         *st = {};
         st->imagePasses = boxPlan.passes;
+        st->firstBand = nb > 0 ? order[0] : 0;
         for (auto& s : sts) {
             st->imagePasses += s.imagePasses;
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->fastPointGroups += s.fastPointGroups;

@@ -428,9 +428,9 @@ public:
         std::vector<SystemFace> out;
         for (const bool rest : {false, true}) {
             for (Family& f : families_) {
-                const bool near = !f.key.empty() && ((!q.psKey.empty() && q.psKey.compare(0, f.key.size(), f.key) == 0) ||
-                                                     (!q.familyKey.empty() && f.key == q.familyKey));
-                if (near == rest) continue;
+                const bool nameMatch = !f.key.empty() && ((!q.psKey.empty() && q.psKey.compare(0, f.key.size(), f.key) == 0) ||
+                                                          (!q.familyKey.empty() && f.key == q.familyKey));
+                if (nameMatch == rest) continue;
                 if (!f.opened) {
                     f.opened = true;
                     open(f);

@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "content/interpreter.h"
+#include "cpu/thread_limit.h"
 #include "content/far_path.h"
 #include "fastpath/fast_lattice.h"
 #include "fastpath/fast_mask_clips.h"
@@ -4516,7 +4517,7 @@ private:
         if (parInterp_) {
             pool_ = &pool;
             if (g_parInterpOps) segOps_ = g_parInterpOps;
-            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            const unsigned hw = unsigned(ThreadLimit::threads(1024));
             const unsigned n = g_parInterpMode == 1 ? std::max(2u, std::min(4u, hw / 2)) : std::min(4u, hw / 2);
             maxSegs_ = size_t(n) * 4 + 2;
             for (unsigned k = 0; k < n; ++k) pool.threads.emplace_back([this, &pool] { segmentWorker(pool); });

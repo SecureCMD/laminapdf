@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "color/cmyk.h"
+#include "cpu/thread_limit.h"
 
 #include <algorithm>
 #include <cmath>
@@ -211,7 +212,7 @@ void CmykGrid::buildInverse(Inverse& to) const {
                 }
         }
     };
-    const int nt = int(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+    const int nt = ThreadLimit::threads(8);
     std::vector<std::thread> ts;
     const int per = (kInvN + nt - 1) / nt;
     for (int t = 1; t < nt; ++t)

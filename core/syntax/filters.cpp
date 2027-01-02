@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "syntax/filters.h"
+#include "cpu/thread_limit.h"
 #include "cpu/per_thread.h"
 
 #include <brotli/decode.h>
@@ -416,7 +417,7 @@ struct PngRows::Pool {
 };
 
 PngRows::PngRows(size_t rowBytes, size_t bpp, int threads)
-    : rowBytes_(rowBytes), bpp_(bpp), threads_(threads > 0 ? threads : int(std::min(std::thread::hardware_concurrency(), 8u))),
+    : rowBytes_(rowBytes), bpp_(bpp), threads_(threads > 0 ? threads : ThreadLimit::threads(8)),
       zero_(rowBytes, 0) {}
 
 PngRows::~PngRows() {

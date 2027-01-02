@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "io/byte_source.h"
+#include "cpu/thread_limit.h"
 #include "syntax/document.h"
 #include "syntax/filters.h"
 
@@ -30,7 +31,8 @@ public:
                 const ByteSource* source = nullptr, bool bytes = true)
         : own_(std::move(own)) {
         if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
-        th_ = std::thread([this, data, len, parallel, source, bytes] {
+        th_ = std::thread([this, data, len, parallel, source, bytes, limit = ThreadLimit::current()] {
+            const ThreadLimit keep(limit);
             size_t released = 0;
             std::atomic<size_t> in{0};  // input read for the output so far (decoding threads may set it)
             auto raise = [&in](size_t k) {

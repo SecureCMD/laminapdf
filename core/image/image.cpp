@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Image decoding (raw/Flate/LZW, DCT via libjpeg-turbo, JPX via OpenJPEG), colour conversion, masks, mips.
 #include "image/image.h"
+#include "cpu/thread_limit.h"
 #include "image/jpx.h"
 #include "color/cmyk.h"
 #include "color/color.h"
@@ -121,7 +122,7 @@ bool hasAdobeMarker(const uint8_t* d, size_t n) {
 // decodes with a warning; the caller then decodes the image whole.
 constexpr int64_t kJpegParallelMin = int64_t(1) << 21;  // pixels from which an image is decoded in pieces
 bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* dst, int w, int h) {
-    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned hw = unsigned(ThreadLimit::threads(1024));
     if (hw < 2 || int64_t(w) * h < kJpegParallelMin || n < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
     size_t sofH = 0, sos = 0;
     int ri = 0, nf = 0, hmax = 1, vmax = 1;

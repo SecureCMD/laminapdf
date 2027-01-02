@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "color/color.h"
+#include "cpu/thread_limit.h"
 
 #include <lcms2.h>
 
@@ -189,7 +190,7 @@ public:
         const size_t all = CmykGrid::kBytes / 3, n = key ? size_t(CmykGrid::kN) : all;
         std::vector<uint16_t> in(all * 4), table(all * 3);
         CmykGrid::nodeInputs(in.data());  // K fastest: the first 17 nodes are the K axis
-        const unsigned threads = key ? 1u : std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        const unsigned threads = key ? 1u : unsigned(ThreadLimit::threads(8));
         auto inParallel = [&](auto&& fn) {
             const size_t step = (n + threads - 1) / threads;
             forkJoin(int(threads), [&](int i) {

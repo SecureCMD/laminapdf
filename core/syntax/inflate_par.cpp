@@ -26,6 +26,7 @@
 #include <type_traits>
 
 #include "syntax/filters.h"
+#include "cpu/thread_limit.h"
 #include "syntax/inflate_copy.h"
 #include "syntax/inflate_huff.h"
 
@@ -487,7 +488,7 @@ bool flateParallel(const uint8_t* in, size_t n, const std::function<bool(FlateBu
                    size_t chunk, int threads, const std::function<void(size_t)>& consumed, bool bytes) {
     if (n < 2 || !((in[0] & 0x0f) == 8 && (in[0] >> 4) <= 7 && ((in[0] << 8) | in[1]) % 31 == 0 && !(in[1] & 0x20)))
         return false;
-    if (threads <= 0) threads = int(std::min(std::thread::hardware_concurrency(), 16u));
+    if (threads <= 0) threads = ThreadLimit::threads(16);
     if (chunk == 0) {
         if (n < kAutoMin || threads < 2) return false;
         chunk = size_t(2) << 20;

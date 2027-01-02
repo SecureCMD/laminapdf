@@ -1705,6 +1705,7 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
     LP_GUARD_BEGIN
     if (index < 0 || size_t(index) >= d->doc->pageCount()) return fail(LP_ERR_ARGUMENT, "page index out of range");
     if (!d->doc->pageAvailable(size_t(index))) return fail(LP_ERR_PENDING, "the page has not been received yet");
+    const ThreadLimit limit(d->ctx->threads);  // reading the page keeps to the context's threads
     auto pg = std::make_unique<lp_page>();
     pg->intent = o ? o->intent : LP_INTENT_VIEW;
     {
@@ -3050,6 +3051,7 @@ lp_status searchPages(lp_document* d, const char* query, const lp_search_options
             io.text = &sink;
             io.strict = d->strict.load();
             io.defaultColorSpaces = !(d->compat.load() & LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+            const ThreadLimit limit(d->ctx->threads);
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
         TextPage tp(sink, &pd.ocgHidden);
@@ -9662,6 +9664,7 @@ lp_status lp_document_chunks(lp_document* d, const lp_chunk_options* o, int firs
             io.text = &sink;
             io.strict = d->strict.load();
             io.defaultColorSpaces = !(d->compat.load() & LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+            const ThreadLimit limit(d->ctx->threads);
             if (!interpretPage(*d->doc, page, pd, io)) return fail(LP_ERR_CANCELLED, "cancelled");
         }
         TextPage tp(sink, &pd.ocgHidden);

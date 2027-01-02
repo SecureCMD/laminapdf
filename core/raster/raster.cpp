@@ -209,6 +209,21 @@ inline void blendModeSep(uint32_t& d, uint32_t c, float a) {
 
 // Composites straight colour c with alpha a onto premultiplied d using blend mode 'mode'.
 inline void blendMode(uint32_t& d, uint32_t c, float a, int mode) {
+    // Nothing below (d clear): with a backdrop alpha of 0 every mode gives the source colour, cr = cs (11.3.6),
+    // so only that is worked out, with the same arithmetic as below.
+    if (d == 0) {
+        if (a <= 0) return;
+        a = std::min(a, 1.f);
+        uint32_t out = 0;
+        for (int i = 0; i < 3; ++i) {
+            const float cs = ((c >> (8 * i)) & 0xff) / 255.f;
+            const float v = 255.f * cs * a;
+            out |= uint32_t(std::clamp(v + 0.5f, 0.f, 255.f)) << (8 * i);
+        }
+        const float al = 255.f * a;
+        d = out | uint32_t(std::clamp(al + 0.5f, 0.f, 255.f)) << 24;
+        return;
+    }
     switch (mode) {
         case kBlendMultiply: return blendModeSep<kBlendMultiply>(d, c, a);
         case kBlendScreen: return blendModeSep<kBlendScreen>(d, c, a);

@@ -6402,6 +6402,28 @@ TEST_CASE("render: a colour image under a finer soft mask scales up the same on 
     CHECK(one.px == eight.px);
 }
 
+TEST_CASE("render: a fill in any blend mode over nothing in an isolated group draws the source colour") {
+    // With nothing below (a clear pixel) every blend mode gives the source colour (11.3.6): the same pixel for each
+    // of them, at the value the full blend arithmetic gives.
+    static const char* const modes[] = {"Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "HardLight",
+                                        "SoftLight", "Difference", "Exclusion", "Hue", "Saturation", "Color", "Luminosity"};
+    const struct { const char* ca; uint32_t px; } cases[] = {{"0.5", 0xfff28fe4u}, {"0.3", 0xfff7bbefu}};
+    for (const auto& [ca, px] : cases) {
+        std::vector<uint32_t> at;
+        for (const char* m : modes) {
+            const std::string form = streamObj(std::string("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> "
+                                                           "/Resources << /ExtGState << /B << /BM /") + m + " /ca " + ca + " >> >> >>",
+                                               "/B gs 0.7883 0.1216 0.898 rg 0 0 100 100 re f");
+            RenderSetup rs;
+            rs.width = 100;
+            const Rendered r = render(onePage("/Fm1 Do", "/XObject << /Fm1 5 0 R >>", "", {form}), rs);
+            CHECK(r.ok);
+            at.push_back(r.at(50, 50));
+        }
+        for (uint32_t p : at) CHECK(p == px);
+    }
+}
+
 TEST_CASE("render: bands drawn beside a large image's decode give the same page on any number of threads") {
     // A large image is decoded on a thread of its own while the bands that do not draw it go on: the page must not
     // depend on which gets there first, and a decode that fails or is refused must not leave a band waiting.

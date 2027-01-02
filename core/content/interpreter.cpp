@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "content/interpreter.h"
 #include "content/far_path.h"
@@ -324,24 +325,6 @@ inline const char* interpStackHere() { return static_cast<const char*>(_AddressO
 inline const char* interpStackHere() { return static_cast<const char*>(__builtin_frame_address(0)); }
 #endif
 
-// How many times the stack of an optimized build the interpreter's frames may take in this one, at most.
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) || __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
-#define LEYENDA_SANITIZED_FRAMES 1
-#endif
-#endif
-#if defined(LEYENDA_SANITIZED_FRAMES) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-#ifdef __APPLE__
-constexpr int kFrameGrowth = 7;  // the threads that draw have 512 KB here, which hold about 50 levels in such a build
-#else
-constexpr int kFrameGrowth = 16;
-#endif
-#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__OPTIMIZE__)
-constexpr int kFrameGrowth = 4;
-#else
-constexpr int kFrameGrowth = 1;
-#endif
-
 constexpr uint32_t K(const char* s) {
     uint32_t k = 0;
     for (int i = 0; i < 3 && s[i]; ++i) k |= uint32_t(uint8_t(s[i])) << (8 * i);
@@ -528,6 +511,7 @@ public:
         out_.annotFrom = uint32_t(out_.dls[0].cmds.size());
         if (opt_.annotations) runAnnotations(pg, ctm);
         drainTiles();
+        blendPatterns();
         if (opt_.progress && !cancelled_) opt_.progress->report(kStageContents, contentTotal_, contentTotal_, true);
     }
 
@@ -540,6 +524,35 @@ private:
             problem(kProblemMissingContent);
             return;
         }
+        // A stream named more than once in the contents that holds only white space adds nothing but the space
+        // between streams, which is there anyway: it is left out, decoded once to see. (Two million references to
+        // one such stream would otherwise be decoded and read two million times.)
+        std::pmr::vector<Obj> kept;
+        const std::pmr::vector<Obj>* items = co.t == ObjType::Arr ? &co.a->v : nullptr;
+        if (items && items->size() > 1) {
+            std::unordered_map<const Stream*, int> seen;
+            for (const Obj& o : *items) {
+                Obj so = doc_.resolve(o);
+                if (so.t == ObjType::Strm && seen[so.s] < 2) seen[so.s]++;
+            }
+            std::unordered_set<const Stream*> blank;
+            std::vector<uint8_t> buf;
+            for (const auto& [st, n] : seen) {
+                if (n < 2) continue;
+                bool dmg = false;
+                buf.clear();
+                doc_.decode(st, buf, true, &dmg);
+                if (!dmg && std::all_of(buf.begin(), buf.end(), [](uint8_t b) { return isWs(b); })) blank.insert(st);
+            }
+            if (!blank.empty()) {
+                for (const Obj& o : *items) {
+                    Obj so = doc_.resolve(o);
+                    if (!(so.t == ObjType::Strm && blank.count(so.s))) kept.push_back(o);
+                }
+                if (kept.empty()) return;
+                items = &kept;
+            }
+        }
         // Very large contents: read ahead and split into tokens on other threads.
         {
             std::vector<const Stream*> streams;
@@ -547,7 +560,7 @@ private:
             if (co.t == ObjType::Strm) {
                 streams.push_back(co.s);
             } else {
-                for (const Obj& o : co.a->v) {
+                for (const Obj& o : *items) {
                     Obj so = doc_.resolve(o);
                     streams.push_back(so.t == ObjType::Strm ? so.s : nullptr);
                 }
@@ -557,7 +570,7 @@ private:
             contentTotal_ = compressed;
             if (opt_.progress) opt_.progress->report(kStageContents, 0, contentTotal_, true);
             inContents_ = true;
-            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode) && !serialOnly(pg.resources)) {
+            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
@@ -568,7 +581,7 @@ private:
             }
         }
         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
-        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
+        ContentChain chain(doc_, items, co.t == ObjType::Strm ? co.s : nullptr);
         if (opt_.progress) chain.track(&contentProgress_);
         const uint8_t* p = nullptr;
         size_t n = 0;
@@ -584,16 +597,6 @@ private:
         out_.st.contentBytes += chain.bytes;
         if (chain.missing) problem(kProblemMissingContent);
         if (chain.damaged) problem(kProblemStreamData);
-    }
-
-    // Strict behaviours the parallel interpretation does not follow: text knockout, and default colour spaces in
-    // the page's resources.
-    bool serialOnly(const Dict* res) {
-        if (opt_.strict & kStrictTextKnockout) return true;
-        if (!(opt_.strict & kStrictDefaultColorSpaces) || !res) return false;
-        const Obj* o = res->get("ColorSpace");
-        const Dict* csd = o ? doc_.resourceDictOf(*o) : nullptr;
-        return csd && (csd->get("DefaultGray") || csd->get("DefaultRGB") || csd->get("DefaultCMYK"));
     }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
@@ -823,7 +826,44 @@ private:
         penIdx_.emplace(key, idx);
         return idx;
     }
-    std::map<std::tuple<uint64_t, uint32_t, uint32_t, float>, uint32_t> formCache_;
+    // A form's recorded lists, by form (and soft mask) and the state it inherits from where it is drawn, all but
+    // the matrix and the clip, which the Instance command carries. The text state counts only for a list that
+    // shows text, and the dash, cap, join and miter only for one that strokes.
+    struct FormRecord {
+        bool text, stroke;
+        std::string textKey, strokeKey;
+        uint32_t sub;
+    };
+    std::map<std::string, std::vector<FormRecord>> formCache_;
+    uint64_t textShown_ = 0, strokes_ = 0;  // counted while recording, to tell what a list used
+    static void put(std::string& k, const void* p, size_t n) { k.append(static_cast<const char*>(p), n); }
+    template <class T> static void put(std::string& k, const T& v) { put(k, &v, sizeof v); }
+    static std::string formKey(uint64_t form, const GState& g) {
+        std::string k;
+        k.reserve(192);
+        const Paint& p = g.paint;
+        put(k, form);
+        put(k, p.fill), put(k, p.stroke), put(k, p.blend), put(k, p.fillShade), put(k, p.strokeShade);
+        put(k, g.lineWidthUser);
+        put(k, g.fillCS), put(k, g.strokeCS), put(k, g.fillAlpha), put(k, g.strokeAlpha);
+        put(k, g.opFill), put(k, g.opStroke), put(k, g.opm), put(k, g.tk);
+        put(k, g.fillInks), put(k, g.strokeInks), put(k, g.fillMarks), put(k, g.strokeMarks);
+        put(k, g.fillLeaves), put(k, g.strokeLeaves);
+        put(k, g.intent), put(k, g.fillN), put(k, g.strokeN), put(k, g.fillV), put(k, g.strokeV);
+        put(k, g.fillPattern), put(k, g.strokePattern);
+        return k;
+    }
+    static std::string formTextKey(const GState& g) {
+        std::string k;
+        put(k, g.tc), put(k, g.tw), put(k, g.th), put(k, g.tl), put(k, g.ts), put(k, g.fs), put(k, g.tr), put(k, g.font);
+        return k;
+    }
+    static std::string formStrokeKey(const GState& g) {
+        std::string k;
+        put(k, g.paint.miter), put(k, g.paint.cap), put(k, g.paint.join), put(k, g.dashPhaseUser), put(k, g.dashUser.size());
+        put(k, g.dashUser.data(), g.dashUser.size() * sizeof(float));
+        return k;
+    }
     // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
     // full colour) the interpreter is.
     int plane_ = -1;
@@ -856,7 +896,7 @@ public:
     // Forms, Type3 glyphs and soft masks nested in each other: the levels drawn (64). The stack guard
     // above cuts sooner when the frames on the way are larger.
     static constexpr int kMaxDepth = 64;
-    // Deep nesting (kStrictDeepNesting, on a thread with a large stack): the budget of that stack, no depth
+    // Deep nesting (on a thread with a large stack: see interpretPage): the budget of that stack, no depth
     // limit, and forms and Type 3 glyphs past kMaxDepth drawn into the list of the level that places them.
     ptrdiff_t stackBudget_ = kStackBudget;
     int maxDepth_ = kMaxDepth;
@@ -928,6 +968,10 @@ private:
         bool inText = false;
         // Text render modes 4-7: the outlines of the glyphs shown, in DL space, added to the clip at ET.
         bool clipText = false;
+        bool clipTextLost = false;  // a glyph of it has no outline though its character is not a space
+        // Text knockout: a later glyph of this text object may be painted with transparency (see textKnocksAhead),
+        // so its group starts at its first glyph.
+        bool knockAhead = false;
         decltype(verbs) clipTextVerbs;
         decltype(pts) clipTextPts;
         Mat tm, tlm;
@@ -1092,6 +1136,7 @@ private:
     }
 
     void emitPath(Ctx& c, uint8_t flags) {
+        strokes_ += (flags & kStroke) != 0;
         DL& dl = out_.dls[c.dl];
         // Colorant None leaves no trace, not even the knockout an opacity of 0 gives in a knockout group.
         if (marksNothing(c.gs.fillCS)) flags &= uint8_t(~kFill);
@@ -1242,8 +1287,12 @@ private:
 
     static constexpr size_t kMaxClipTextPts = size_t(1) << 24;
     // ET after text shown in a clipping render mode: the glyphs' outlines, unioned (nonzero), intersect the
-    // clip (9.3.6). Text in such a mode that showed no glyph clips everything away.
+    // clip (9.3.6). Text in such a mode that showed no glyph, or only spaces, does not clip; letters whose outlines
+    // are missing clip everything away.
     void clipToText(Ctx& c) {
+        c.clipText = false;
+        const bool lost = std::exchange(c.clipTextLost, false);
+        if (c.clipTextVerbs.empty() && !lost) return;
         auto verbs = std::move(c.verbs);  // no path is under construction in a text object, but keep whatever is there
         auto pts = std::move(c.pts);
         auto wide = std::move(c.wide);
@@ -1262,7 +1311,6 @@ private:
         c.wide = std::move(wide);
         c.clipTextVerbs.clear();
         c.clipTextPts.clear();
-        c.clipText = false;
     }
 
     void popClips(Ctx& c, int toDepth) {
@@ -1295,15 +1343,18 @@ private:
         Obj def = csd && csd->get(name) ? doc_.resolve(*csd->get(name)) : Obj();
         if (def.isNull()) problem(kProblemResource);
         describe(def, *info, 0);
+        if (name != "DefaultGray" && name != "DefaultRGB" && name != "DefaultCMYK") defaultBase(c, def, *info);
         CSInfo* r = info.get();
         cs_.emplace(key, std::move(info));
         return r;
     }
 
-    // Default colour spaces (kStrictDefaultColorSpaces): the entry DefaultGray, DefaultRGB or DefaultCMYK of the
+    // Whether default colour spaces apply (InterpOptions::defaultColorSpaces, kStrictDefaultColorSpaces).
+    bool defaults() const { return opt_.defaultColorSpaces || (opt_.strict & kStrictDefaultColorSpaces); }
+    // Default colour spaces (defaults()): the entry DefaultGray, DefaultRGB or DefaultCMYK of the
     // current resources' colour spaces that replaces device space 'dev' (null: none, or one that cannot).
     const Obj* defaultEntry(const Ctx& c, const CSInfo* dev, CSInfo** space = nullptr) {
-        if (!(opt_.strict & kStrictDefaultColorSpaces) || !c.res) return nullptr;
+        if (!defaults() || !c.res) return nullptr;
         const char* name = dev == &g_gray ? "DefaultGray" : dev == &g_rgb ? "DefaultRGB" : dev == &g_cmyk ? "DefaultCMYK" : nullptr;
         if (!name) return nullptr;
         const Obj* o = c.res->get("ColorSpace");
@@ -1319,6 +1370,33 @@ private:
         CSInfo* d = dev;
         defaultEntry(c, dev, &d);
         return d;
+    }
+    // The device space a colour space object names (abbreviations too: inline images use them), or null.
+    static CSInfo* deviceNamed(const Obj& o) {
+        if (o.t != ObjType::Name) return nullptr;
+        const std::string_view n = o.str();
+        return n == "DeviceGray" || n == "G" ? &g_gray : n == "DeviceRGB" || n == "RGB" ? &g_rgb
+             : n == "DeviceCMYK" || n == "CMYK" ? &g_cmyk : nullptr;
+    }
+    // Where colour space array 'a' names the space it is built on: the base of Indexed, the alternate of
+    // Separation and DeviceN (0: none).
+    size_t baseSlot(const Array* a) const {
+        if (!a || a->v.empty()) return 0;
+        const std::string_view fam = doc_.resolve(a->v[0]).str();
+        const size_t k = fam == "Indexed" || fam == "I" ? 1 : fam == "Separation" || fam == "DeviceN" ? 2 : 0;
+        return k < a->v.size() ? k : 0;
+    }
+    // 8.6.5.6: a default colour space also replaces the device space an Indexed space is based on, and the
+    // alternate of a Separation or DeviceN space (used whenever the colorants are not painted as inks).
+    void defaultBase(const Ctx& c, const Obj& def, CSInfo& info) {
+        if (!defaults() || !info.alt) return;
+        if (info.kind != CSKind::Indexed && info.kind != CSKind::Sep && info.kind != CSKind::N) return;
+        const Obj v = doc_.resolve(def);
+        if (v.t != ObjType::Arr) return;
+        const size_t k = baseSlot(v.a);
+        CSInfo* dev = k ? deviceNamed(doc_.resolve(v.a->v[k])) : nullptr;
+        if (!dev) return;
+        if (CSInfo* d = deviceDefault(c, dev); d != dev) info.alt = std::make_shared<CSInfo>(*d);
     }
     // g, G, rg, RG, k, K under a default colour space: as cs and sc in that space.
     void setDefaultColor(Ctx& c, CSInfo* cs, bool fill) {
@@ -1340,19 +1418,36 @@ private:
     }
     // An image in a device space replaced by a default one: the image with that space.
     const Stream* defaultImage(const Ctx& c, const Stream* is) {
-        if (!(opt_.strict & kStrictDefaultColorSpaces)) return is;
+        if (!defaults()) return is;
         const Obj* o = is->dict->get("ColorSpace");
         if (!o) return is;
         if (const Obj* im = is->dict->get("ImageMask"); im && doc_.resolve(*im).t == ObjType::Bool && doc_.resolve(*im).b)
             return is;
         const Obj v = doc_.resolve(*o);
-        if (v.t != ObjType::Name) return is;
-        const std::string_view n = v.str();
-        const CSInfo* dev = n == "DeviceGray" || n == "G" ? &g_gray : n == "DeviceRGB" || n == "RGB" ? &g_rgb
-                          : n == "DeviceCMYK" || n == "CMYK" ? &g_cmyk : nullptr;
+        if (v.t == ObjType::Arr) {  // Indexed, Separation or DeviceN on a device space: that space replaced
+            const size_t k = baseSlot(v.a);
+            const CSInfo* dev = k ? deviceNamed(doc_.resolve(v.a->v[k])) : nullptr;
+            const Obj* e = dev ? defaultEntry(c, dev) : nullptr;
+            if (!e) return is;
+            const Obj*& built = withBase_[{v.a, e}];
+            if (!built) {
+                auto lk = doc_.editLock();
+                auto* mr = doc_.arena();
+                auto* a = new (mr->allocate(sizeof(Array), alignof(Array))) Array(mr);
+                a->v.assign(v.a->v.begin(), v.a->v.end());
+                a->v[k] = *e;
+                auto* arr = new (mr->allocate(sizeof(Obj), alignof(Obj))) Obj();
+                arr->t = ObjType::Arr;
+                arr->a = a;
+                built = arr;
+            }
+            return doc_.withEntry(is, "ColorSpace", built);
+        }
+        const CSInfo* dev = deviceNamed(v);
         const Obj* e = dev ? defaultEntry(c, dev) : nullptr;
         return e ? doc_.withEntry(is, "ColorSpace", e) : is;
     }
+    std::map<std::pair<const Array*, const Obj*>, const Obj*> withBase_;  // defaultImage: arrays with a default base
 
     void describe(const Obj& def, CSInfo& info, int depth) { color_->describe(def, info, depth); }
 
@@ -1568,13 +1663,17 @@ private:
         double m6[6] = {1, 0, 0, 1, 0, 0};
         numArray(d->get("Matrix"), m6, 6);
         Mat pm{m6[0], m6[1], m6[2], m6[3], m6[4], m6[5]};
-        return shadingRef(c, *sh, pm.mul(c.baseCtm), true);
+        uint8_t blend = kBlendNormal;  // of the pattern's own graphics state
+        if (const Obj* g = d->get("ExtGState"))
+            if (const Dict* gd = doc_.resourceDictOf(*g))
+                if (const Obj* bm = gd->get("BM")) blend = blendMode(doc_.resolve(*bm));
+        return shadingRef(c, *sh, pm.mul(c.baseCtm), true, blend);
     }
 
     // Tiling pattern (8.7.3): the cell content becomes a sub-DL in pattern space. Uncoloured cells
     // (PaintType 2) are drawn in the current colour with colour operators ignored.
     std::map<std::tuple<uint64_t, double, double, double, double, double, double, uint32_t>, uint16_t> tileIdx_;
-    static constexpr int kMaxTileDepth = 64;  // tiling patterns nested in tiling patterns
+    static constexpr int kMaxTileDepth = 256;  // tiling patterns nested in tiling patterns
     int tileDepth_ = 0;                       // of the cell being interpreted
     struct PendingTile {
         const Stream* s;
@@ -1601,6 +1700,144 @@ private:
         }
         pendingTiles_.clear();
         tileDepth_ = 0;
+    }
+
+    // ---- blend modes of patterns
+    // What a pattern paints is composited with the page in the blend modes set inside it (8.7.3.1, 11.6.7). One
+    // mode for all of it becomes the mode of whatever is painted with the pattern. A fill whose cells use several
+    // is replaced by the copies of the cell it shows, clipped to it: each then meets the page in its own mode.
+    static constexpr double kMaxBlendCopies = 4096;  // of a fill; more keep the cell composited as a whole
+    size_t blendCopies_ = 0;                         // made so far, at most kMaxAllBlendCopies
+    static constexpr size_t kMaxAllBlendCopies = size_t(1) << 16;
+    std::unordered_map<uint32_t, int> cellBlend_;    // per list: a mode, or Shading::kMixedBlend
+
+    // The mode of the patterns a command paints with (Normal when its fill's and its stroke's are not the same).
+    int patternBlend(const Cmd& c) const {
+        if (c.op != Op::Path && c.op != Op::Glyphs && !(c.op == Op::Image && (c.flags & kStencil))) return kBlendNormal;
+        if (c.paint >= out_.paints.size()) return kBlendNormal;
+        const Paint& p = out_.paints[c.paint];
+        if (p.blend != kBlendNormal) return kBlendNormal;
+        auto of = [&](uint16_t r) { return r && r <= out_.shadings.size() ? int(out_.shadings[r - 1u].blend) : int(kBlendNormal); };
+        const bool image = c.op == Op::Image, fill = image || (c.flags & kFill), stroke = !image && (c.flags & kStroke);
+        if (fill && stroke) return of(p.fillShade) == of(p.strokeShade) ? of(p.fillShade) : int(kBlendNormal);
+        return fill ? of(p.fillShade) : stroke ? of(p.strokeShade) : int(kBlendNormal);
+    }
+
+    int cellBlend(uint32_t dl, int depth = 0) {
+        if (auto it = cellBlend_.find(dl); it != cellBlend_.end()) return it->second;
+        cellBlend_[dl] = kBlendNormal;  // a list that reaches itself
+        int mode = -1;
+        for (const Cmd& c : out_.dls[dl].cmds) {
+            int m;
+            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+                m = c.paint < out_.paints.size() ? int(out_.paints[c.paint].blend) : int(kBlendNormal);
+                if (m == kBlendNormal) m = patternBlend(c);
+            } else if (c.op == Op::Instance && c.b < out_.dls.size()) {
+                if ((c.flags & kGroup) && c.paint > 0 && c.paint <= out_.groups.size()) m = out_.groups[c.paint - 1].blend;
+                else m = depth < 16 ? cellBlend(c.b, depth + 1) : int(kBlendNormal);
+            } else {
+                continue;
+            }
+            if (mode < 0) mode = m;
+            if (m != mode) mode = Shading::kMixedBlend;
+            if (mode == Shading::kMixedBlend) break;
+        }
+        return cellBlend_[dl] = mode < 0 ? int(kBlendNormal) : mode;
+    }
+
+    void blendPatterns() {
+        bool any = false;
+        for (size_t k = out_.shadings.size(); k-- > 0;) {  // a pattern met in a cell comes after the cell's own
+            Shading& S = out_.shadings[k];
+            if (S.type == Shading::kTiling && S.cell < out_.dls.size()) S.blend = uint8_t(cellBlend(S.cell));
+            any |= S.blend != kBlendNormal;
+        }
+        if (!any) return;
+        for (size_t l = 0, lists = out_.dls.size(); l < lists; ++l)
+            for (size_t i = 0; i < out_.dls[l].cmds.size(); ++i) {
+                Cmd& c = out_.dls[l].cmds[i];
+                const int m = patternBlend(c);
+                if (m == kBlendNormal) continue;
+                if (m == Shading::kMixedBlend) {
+                    copiesOfCell(uint32_t(l), i);
+                    continue;
+                }
+                Paint p = out_.paints[c.paint];
+                p.blend = uint8_t(m);
+                c.paint = paintIndex(p);
+            }
+    }
+
+    // Replaces a fill with a tiling pattern (command i of list l) by the copies of the cell.
+    void copiesOfCell(uint32_t l, size_t i) {
+        const Cmd c = out_.dls[l].cmds[i];
+        if (c.op != Op::Path || (c.flags & (kStroke | kChunked)) || !(c.flags & kFill)) return;
+        const Paint& p = out_.paints[c.paint];
+        if ((p.fill >> 24) != 255) return;
+        const Shading& S = out_.shadings[p.fillShade - 1u];
+        const Mat pm = S.m;
+        const uint32_t cell = S.cell;
+        const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep), det = pm.a * pm.d - pm.b * pm.c;
+        const float bb[4] = {S.bbox[0], S.bbox[1], S.bbox[2], S.bbox[3]};
+        if (!(std::fabs(det) > 1e-30) || !std::isfinite(det) || !(bb[2] > bb[0]) || !(bb[3] > bb[1])) return;
+        const Box fb = out_.dls[l].box(c);
+        double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300;  // the fill's box in pattern space
+        for (int k = 0; k < 4; ++k) {
+            const double x = fb[k & 1 ? 2 : 0] - pm.e, y = fb[k & 2 ? 3 : 1] - pm.f;
+            const double u = (pm.d * x - pm.c * y) / det, v = (pm.a * y - pm.b * x) / det;
+            u0 = std::min(u0, u), u1 = std::max(u1, u), v0 = std::min(v0, v), v1 = std::max(v1, v);
+        }
+        const double ka = std::ceil((u0 - bb[2]) / ax), kb = std::floor((u1 - bb[0]) / ax);
+        const double la = std::ceil((v0 - bb[3]) / ay), lb = std::floor((v1 - bb[1]) / ay);
+        const double n = (kb - ka + 1) * (lb - la + 1);
+        if (!(kb >= ka) || !(lb >= la) || !(n <= kMaxBlendCopies) || double(blendCopies_) + n > double(kMaxAllBlendCopies)) return;
+        blendCopies_ += size_t(n);
+        const uint8_t box[] = {uint8_t(Verb::Move), uint8_t(Verb::Line), uint8_t(Verb::Line), uint8_t(Verb::Line), uint8_t(Verb::Close)};
+        const uint32_t one = uint32_t(out_.dls.size()), all = one + 1;
+        out_.dls.resize(out_.dls.size() + 2);
+        {  // a copy: the cell within its box
+            DL& o = out_.dls[one];
+            o.setFrame(bb[0], bb[1], bb[2], bb[3]);
+            o.verbs.assign(box, box + 5);
+            for (float v : {bb[0], bb[1], bb[2], bb[1], bb[2], bb[3], bb[0], bb[3]}) o.pts.push_back(v);
+            Cmd push{Op::ClipPush, 0, 0, 0, 0, 5, 0, {}}, in{Op::Instance, 0, 0, 0, matIndex(one, Mat{}), cell, 0, {}};
+            o.setBox(push, bb[0], bb[1], bb[2], bb[3]);
+            o.setBox(in, bb[0], bb[1], bb[2], bb[3]);
+            o.cmds.push_back(push);
+            o.cmds.push_back(in);
+            o.cmds.push_back(Cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {}});
+        }
+        const DL& from = out_.dls[l];
+        DL& o = out_.dls[all];
+        o.setFrame(fb[0], fb[1], fb[2], fb[3]);
+        size_t np = 0;
+        for (uint32_t k = 0; k < c.b; ++k) {
+            const Verb v = Verb(from.verbs[c.a + k]);
+            o.verbs.push_back(from.verbs[c.a + k]);
+            np += v == Verb::Cubic ? 3 : v == Verb::Close ? 0 : 1;
+        }
+        for (size_t k = 0; k < np * 2; ++k) o.pts.push_back(from.pts[size_t(c.c) * 2 + k]);
+        const uint8_t cf = uint8_t((c.flags & kEvenOdd ? kClipEvenOdd : 0) | (c.flags & kOpposite ? kClipOpposite : 0));
+        Cmd push{Op::ClipPush, cf, 0, 0, 0, c.b, 0, {}};
+        o.setBox(push, fb[0], fb[1], fb[2], fb[3]);
+        o.cmds.push_back(push);
+        for (double y = la; y <= lb; ++y)
+            for (double x = ka; x <= kb; ++x) {
+                const Mat at = Mat{1, 0, 0, 1, x * ax, y * ay}.mul(pm);
+                float q[4] = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
+                for (int k = 0; k < 4; ++k) {
+                    const double px = bb[k & 1 ? 2 : 0], py = bb[k & 2 ? 3 : 1];
+                    const float X = float(at.a * px + at.c * py + at.e), Y = float(at.b * px + at.d * py + at.f);
+                    q[0] = std::min(q[0], X), q[1] = std::min(q[1], Y), q[2] = std::max(q[2], X), q[3] = std::max(q[3], Y);
+                }
+                Cmd in{Op::Instance, 0, 0, 0, matIndex(all, at), one, 0, {}};
+                o.setBox(in, q[0], q[1], q[2], q[3]);
+                o.cmds.push_back(in);
+            }
+        o.cmds.push_back(Cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {}});
+        Cmd in{Op::Instance, 0, c.ocg, 0, matIndex(l, Mat{}), all, 0, {}};
+        out_.dls[l].setBox(in, fb[0], fb[1], fb[2], fb[3]);
+        out_.dls[l].cmds[i] = in;
     }
 
     uint16_t tilingRef(Ctx& c, const Obj& ref, bool fill) {
@@ -1663,9 +1900,10 @@ private:
     }
 
     // ------------------------------------------------------------- shadings
-    std::map<std::tuple<uint64_t, double, double, double, double, double, double, bool>, uint16_t> shadeIdx_;
+    std::map<std::tuple<uint64_t, double, double, double, double, double, double, int>, uint16_t> shadeIdx_;
 
-    struct MeshV { float x, y; float c[8]; };
+    template <int N>
+    struct MeshV { float x, y; float c[N]; };
     struct MeshE { float x, y; uint32_t c; float t; };  // a mesh vertex as stored
     // Bit reader over mesh data: the whole decoded stream, or a window over a Flate stream inflated as read.
     struct MeshBits {
@@ -1714,17 +1952,18 @@ private:
 
     // Resolves a shading into PageDL::shadings (m: shading space -> DL space). Returns 1 + index, 0 if
     // unsupported. 'pattern': used as a shading pattern (Background applies).
-    uint16_t shadingRef(Ctx& c, const Obj& ref, const Mat& m, bool pattern) {
+    uint16_t shadingRef(Ctx& c, const Obj& ref, const Mat& m, bool pattern, uint8_t blend = kBlendNormal) {
         Obj sh = doc_.resolve(ref);
         const Dict* d = sh.t == ObjType::Strm ? sh.s->dict : sh.t == ObjType::Dct ? sh.d : nullptr;
         if (!d) return 0;
         uint64_t key = ref.t == ObjType::Ref ? ref.ref.num : uint64_t(reinterpret_cast<uintptr_t>(d));
-        auto ck = std::make_tuple(key ^ maskKey(), m.a, m.b, m.c, m.d, m.e, m.f, pattern);
+        auto ck = std::make_tuple(key ^ maskKey(), m.a, m.b, m.c, m.d, m.e, m.f, int(pattern) | blend << 1);
         if (auto it = shadeIdx_.find(ck); it != shadeIdx_.end()) return it->second;
         lastShadeInks_ = ~uint64_t(0);
         lastShadeUse_ = InkUse{};
         uint16_t r = buildShading(c, sh, d, m, pattern);
         if (r) {
+            out_.shadings[r - 1u].blend = blend;
             shadeInks_.resize(out_.shadings.size(), ~uint64_t(0));
             shadeInks_[r - 1u] = lastShadeInks_;
             shadeUse_.resize(out_.shadings.size());
@@ -1756,6 +1995,7 @@ private:
                 CSInfo* dev = cn == "DeviceGray" ? &g_gray : cn == "DeviceRGB" ? &g_rgb : cn == "DeviceCMYK" ? &g_cmyk : nullptr;
                 if (CSInfo* def = dev ? deviceDefault(c, dev) : nullptr; def && def != dev) cs = *def;
             }
+            else defaultBase(c, cv, cs);
         }
         if (cs.kind == CSKind::Pattern) return 0;
         noteSpots(&cs);
@@ -1765,13 +2005,14 @@ private:
         std::unique_ptr<PdfFunction> fn;
         if (const Obj* fo = d->get("Function")) {
             fn = PdfFunction::parse(doc_, *fo);
-            if (!fn) return 0;
+            // A shading's function takes one input (type 1: two). One of very many is a mistake, which draws nothing.
+            if (!fn || fn->nIn > 16) return 0;
             if (S.type == 1 && (opt_.fastPaths & kFastCalculator)) fn = fastCalculator(doc_, *fo, std::move(fn), opt_.fastPaths);
         }
         auto colorOf = [&](const float* comp) -> uint32_t {
             if (!fn) return csToRGB(&cs, comp);
             // One input (t; type 1 has its own path); a function asking for more reads zeros.
-            float in[16] = {0}, out[PdfFunction::kMaxOut] = {0};
+            float in[PdfFunction::kMaxIn] = {0}, out[PdfFunction::kMaxOut] = {0};
             in[0] = comp[0];
             fn->eval(in, out);
             return csToRGB(&cs, out);
@@ -1850,7 +2091,8 @@ private:
             fillLut(S, colorOf, float(t01[0]), float(t01[1]));
         } else {
             if (sh.t != ObjType::Strm) return 0;
-            if (!decodeMesh(sh.s, d, S, cs, fn.get(), colorOf)) return 0;
+            if (!(fn || cs.comps <= 8 ? decodeMesh<8>(sh.s, d, S, cs, fn.get(), colorOf)
+                                      : decodeMesh<kMaxComps>(sh.s, d, S, cs, fn.get(), colorOf))) return 0;
             if (S.tri.empty() && S.lattice.empty()) return 0;
         }
         out_.shadings.push_back(std::move(S));
@@ -1867,14 +2109,15 @@ private:
     }
 
     // Types 4-7: vertex data -> triangles in shading space. Patches are tessellated on an N x N grid.
-    template <class F>
+    // N: room for the components of a vertex, at least as many as the space has (8 in all but rare files).
+    template <int N, class F>
     bool decodeMesh(const Stream* st, const Dict* d, Shading& S, const CSInfo& cs, PdfFunction* fn, F& colorOf) {
         auto inum = [&](const char* k) { const Obj* o = d->get(k); return o ? toInt(doc_.resolve(*o).num()) : 0; };
         int bpc = inum("BitsPerCoordinate"), bpcomp = inum("BitsPerComponent"), bpf = inum("BitsPerFlag");
         int nc = fn ? 1 : cs.comps;
-        if (bpc < 1 || bpc > 32 || bpcomp < 1 || bpcomp > 16 || nc < 1 || nc > 8) return false;
+        if (bpc < 1 || bpc > 32 || bpcomp < 1 || bpcomp > 16 || nc < 1 || nc > N) return false;
         if (S.type != 5 && bpf != 2 && bpf != 4 && bpf != 8) return false;
-        double dec[20];
+        double dec[4 + 2 * N];
         if (!numArray(d->get("Decode"), dec, 4 + 2 * nc)) return false;
         // A large Flate stream is inflated as it is read (meshes of millions of vertices hold hundreds of MB).
         // Smaller ones are decoded whole, about twice as fast: their vertices take more memory than the data.
@@ -1895,7 +2138,7 @@ private:
         float t0 = 0, t1 = 1;
         if (byT) { t0 = float(dec[4]); t1 = float(dec[5]); }  // the parametric (or tint) range of the vertex data
         if (byT) { S.useT = 1; fillLut(S, colorOf, t0, t1); }
-        using V = MeshV;
+        using V = MeshV<N>;
         auto readV = [&](V& o) {
             o.x = float(dec[0] + B.get(bpc) * (dec[1] - dec[0]));
             o.y = float(dec[2] + B.get(bpc) * (dec[3] - dec[2]));
@@ -1923,13 +2166,73 @@ private:
             }
             emit(a); emit(b); emit(cc);
         };
+        // Colours are interpolated in the shading's space (8.7.4.5.5). Lab is far from linear in RGB, where triangles
+        // are filled, so there a triangle is cut in parts small enough for the two to agree. Each edge is cut or not by
+        // its own two ends alone: the triangles on its two sides cut it alike.
+        const bool curved = !byT && cs.kind == CSKind::Lab;
+        auto between = [nc](const V& a, const V& b, float t) {
+            V m{};
+            m.x = a.x * (1 - t) + b.x * t;
+            m.y = a.y * (1 - t) + b.y * t;
+            for (int i = 0; i < nc; ++i) m.c[i] = a.c[i] * (1 - t) + b.c[i] * t;
+            return m;
+        };
+        auto bends = [&](const V& a, const V& b) {
+            const uint32_t ca = colorOf(a.c), cb = colorOf(b.c);
+            for (const float t : {0.5f, 0.25f, 0.75f}) {
+                const uint32_t cm = colorOf(between(a, b, t).c);
+                for (int sh = 0; sh < 24; sh += 8) {
+                    const float straight = float((ca >> sh) & 255) * (1 - t) + float((cb >> sh) & 255) * t;
+                    if (std::fabs(float((cm >> sh) & 255) - straight) > 2.f) return true;
+                }
+            }
+            return false;
+        };
+        auto cutTriangle = [&](auto&& self, const V& a, const V& b, const V& cc, int depth) -> void {
+            const bool more = depth < 6 && S.tri.size() / 2 < maxV / 4;
+            const bool ab = more && bends(a, b), bc = more && bends(b, cc), ca = more && bends(cc, a);
+            if (!ab && !bc && !ca) return triangle(a, b, cc);
+            const V mab = between(a, b, 0.5f), mbc = between(b, cc, 0.5f), mca = between(cc, a, 0.5f);
+            const int next = depth + 1;
+            if (ab && bc && ca) {
+                self(self, a, mab, mca, next);
+                self(self, mab, b, mbc, next);
+                self(self, mca, mbc, cc, next);
+                self(self, mab, mbc, mca, next);
+            } else if (ab && bc) {
+                self(self, mab, b, mbc, next);
+                self(self, a, mab, mbc, next);
+                self(self, a, mbc, cc, next);
+            } else if (bc && ca) {
+                self(self, mbc, cc, mca, next);
+                self(self, b, mbc, mca, next);
+                self(self, b, mca, a, next);
+            } else if (ca && ab) {
+                self(self, mca, a, mab, next);
+                self(self, cc, mca, mab, next);
+                self(self, cc, mab, b, next);
+            } else if (ab) {
+                self(self, a, mab, cc, next);
+                self(self, mab, b, cc, next);
+            } else if (bc) {
+                self(self, b, mbc, a, next);
+                self(self, mbc, cc, a, next);
+            } else {
+                self(self, cc, mca, b, next);
+                self(self, mca, a, b, next);
+            }
+        };
+        auto fillTriangle = [&](const V& a, const V& b, const V& cc) {
+            if (curved) cutTriangle(cutTriangle, a, b, cc, 0);
+            else triangle(a, b, cc);
+        };
         int vbits = 2 * bpc + nc * bpcomp;
         if (S.type == 4) {
             // other readers start each vertex on a byte boundary
             V va{}, vb{}, vc{};
             int have = 0;
             while (B.has(bpf + vbits)) {
-                int f = int(B.raw(bpf));
+                int f = int(B.raw(bpf) & 3);  // only the two low bits count
                 V nv{};
                 readV(nv);
                 B.align();
@@ -1937,12 +2240,30 @@ private:
                 if (f == 0 || have < 3) {
                     if (f == 0 && have >= 3) have = 0;
                     (have == 0 ? va : have == 1 ? vb : vc) = nv;
-                    if (++have == 3) triangle(va, vb, vc);
+                    if (++have == 3) fillTriangle(va, vb, vc);
                     continue;
                 }
                 if (f == 1) { va = vb; vb = vc; vc = nv; }
                 else { vb = vc; vc = nv; }  // f == 2: (va, vc, new)
-                triangle(va, vb, vc);
+                fillTriangle(va, vb, vc);
+            }
+        } else if (S.type == 5 && curved) {  // as triangles, to be cut
+            const int vpr = inum("VerticesPerRow");
+            if (vpr < 2 || size_t(vpr) > maxV) return false;
+            std::vector<V> above, row;
+            while (B.has(vbits)) {
+                row.clear();
+                for (int i = 0; i < vpr && B.has(vbits); ++i) {
+                    row.emplace_back();
+                    readV(row.back());
+                }
+                if (row.size() < size_t(vpr)) break;
+                for (size_t i = 0; i + 1 < above.size(); ++i) {
+                    fillTriangle(above[i], above[i + 1], row[i]);
+                    fillTriangle(above[i + 1], row[i + 1], row[i]);
+                }
+                if (out_.dropped & kDropMeshSize) break;
+                std::swap(above, row);
             }
         } else if (S.type == 5) {
             int vpr = inum("VerticesPerRow");
@@ -2033,7 +2354,7 @@ private:
             const bool tensor = S.type == 7;
             struct P { float x, y; };
             P pt[4][4] = {}, prevP[4][4] = {};
-            float col[4][8] = {}, prevC[4][8] = {};  // corners: 0 = p00, 1 = p03, 2 = p33, 3 = p30
+            float col[4][N] = {}, prevC[4][N] = {};  // corners: 0 = p00, 1 = p03, 2 = p33, 3 = p30
             bool havePrev = false;
             // stream order of the 12 boundary points and 4 interior points
             static const int ord[16][2] = {{0, 0}, {0, 1}, {0, 2}, {0, 3}, {1, 3}, {2, 3}, {3, 3}, {3, 2},
@@ -2046,7 +2367,7 @@ private:
                 for (int i = 0; i < nc; ++i) o[i] = float(dec[4 + 2 * i] + B.get(bpcomp) * (dec[5 + 2 * i] - dec[4 + 2 * i]));
             };
             while (B.has(bpf)) {
-                int f = int(B.raw(bpf));
+                int f = int(B.raw(bpf) & 3);  // only the two low bits count
                 int npts = (f == 0 ? 12 : 8) + (tensor ? 4 : 0), ncol = f == 0 ? 4 : 2;
                 if (!B.has(npts * 2 * bpc + ncol * nc * bpcomp)) break;
                 if (f != 0 && !havePrev) break;
@@ -2057,10 +2378,9 @@ private:
                                                    {{3, 3}, {3, 2}, {3, 1}, {3, 0}},
                                                    {{3, 0}, {2, 0}, {1, 0}, {0, 0}}};
                     static const int ec[4][2] = {{0, 0}, {1, 2}, {2, 3}, {3, 0}};
-                    if (f > 3) break;
                     for (int k = 0; k < 4; ++k) pt[0][k] = prevP[e[f][k][0]][e[f][k][1]];
-                    std::copy(prevC[ec[f][0]], prevC[ec[f][0]] + 8, col[0]);
-                    std::copy(prevC[ec[f][1]], prevC[ec[f][1]] + 8, col[1]);
+                    std::copy(prevC[ec[f][0]], prevC[ec[f][0]] + nc, col[0]);
+                    std::copy(prevC[ec[f][1]], prevC[ec[f][1]] + nc, col[1]);
                     first = 4;
                 }
                 for (int k = first; k < 12; ++k) readP(pt[ord[k][0]][ord[k][1]]);
@@ -2082,9 +2402,9 @@ private:
                     pt[2][1] = I(3, 0, 3, 1, 2, 0, 3, 3, 0, 0, 0, 1, 2, 3, 0, 3, 0, 0);
                     pt[2][2] = I(3, 3, 3, 2, 2, 3, 3, 0, 0, 3, 0, 2, 2, 0, 0, 0, 0, 0);
                 }
-                tessellate(pt, col, nc, prep, put, S);
+                tessellate(pt, col, nc, curved, fillTriangle, prep, put, S);
                 std::copy(&pt[0][0], &pt[0][0] + 16, &prevP[0][0]);
-                std::copy(&col[0][0], &col[0][0] + 32, &prevC[0][0]);
+                std::copy(&col[0][0], &col[0][0] + 4 * N, &prevC[0][0]);
                 havePrev = true;
                 if (S.tri.size() / 2 >= maxV) break;
             }
@@ -2120,8 +2440,9 @@ private:
         }
     }
 
-    template <class P, class Prep, class Put>
-    void tessellate(const P (&pt)[4][4], const float (&col)[4][8], int nc, Prep& prep, Put& put, Shading& S) {
+    template <class P, int N, class Fill, class Prep, class Put>
+    void tessellate(const P (&pt)[4][4], const float (&col)[4][N], int nc, bool curved, Fill& fill, Prep& prep, Put& put,
+                    Shading& S) {
         // Grid density from each boundary curve alone (the extent of its four control points, in DL units after
         // the shading matrix): the patch on the other side of an edge works out the same number from the same
         // points. Each way takes the larger of its two edges; an edge that needs fewer steps keeps its own
@@ -2141,8 +2462,8 @@ private:
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (auto& r : pt) for (auto& q : r) { x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
         // A parallelogram with its control points at the thirds and colours that vary linearly is drawn exactly by
-        // two triangles.
-        {
+        // two triangles, unless the space is not linear in RGB.
+        if (!curved) {
             const double tol = 1e-5 * std::max(double(std::max(x1 - x0, y1 - y0)), 1e-30);
             bool affine = true;
             for (int a = 0; a < 4 && affine; ++a)
@@ -2160,7 +2481,7 @@ private:
             }
         }
         auto bern = [](float t, float* b) { float u = 1 - t; b[0] = u * u * u; b[1] = 3 * u * u * t; b[2] = 3 * u * t * t; b[3] = t * t * t; };
-        using V = MeshV;
+        using V = MeshV<N>;
         std::vector<V> g(size_t((NU + 1) * (NV + 1)));
         for (int j = 0; j <= NV; ++j)
             for (int i = 0; i <= NU; ++i) {
@@ -2213,6 +2534,16 @@ private:
         snap(1, eV1, NU);
         snap(2, eU0, NV);
         snap(3, eU1, NV);
+        if (curved) {
+            for (int j = 0; j < NV; ++j)
+                for (int i = 0; i < NU; ++i) {
+                    const V* q = &g[size_t(j * (NU + 1) + i)];
+                    const V* r = q + (NU + 1);
+                    fill(q[0], q[1], r[0]);
+                    fill(q[1], r[1], r[0]);
+                }
+            return;
+        }
         std::vector<MeshE> e(g.size());
         for (size_t k = 0; k < g.size(); ++k) e[k] = prep(g[k]);
         for (int j = 0; j < NV; ++j)
@@ -2411,6 +2742,8 @@ private:
     }
 
     void showText(Ctx& c, std::string_view raw, bool hex) {
+        ++textShown_;
+        strokes_ += c.gs.tr == 1 || c.gs.tr == 2 || c.gs.tr == 5 || c.gs.tr == 6;
         if (hex) decodeHex(raw, sbuf_);
         else decodeLiteral(raw, sbuf_);
         if (c.gs.font && c.gs.font->t3) {
@@ -2496,6 +2829,14 @@ private:
                                              : uint16_t(code));
             if (clipMode && prog) {  // the outline as placed: the run's matrix, then the glyph's origin
                 const GlyphOutline& o = prog->outline(dl.glyphs.back());
+                if (o.verbs.empty() && !c.clipTextLost) {
+                    char32_t u[8];
+                    const int nu = prog->unicode(code, u, 8);
+                    bool blank = nu > 0 || code == 32;
+                    for (int j = 0; j < nu; ++j)
+                        blank = blank && (u[j] == 0x20 || u[j] == 0xa0 || (u[j] >= 0x2000 && u[j] <= 0x200b) || u[j] == 0x3000);
+                    c.clipTextLost = !blank;
+                }
                 if (c.clipTextPts.size() + o.pts.size() <= kMaxClipTextPts) {
                     c.clipTextVerbs.insert(c.clipTextVerbs.end(), o.verbs.begin(), o.verbs.end());
                     for (size_t j = 0; j + 1 < o.pts.size(); j += 2) {
@@ -2572,7 +2913,7 @@ private:
         TextSink* text = opt_.text;
         const Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
         const float runSize = text ? float(std::hypot(base.mul(c.tm).mul(g.ctm).c, base.mul(c.tm).mul(g.ctm).d)) : 0.f;
-        const bool draw = (g.tr & 3) != 3 || (opt_.strict & kStrictType3RenderModes);
+        const bool draw = (g.tr & 7) != 3;  // only the invisible mode applies to Type 3 glyphs (9.3.6)
         if (draw) knockText(c);
         for (size_t i = 0; i < s.size(); ++i) {
             const uint32_t code = uint8_t(s[i]);
@@ -2849,13 +3190,18 @@ private:
                                                           c.gs.smaskDepth == 0));
         activeForms_.push_back(key);
         if (opt_.instanceForms && !inPlace) {
-            const Paint& gp = inner.paint;
-            auto ck = std::make_tuple(key ^ maskKey(), gp.fill, gp.stroke, c.gs.lineWidthUser);
+            std::string tk = formTextKey(inner), sk = formStrokeKey(inner);
+            std::vector<FormRecord>& recs = formCache_[formKey(key ^ maskKey(), inner)];
+            auto it = std::find_if(recs.begin(), recs.end(), [&](const FormRecord& r) {
+                return (!r.text || r.textKey == tk) && (!r.stroke || r.strokeKey == sk);
+            });
             uint32_t sub;
-            auto it = formCache_.find(ck);
-            if (it != formCache_.end()) {
-                sub = it->second;
+            if (it != recs.end()) {
+                sub = it->sub;
+                textShown_ += it->text;  // what it used counts for a form being recorded around it
+                strokes_ += it->stroke;
             } else {
+                const uint64_t text0 = textShown_, strokes0 = strokes_;
                 sub = uint32_t(out_.dls.size());
                 out_.dls.emplace_back();
                 if (hasBB) {
@@ -2873,7 +3219,8 @@ private:
                 knockoutDepth_ += group && gi.knockout;
                 runForm(so.s, fres, sub, g0, c.depth + 1, hasBB ? bb : nullptr, fm);
                 knockoutDepth_ -= group && gi.knockout;
-                formCache_.emplace(ck, sub);
+                const bool text = textShown_ != text0, stroke = strokes_ != strokes0;
+                recs.push_back({text, stroke, text ? std::move(tk) : std::string(), stroke ? std::move(sk) : std::string(), sub});
             }
             DL& dl = out_.dls[c.dl];
             uint32_t mi = matIndex(c.dl, c.gs.ctm);
@@ -2912,27 +3259,36 @@ private:
     // this way (forms that each draw the next ten times) then cost one pass per level, not ten to the power.
     int knockoutDepth_ = 0;
     // Deep nesting: a form or Type 3 glyph placed at kMaxDepth or deeper is drawn into the placing list, so that
-    // lists nest no deeper than without it. Those levels stop once the page has run kDeepOps operators.
-    static constexpr uint64_t kDeepOps = uint64_t(1) << 27;
+    // lists nest no deeper than without it. Those levels stop once the page has run deepOps_ operators.
+public:
+    static constexpr uint64_t kDeepOps = uint64_t(1) << 27;       // kStrictDeepNesting
+    static constexpr uint64_t kDeepOpsAgain = uint64_t(1) << 24;  // a page read again for its depth
+    uint64_t deepOps_ = kDeepOps;
+private:
     bool inlineDeep(const Ctx& c) const { return deep_ && c.depth >= kMaxDepth; }
-    bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > kDeepOps; }
+    bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > deepOps_; }
 
-    // Text knockout (kStrictTextKnockout): from the first glyph of a text object painted with transparency (an
-    // opacity below 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own,
-    // drawn as a non-isolated knockout group. An operator other than text, colour or graphics state ends it.
+    // Text knockout (TK, 9.3.8): from the first glyph of a text object painted with transparency (an opacity below
+    // 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own, drawn as a
+    // non-isolated knockout group. An operator other than text, colour or graphics state ends it. A segment's
+    // worker leaves such a text object to the page's thread.
     const Ctx* knockCtx_ = nullptr;  // the run whose text object is in a group
     uint32_t knockOuter_ = 0;        // the list the group is drawn in
     uint32_t textDl(const Ctx& c) const { return knockCtx_ == &c ? knockOuter_ : c.dl; }
     void knockText(Ctx& c) {
-        if (!(opt_.strict & kStrictTextKnockout) || knockCtx_ || !c.inText || mode_ != Mode::Normal ||
-            c.depth >= kMaxDepth || !c.gs.tk)
+        // Inside a knockout group each glyph is an element already, and knocks out those before it.
+        if (knockCtx_ || !c.inText || mode_ == Mode::Scan || c.depth >= kMaxDepth || !c.gs.tk || knockoutDepth_ > 0)
             return;
         const GState& g = c.gs;
         const int tr = g.tr & 3;
         const bool fill = tr == 0 || tr == 2, stroke = tr == 1 || tr == 2;
         if (!((fill && g.fillAlpha < 1) || (stroke && g.strokeAlpha < 1) || g.paint.blend != kBlendNormal ||
-              g.smaskDepth > 0))
+              g.smaskDepth > 0 || c.knockAhead))
             return;
+        if (mode_ == Mode::Worker) {
+            abort_ = true;
+            return;
+        }
         const uint32_t sub = uint32_t(out_.dls.size());
         out_.dls.emplace_back();
         const DL& outer = out_.dls[c.dl];
@@ -2964,6 +3320,10 @@ private:
     }
     // Operators that leave a text object's group open.
     bool keepsTextGroup(const Ctx& c, uint32_t k) {
+        if (k == K("gs")) return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
+        return textGroupOperator(k);
+    }
+    static bool textGroupOperator(uint32_t k) {
         switch (k) {
             case K("Tj"): case K("TJ"): case K("'"): case K("\""): case K("Tc"): case K("Tw"): case K("Tz"):
             case K("TL"): case K("Ts"): case K("Tr"): case K("Tf"): case K("Td"): case K("TD"): case K("Tm"):
@@ -2973,7 +3333,6 @@ private:
             case K("w"): case K("J"): case K("j"): case K("M"): case K("d"): case K("ri"): case K("i"):
             case K("BMC"): case K("BDC"): case K("EMC"): case K("MP"): case K("DP"): case K("BX"): case K("EX"):
                 return true;
-            case K("gs"): return nops_ > 0 && ops_[0].k == 1 && !gsMasks(c, ops_[0].s);
             default: return false;
         }
     }
@@ -3135,7 +3494,8 @@ private:
         const uint8_t* eod = asciiDataEnd(p, end, ascii);
         Parser ps{p, end, &tmp_};
         int64_t w = 0, h = 0, bpc = 8, comps = 1, len = -1;
-        bool filtered = false, mask = false, flate = false;
+        bool filtered = false, mask = false, flate = false, lzw = false;
+        int early = 1;  // LZW /EarlyChange
         for (;;) {
             ps.skipWs();
             if (ps.p >= end) break;
@@ -3159,6 +3519,12 @@ private:
                 filtered = !v.isNull();
                 const Obj first = v.t == ObjType::Arr && !v.a->v.empty() ? v.a->v[0] : v;
                 flate = first.t == ObjType::Name && (first.str() == "Fl" || first.str() == "FlateDecode");
+                lzw = first.t == ObjType::Name && (first.str() == "LZW" || first.str() == "LZWDecode");
+            } else if (kn == "DP" || kn == "DecodeParms") {
+                const Obj first = v.t == ObjType::Arr && !v.a->v.empty() ? v.a->v[0] : v;
+                if (first.t == ObjType::Dct)
+                    if (const Obj* e = first.d->get("EarlyChange"))
+                        early = toInt(e->num(1));  // as the decoder reads it
             } else if (kn == "L" || kn == "Length") len = v.isNum() ? whole(v.num()) : -1;
             else if (kn == "IM" || kn == "ImageMask") mask = v.t == ObjType::Bool && v.b;
             else if (kn == "CS" || kn == "ColorSpace") {
@@ -3211,6 +3577,15 @@ private:
         if (flate && !stop && q < end) {
             bool cut = false;
             const size_t n = zlibStreamLength(q, size_t(end - q), kMaxDecoded, &cut);
+            if (more && (cut || (n && cutAfter(q + n)))) {
+                r.cut = true;
+                return r;
+            }
+            if (n) endsAt(q + n);
+        }
+        if (lzw && !stop && q < end) {  // the end of LZW data: its end-of-data code
+            bool cut = false;
+            const size_t n = lzwStreamLength(q, size_t(end - q), early, kMaxDecoded, &cut);
             if (more && (cut || (n && cutAfter(q + n)))) {
                 r.cut = true;
                 return r;
@@ -3351,29 +3726,36 @@ private:
     }
 
     // A visibility expression (/VE): [/And|/Or operands...] or [/Not operand], each operand a group or a nested
-    // expression. Appends it in prefix order; false when it is not a valid one (then it is ignored).
-    bool visibilityExpr(const Obj& e, int depth, std::vector<PageDL::OcTerm::Ve>& out) {
+    // expression, nested to any depth. Appends it in prefix order; false when it is not a valid one or has more
+    // than kMaxVeNodes terms (then it is ignored).
+    bool visibilityExpr(const Obj& root, std::vector<PageDL::OcTerm::Ve>& out) {
         using Ve = PageDL::OcTerm::Ve;
-        if (depth > 32 || out.size() >= 4096) return false;
-        const Obj v = doc_.resolve(e);
-        if (v.t == ObjType::Dct) {
-            if (e.t != ObjType::Ref) return false;
-            out.push_back({Ve::Group, 0, uint32_t(e.ref.num)});
-            return true;
+        constexpr size_t kMaxVeNodes = 4096;
+        std::vector<Obj> todo{root};  // operands still to read, the next one last
+        while (!todo.empty()) {
+            const Obj e = todo.back();
+            todo.pop_back();
+            const Obj v = doc_.resolve(e);
+            if (v.t == ObjType::Dct) {
+                if (e.t != ObjType::Ref) return false;
+                out.push_back({Ve::Group, 0, uint32_t(e.ref.num)});
+                continue;
+            }
+            if (v.t != ObjType::Arr || v.a->v.empty()) return false;
+            const Obj op = doc_.resolve(v.a->v[0]);
+            const size_t n = v.a->v.size() - 1;
+            Ve node;
+            if (op.isName("And")) node.op = Ve::And;
+            else if (op.isName("Or")) node.op = Ve::Or;
+            else if (op.isName("Not")) node.op = Ve::Not;
+            else return false;
+            if (n == 0 || (node.op == Ve::Not && n != 1) || n > 0xffff) return false;
+            // Every pending operand adds at least one term.
+            if (out.size() + 1 + todo.size() + n > kMaxVeNodes) return false;
+            node.n = uint16_t(n);
+            out.push_back(node);
+            for (size_t i = n; i >= 1; --i) todo.push_back(v.a->v[i]);
         }
-        if (v.t != ObjType::Arr || v.a->v.empty()) return false;
-        const Obj op = doc_.resolve(v.a->v[0]);
-        const size_t n = v.a->v.size() - 1;
-        Ve node;
-        if (op.isName("And")) node.op = Ve::And;
-        else if (op.isName("Or")) node.op = Ve::Or;
-        else if (op.isName("Not")) node.op = Ve::Not;
-        else return false;
-        if (n == 0 || (node.op == Ve::Not && n != 1) || n > 0xffff) return false;
-        node.n = uint16_t(n);
-        out.push_back(node);
-        for (size_t i = 1; i <= n; ++i)
-            if (!visibilityExpr(v.a->v[i], depth + 1, out)) return false;
         return true;
     }
 
@@ -3432,7 +3814,7 @@ private:
                 // A visibility expression, when valid, decides instead of /OCGs and /P.
                 if (const Obj* ve = o.d->get("VE")) {
                     std::vector<PageDL::OcTerm::Ve> expr;
-                    if (visibilityExpr(*ve, 0, expr)) {
+                    if (visibilityExpr(*ve, expr)) {
                         term.ve = std::move(expr);
                         for (const PageDL::OcTerm::Ve& x : term.ve)
                             if (x.op == PageDL::OcTerm::Ve::Group && term.groups.size() < 64 &&
@@ -3681,6 +4063,22 @@ private:
                     p = im.after;
                     inlineImage(c, im);
                 } else if (!g_lexOnly) {
+                    if (k == K("BT")) {
+                        // whether a later glyph of this text object may be painted with transparency: up to its ET
+                        // or kKnockAhead bytes, whatever the window
+                        c.knockAhead = false;
+                        if (c.gs.tk && mode_ != Mode::Scan && knockoutDepth_ == 0 && transparentGsIn(c.res)) {
+                            int ahead = textKnocksAhead(c, p, end, kWindow && win);
+                            while (kWindow && ahead < 0) {
+                                const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
+                                asciiScan_ = {};
+                                tok = w.from, p = w.p, end = w.end;
+                                win = chain->partial();
+                                ahead = textKnocksAhead(c, p, end, win);
+                            }
+                            c.knockAhead = ahead > 0;
+                        }
+                    }
                     exec(c, k);
                 }
                 if ((++cancelTick_ & 1023) == 0 && poll(chain ? chain->at(p) : kNoPosition)) {
@@ -3732,6 +4130,113 @@ private:
         const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
         const Dict* d = egd && egd->get(name) ? doc_.resourceDictOf(*egd->get(name)) : nullptr;
         return d && d->get("SMask");
+    }
+
+    // Whether a graphics state parameter dictionary brings transparency to what is painted after it: an opacity
+    // below 1 or a blend mode other than Normal.
+    bool gsTransparent(const Dict* d) {
+        if (!d) return false;
+        for (const char* key : {"ca", "CA"})
+            if (const Obj* o = d->get(key)) {
+                const Obj v = doc_.resolve(*o);
+                if (v.isNum() && v.num() < 1) return true;
+            }
+        if (const Obj* o = d->get("BM")) {
+            Obj v = doc_.resolve(*o);
+            if (v.t == ObjType::Arr) v = v.a->v.empty() ? Obj() : doc_.resolve(v.a->v[0]);
+            if (v.t == ObjType::Name && !v.isName("Normal") && !v.isName("Compatible")) return true;
+        }
+        return false;
+    }
+    // Whether some graphics state in the resources brings transparency (cached per resource dictionary).
+    std::unordered_map<const Dict*, bool> transparentGsIn_;
+    const Dict* lastGsRes_ = nullptr;
+    bool lastGsAny_ = false;
+    bool transparentGsIn(const Dict* res) {
+        if (!res) return false;
+        if (res == lastGsRes_) return lastGsAny_;
+        lastGsRes_ = res;
+        lastGsAny_ = transparentGsIn1(res);
+        return lastGsAny_;
+    }
+    bool transparentGsIn1(const Dict* res) {
+        auto it = transparentGsIn_.find(res);
+        if (it != transparentGsIn_.end()) return it->second;
+        bool any = false;
+        const Obj* eg = res->get("ExtGState");
+        if (const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr)
+            for (const auto& e : egd->v)
+                if ((any = gsTransparent(doc_.resourceDictOf(e.second)))) break;
+        transparentGsIn_.emplace(res, any);
+        return any;
+    }
+    // From just after a BT: whether a gs bringing transparency comes before its ET, with no operator on the way
+    // that ends the text object's group (keepsTextGroup). 1 yes, 0 no, -1 not known yet: the content goes on
+    // after 'end' ('more') and more of it is needed. Looks at kKnockAhead bytes at most.
+    static constexpr size_t kKnockAhead = 256 * 1024;
+    int textKnocksAhead(const Ctx& c, const uint8_t* p, const uint8_t* end, bool more) {
+        const uint8_t* const stop = size_t(end - p) > kKnockAhead ? p + kKnockAhead : end;
+        const int atEnd = stop < end || !more ? 0 : -1;  // what running out of bytes means
+        const uint8_t *name0 = nullptr, *name1 = nullptr;  // the last name operand
+        while (p < stop) {
+            const uint8_t ch = *p;
+            if (isWs(ch)) {
+                ++p;
+            } else if (ch == '%') {
+                while (p < stop && *p != '\n' && *p != '\r') ++p;
+            } else if (ch == '(') {  // as the lexer reads strings
+                int d = 1;
+                for (++p; p < stop; ++p) {
+                    if (*p == '\\') {
+                        if (++p >= stop) break;
+                    } else if (*p == '(') {
+                        ++d;
+                    } else if (*p == ')' && --d == 0) {
+                        break;
+                    }
+                }
+                if (p >= stop) return atEnd;
+                ++p;
+            } else if (ch == '<' && !(p + 1 < stop && p[1] == '<')) {
+                while (p < stop && *p != '>') ++p;
+                if (p >= stop) return atEnd;
+                ++p;
+            } else if (ch == '[' || ch == '<') {  // an array (TJ) or a dictionary (BDC): whole, or not known
+                Parser ps{p, stop, &tmp_};
+                ps.parse();
+                if (ps.p >= stop) return atEnd;
+                p = ps.p;
+            } else if (ch == '/') {
+                const uint8_t* s = ++p;
+                while (p < stop && isRegular(*p)) ++p;
+                if (p >= stop) return atEnd;
+                name0 = s, name1 = p;
+            } else if (!isRegular(ch)) {
+                ++p;  // a stray delimiter
+            } else {
+                const uint8_t* s = p;
+                while (p < stop && isRegular(*p)) ++p;
+                if (p >= stop) return atEnd;
+                const bool number = unsigned(ch - '0') < 10 || ch == '-' || ch == '+' || ch == '.';
+                if (number) continue;
+                const size_t len = size_t(p - s);
+                uint32_t k = 0;
+                if (len <= 3)
+                    for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
+                if (len > 3 || k == K("ET")) return 0;
+                if (k == K("gs")) {
+                    const Obj* eg = c.res ? c.res->get("ExtGState") : nullptr;
+                    const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr;
+                    const Obj* e = egd && name0 ? egd->get(keptName(name0, name1, &tmp_)) : nullptr;  // as keys are kept
+                    const Dict* d = e ? doc_.resourceDictOf(*e) : nullptr;
+                    if (d && d->get("SMask")) return 0;  // ends the group
+                    if (gsTransparent(d)) return 1;
+                    continue;
+                }
+                if (!textGroupOperator(k)) return 0;
+            }
+        }
+        return atEnd;
     }
 
     // Worker: whether a segment's thread runs operator k here. Others (forms, images, shadings, patterns, colour
@@ -4413,10 +4918,42 @@ private:
         return n;
     }
 
+    // In the parallel reading: textKnocksAhead on the contents from 'at' (just after a BT), read as far as needed.
+    ParallelLexer* parLex_ = nullptr;
+    uint64_t knockAt_ = ~uint64_t(0);  // the last position asked about, and the answer
+    bool knockWas_ = false;
+    std::vector<uint8_t> knockBuf_;
+    bool knocksAheadAt(const Ctx& c, const ParallelLexer::Chunk& ch, uint64_t at) {
+        if (at == knockAt_) return knockWas_;
+        knockAt_ = at;
+        if (at >= ch.start && at <= ch.start + ch.data.size()) {  // in the chunk's bytes, mostly: read there
+            const uint8_t* p = ch.data.data() + (at - ch.start);
+            const int r = textKnocksAhead(c, p, ch.data.data() + ch.data.size(), true);
+            if (r >= 0) return knockWas_ = r > 0;
+        }
+        std::vector<uint8_t>& b = knockBuf_;
+        for (size_t want = size_t(64) * 1024;; want = std::min(want * 2, kKnockAhead + 1)) {
+            b.clear();
+            parLex_->copy(at, want, b);
+            const uint8_t* p = b.data();
+            const int r = textKnocksAhead(c, p, p + b.size(), parLex_->more(at + b.size()));
+            if (r >= 0 || want > kKnockAhead) return knockWas_ = r > 0;
+        }
+    }
+    // Whether the text object of a BT ending at 'at' has its group start at its first glyph: it is run by the page's
+    // thread then, not scanned into a segment.
+    bool knockBTAt(const Ctx& c, const ParallelLexer::Chunk& ch, const ParallelLexer::Group& g) {
+        return parLex_ && c.gs.tk && knockoutDepth_ == 0 && transparentGsIn(c.res) && knocksAheadAt(c, ch, ch.endOf(g));
+    }
+
     // One group of the contents, in order: scanned into the open segment, or run here.
     void step(Ctx& c, const ParallelLexer::Chunk& ch, size_t i) {
         const ParallelLexer::Group& g = ch.groups[i];
-        if (seg_) {
+        // A text object whose group starts at its first glyph (see textKnocksAhead) is run here: the segments'
+        // threads do not look ahead.
+        bool knockBT = false;
+        if (g.op == K("BT") && !g_lexOnly) knockBT = knockBTAt(c, ch, g);
+        if (seg_ && !knockBT) {
             mode_ = Mode::Scan;
             const bool scanned = scanGroup(c, ch, g);
             mode_ = Mode::Normal;
@@ -4442,8 +4979,9 @@ private:
                 }
                 return;
             }
-            settleSegments(c);
         }
+        if (seg_) settleSegments(c);
+        if (g.op == K("BT")) c.knockAhead = knockBT;
         replay(c, ch, g);
         if (parInterp_ && ++serialRun_ >= std::max(1u, segOps_ / 32) && canCut(c) && !cancelled_) {
             serialRun_ = 0;
@@ -4455,6 +4993,7 @@ private:
         ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr,
                          (opt_.fastPaths & kFastNumbers) != 0, (opt_.fastPaths & kFastFlateBytes) != 0);
         ParWindow win(pl);
+        parLex_ = &pl;
         Ctx c;
         c.uncolored = false;
         c.dl = 0;
@@ -4537,6 +5076,8 @@ private:
         nops_ = 0;
         arr_.clear();
         pl.finish();
+        parLex_ = nullptr;
+        knockAt_ = ~uint64_t(0);
         out_.st.decodeMs += pl.ms;
         out_.st.contentBytes += pl.bytes;
         if (pl.missing) problem(kProblemMissingContent);
@@ -5002,12 +5543,13 @@ private:
             case K("BT"):
                 c.inText = true;
                 c.tm = c.tlm = Mat();
-                c.clipText = false;
+                c.clipText = c.clipTextLost = false;
                 c.clipTextVerbs.clear();
                 c.clipTextPts.clear();
                 break;
             case K("ET"):
                 c.inText = false;
+                c.knockAhead = false;
                 if (knockCtx_ == &c) endTextGroup(c);
                 if (c.clipText) clipToText(c);
                 break;
@@ -5483,8 +6025,9 @@ struct DeepRun {
     const Page& page;
     PageDL& out;
     const InterpOptions& opt;
+    uint64_t ops = Interp::kDeepOps;
     bool cancelled = false;
-    std::exception_ptr err;
+    std::exception_ptr err = nullptr;
 };
 
 void deepRun(void* p) {
@@ -5495,6 +6038,7 @@ void deepRun(void* p) {
         in.stackBudget_ = ptrdiff_t(kDeepStack - kDeepMargin);
         in.maxDepth_ = INT_MAX;
         in.deep_ = true;
+        in.deepOps_ = r.ops;
         in.runPage(r.page);
         r.cancelled = in.cancelled();
     } catch (...) {
@@ -5506,17 +6050,38 @@ void deepRun(void* p) {
 
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
-    bool cancelled;
-    DeepRun deep{doc, page, out, opt, false, nullptr};
-    if ((opt.strict & kStrictDeepNesting) && runOnLargeStack(kDeepStack, deepRun, &deep)) {
+    const auto stopped = [&opt](bool c) { return c || (opt.cancel && opt.cancel->load(std::memory_order_relaxed)); };
+    bool cancelled = false, done = false;
+    if (opt.strict & kStrictDeepNesting) {
+        DeepRun deep{doc, page, out, opt};
+        done = runOnLargeStack(kDeepStack, deepRun, &deep);
         if (deep.err) std::rethrow_exception(deep.err);
-        cancelled = deep.cancelled || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
-    } else {
-        Interp in(doc, out, opt);
-        in.stackTop_ = interpStackHere();
-        in.stackBudget_ = Interp::pageStackBudget();
-        in.runPage(page);
-        cancelled = in.cancelled() || (opt.cancel && opt.cancel->load(std::memory_order_relaxed));
+        cancelled = stopped(deep.cancelled);
+    }
+    if (!done) {
+        {
+            Interp in(doc, out, opt);
+            in.stackTop_ = interpStackHere();
+            in.stackBudget_ = Interp::pageStackBudget();
+            in.runPage(page);
+            cancelled = stopped(in.cancelled());
+        }
+        // Something nested too deep for this thread's stack: the page is read again on a large one, without the limit.
+        // Few pages need it, and the rest do not pay for the thread. What the caller's progress was told stands.
+        if (!cancelled && !(opt.strict & kStrictDeepNesting) && (out.dropped & (kDropFormDepth | kDropMaskDepth))) {
+            PageDL whole;
+            memcpy(whole.box, page.box, sizeof(whole.box));
+            TextSink text;
+            InterpOptions again = opt;
+            again.progress = nullptr;
+            if (opt.text) again.text = &text;
+            DeepRun deep{doc, page, whole, again, Interp::kDeepOpsAgain};
+            if (runOnLargeStack(kDeepStack, deepRun, &deep) && !deep.err) {  // else the page stays as it was cut
+                cancelled = stopped(deep.cancelled);
+                out = std::move(whole);
+                if (opt.text) *opt.text = std::move(text);
+            }
+        }
     }
     out.overprint = out.overprint || (out.inkMarks & out.inkLeaves);
     for (DL& d : out.dls) compactSettle(d);

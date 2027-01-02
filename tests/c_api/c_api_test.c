@@ -1083,8 +1083,13 @@ int main(void) {
         lp_fonts* fonts = NULL;
         lp_font font;
         lp_cancel* cancel = NULL;
+        lp_context* own = NULL; /* without installed fonts: the substitutes' names are the same on every machine */
+        lp_context_options oo;
+        lp_context_options_init(&oo);
+        oo.system_fonts = 0;
+        CHECK(lp_context_create(&oo, &own) == LP_OK);
         CHECK(flen > 0);
-        CHECK(lp_document_open_memory(ctx, fpdf, flen, NULL, NULL, NULL, &doc) == LP_OK);
+        CHECK(lp_document_open_memory(own, fpdf, flen, NULL, NULL, NULL, &doc) == LP_OK);
         CHECK(lp_cancel_create(&cancel) == LP_OK);
         lp_cancel_fire(cancel);
         CHECK(lp_document_fonts(doc, cancel, &fonts) == LP_ERR_CANCELLED && fonts == NULL);
@@ -1108,6 +1113,7 @@ int main(void) {
         lp_fonts_close(fonts);
         lp_fonts_close(NULL);
         lp_document_close(doc);
+        lp_context_destroy(own);
     }
 
     /* form report: hybrid XFA with a calculated field */

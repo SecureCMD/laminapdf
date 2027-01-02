@@ -53,6 +53,7 @@ struct Doc {
         lp_context_options co;
         lp_context_options_init(&co);
         co.font_dir = fonts ? LEYENDA_TEST_FONT_DIR : nullptr;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context_create(&co, &ctx);
         if (ctx) lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc);
     }

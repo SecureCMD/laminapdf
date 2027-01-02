@@ -94,7 +94,7 @@ public sealed class LeyendaContext : IDisposable
     /// <param name="systemFonts">Draw a font that is not embedded with the same font installed on the device when there
     /// is one, before the substitutes; off, the output is the same on every device.</param>
     public LeyendaContext(int threads = 0, string? fontDirectory = null, long cacheBudget = 0, string? diskCacheDirectory = null,
-                         long diskCacheLimit = 0, bool systemFonts = false)
+                         long diskCacheLimit = 0, bool systemFonts = true)
     {
         ContextOptions o = default;
         Native.lp_context_options_init(ref o);
@@ -222,7 +222,8 @@ internal unsafe ref struct OpenScope
     private byte* password;
     public OpenOptions Options;
 
-    public OpenScope(string? password, CancelToken? cancel, ProgressHandler? progress, StrictSpec strict = StrictSpec.None)
+    public OpenScope(string? password, CancelToken? cancel, ProgressHandler? progress, StrictSpec strict = StrictSpec.None,
+                     CompatSpec compat = CompatSpec.None)
     {
         this.cancel = new CancelRef(cancel);
         this.progress = new ProgressRef(progress);
@@ -234,6 +235,7 @@ internal unsafe ref struct OpenScope
         Options.progress = this.progress.Function;
         Options.progress_user = this.progress.User;
         Options.strict = (uint)strict;
+        Options.compat = (uint)compat;
     }
 
     // The opened document, or what the progress handler threw, or the status as an exception.

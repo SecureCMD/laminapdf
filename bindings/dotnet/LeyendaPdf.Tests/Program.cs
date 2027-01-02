@@ -110,6 +110,17 @@ using (var doc = PdfDocument.Open(ctx, pdf))
     using (var strict = PdfDocument.Open(ctx, pdf, strict: StrictSpec.All))
         Check(strict.Strict == StrictSpec.All);
 
+    // the compatibility switches: none by default, given on open, set on the document
+    Check(doc.Compat == CompatSpec.None);
+    doc.Compat = CompatSpec.IgnoreDefaultColorSpaces;
+    Check(doc.Compat == CompatSpec.IgnoreDefaultColorSpaces);
+    Throws<LeyendaException>(() => doc.Compat = (CompatSpec)2);
+    Check(doc.Compat == CompatSpec.IgnoreDefaultColorSpaces);
+    doc.Compat = CompatSpec.None;
+    using (var compat = PdfDocument.Open(ctx, pdf, compat: CompatSpec.All))
+        Check(compat.Compat == CompatSpec.All && compat.Strict == StrictSpec.None);
+    Throws<LeyendaException>(() => PdfDocument.Open(ctx, pdf, compat: (CompatSpec)2).Dispose());
+
     // pages and rendering
     using (PdfPage page = doc.LoadPage(0))
     {
@@ -1555,7 +1566,9 @@ else
 
 // ---- fonts
 {
-    using var doc = PdfDocument.Open(ctx, Build([
+    // without installed fonts: the substitutes' names are the same on every machine
+    using var own = new LeyendaContext(systemFonts: false);
+    using var doc = PdfDocument.Open(own, Build([
         "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR << /Font << /ZaDb 9 0 R >> >> >> >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /A 4 0 R /B 5 0 R /C 6 0 R >> >> >>",

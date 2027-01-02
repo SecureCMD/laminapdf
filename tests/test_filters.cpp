@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "check.h"
+#include "pdf_builder.h"
 #include "cpu/cpu.h"
 #include "syntax/filters.h"
 #include "syntax/inflate_copy.h"
@@ -131,6 +132,46 @@ TEST_CASE("filters: LZW (ISO 32000 example)") {
     std::vector<uint8_t> bad;
     const uint8_t badCode[] = {0xFF, 0xFF, 0xFF};
     lzwDecode(badCode, sizeof badCode, bad);  // must not crash
+}
+
+TEST_CASE("filters: the length of LZW data is where its end-of-data code is") {
+    const uint8_t iso[] = {0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01};
+    CHECK_EQ(lzwStreamLength(iso, sizeof iso), sizeof iso);
+    std::string noise;  // enough different bytes to fill the table more than once
+    uint32_t x = 12345;
+    for (int k = 0; k < 20000; ++k) {
+        x = x * 1103515245u + 12345u;
+        noise.push_back(char(x >> 24 & 0x3f));
+    }
+    for (int early : {0, 1})
+        for (const std::string& in : {std::string("A"), std::string(5000, 'x'), std::string("ABABABA EI Q"), noise}) {
+            const std::string about = std::to_string(in.size()) + " bytes, early change " + std::to_string(early);
+            const std::string enc = leyenda::test::lzwEncode(in, early);
+            std::vector<uint8_t> out;
+            lzwDecode(reinterpret_cast<const uint8_t*>(enc.data()), enc.size(), out, early);
+            CHECK_MSG(out == bytes(in), about);
+            // Followed by more bytes: the same length.
+            const std::string more = enc + " EI Q\n%\xf1 0 0 1 rg";
+            bool cut = true;
+            CHECK_MSG(lzwStreamLength(reinterpret_cast<const uint8_t*>(more.data()), more.size(), early,
+                                      kMaxDecoded, &cut) == enc.size(), about);
+            CHECK_MSG(!cut, about);
+            // Cut before its end: 0, and cut.
+            CHECK_MSG(lzwStreamLength(reinterpret_cast<const uint8_t*>(enc.data()), enc.size() - 1, early,
+                                      kMaxDecoded, &cut) == 0, about);
+            CHECK_MSG(cut, about);
+            // Without an end-of-data code: 0.
+            const std::string open = leyenda::test::lzwEncode(in, early, false);
+            CHECK_MSG(lzwStreamLength(reinterpret_cast<const uint8_t*>(open.data()), open.size(), early) == 0, about);
+            // Decoding past the limit: 0.
+            if (in.size() > 100)
+                CHECK_MSG(lzwStreamLength(reinterpret_cast<const uint8_t*>(enc.data()), enc.size(), early, 100) == 0,
+                          about);
+        }
+    const uint8_t bad[] = {0xFF, 0xFF, 0xFF};  // a first code that is not a byte: damaged
+    bool cut = true;
+    CHECK(lzwStreamLength(bad, sizeof bad, 1, kMaxDecoded, &cut) == 0);
+    CHECK(!cut);
 }
 
 TEST_CASE("filters: ASCII85, ASCIIHex, RunLength") {

@@ -23,6 +23,7 @@ struct Doc {
         lp_context_options o;
         lp_context_options_init(&o);
         o.font_dir = fontDir;
+        o.system_fonts = 0;  // the same output on every machine
         lp_context_create(&o, &ctx);
         if (ctx) lp_document_open_memory(ctx, bytes.data(), bytes.size(), nullptr, nullptr, nullptr, &doc);
     }
@@ -167,14 +168,15 @@ TEST_CASE("fonts: substitutes that are not available, a composite font without a
     CHECK_EQ(f[2].substitute, std::string("LiberationMono-Regular"));  // fixed pitch by its flags
 }
 
-TEST_CASE("fonts: installed fonts only when the context asks for them") {
+TEST_CASE("fonts: installed fonts unless the context turns them off") {
     // Helvetica is installed on Apple systems; elsewhere installed fonts are not looked up yet.
     const std::string pdf = fontsPdf();
-    for (int on : {0, 1}) {
+    for (int on : {0, 1, 2}) {  // off, on, as the options come
         lp_context_options o;
         lp_context_options_init(&o);
         o.font_dir = LEYENDA_TEST_FONT_DIR;
-        o.system_fonts = on;
+        if (on < 2) o.system_fonts = on;
+        else CHECK_EQ(o.system_fonts, 1);
         lp_context* ctx = nullptr;
         lp_document* doc = nullptr;
         CHECK(lp_context_create(&o, &ctx) == LP_OK);
@@ -189,7 +191,7 @@ TEST_CASE("fonts: installed fonts only when the context asks for them") {
             if (lp_fonts_get(fonts, i, &f) != LP_OK || std::string(f.name) != "Helvetica") continue;
             seen = true;
 #if defined(__APPLE__)
-            const bool installed = on == 1;
+            const bool installed = on != 0;
 #else
             const bool installed = false;
 #endif

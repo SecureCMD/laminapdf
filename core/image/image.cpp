@@ -1452,7 +1452,7 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
     // Soft mask or explicit stencil mask -> alpha (nearest-sampled to this level's size).
     auto applyAlpha = [&](const Stream* ms, bool explicitMask) {
         ImageEntry me;
-        me.doc_ = doc_; me.s_ = ms; me.color_ = &color_->plain();  // a mask's samples are alpha, not colour
+        me.doc_ = doc_; me.s_ = ms; me.color_ = &color_->plain().forMasks();  // samples are alpha, not colour: no output intent
         auto mn = [&](const char* k, double def) { const Obj* o = ms->dict->get(k); return o ? doc.resolve(*o).num(def) : def; };
         me.w = int(mn("Width", 0)); me.h = int(mn("Height", 0));
         me.jpeg_ = lastFilter(doc, ms->dict) == "DCTDecode" || lastFilter(doc, ms->dict) == "DCT";

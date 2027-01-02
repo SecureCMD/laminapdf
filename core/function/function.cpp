@@ -87,11 +87,11 @@ public:
         return true;
     }
     void eval(const float* in, float* out) const override {
-        float x[16];
+        float x[kMaxIn];
         clipIn(in, x);
         // multilinear interpolation over the corners of the cell, in the inputs that fall between two samples
-        int idx0[16], act[16], na = 0;
-        float frac[16];
+        int idx0[kMaxIn], act[kMaxIn], na = 0;
+        float frac[kMaxIn];
         for (int i = 0; i < nIn; ++i) {
             float d0 = domain[size_t(2 * i)], d1 = domain[size_t(2 * i + 1)];
             float e = encode[size_t(2 * i)] + (d1 != d0 ? (x[i] - d0) * (encode[size_t(2 * i + 1)] - encode[size_t(2 * i)]) / (d1 - d0) : 0.f);
@@ -107,7 +107,7 @@ public:
             base += size_t(idx0[i]) * size_t(stride);
             stride *= int(size[size_t(i)]);
         }
-        size_t step[16];
+        size_t step[kMaxIn];
         for (int j = 0; j < na; ++j) {
             step[j] = 1;
             for (int i = 0; i < act[j]; ++i) step[j] *= size_t(size[size_t(i)]);
@@ -124,7 +124,7 @@ public:
                 for (int o = 0; o < nOut; ++o) out[o] += w * samples[off * size_t(nOut) + size_t(o)];
             }
         } else {  // simplex: na + 1 corners, stepping along the inputs by falling fraction
-            int ord[16];
+            int ord[kMaxIn];
             for (int k = 0; k < na; ++k) ord[k] = k;
             std::sort(ord, ord + na, [&](int u, int v) { return frac[act[u]] > frac[act[v]]; });
             size_t off = base;
@@ -340,12 +340,12 @@ public:
     }
     // Inputs and constants in double: a float input is widened exactly.
     void eval(const float* in, float* out) const override {
-        double x[16];
+        double x[kMaxIn];
         for (int i = 0; i < nIn; ++i) x[i] = in[i];
         evalD(x, out);
     }
     void evalD(const double* in, float* out) const override {
-        double x[16];
+        double x[kMaxIn];
         clipIn(in, x);
         if (compiled) runRegs(x, out);
         else runStack(x, out);
@@ -648,7 +648,7 @@ public:
         if (!work) work = std::make_unique<LaneWork<L>>();
         auto& R = work->R;
         for (int l = 0; l < L; ++l) {
-            double x[16];
+            double x[kMaxIn];
             clipIn(in + size_t(std::min(l, n - 1)) * size_t(nIn), x);
             for (int i = 0; i < nIn; ++i) R[i][l] = x[i];
         }
@@ -688,7 +688,7 @@ public:
                 for (int l = 0; l < L; ++l) {
                     const int p = i + std::min(l, m - 1);
                     if (part == 0) {
-                        double x[16];
+                        double x[kMaxIn];
                         clipIn(in + size_t(p) * size_t(nIn), x);
                         for (int k = 0; k < nIn; ++k) R[k][l] = x[k];
                     } else {
@@ -2317,7 +2317,7 @@ private:
 }  // namespace
 
 void PdfFunction::clipIn(const float* in, float* x) const {
-    for (int i = 0; i < nIn && i < 16; ++i) {
+    for (int i = 0; i < nIn && i < kMaxIn; ++i) {
         float v = std::isfinite(in[i]) ? in[i] : 0.f;
         if (size_t(2 * i + 1) < domain.size()) v = std::clamp(v, domain[size_t(2 * i)], std::max(domain[size_t(2 * i)], domain[size_t(2 * i + 1)]));
         x[i] = v;
@@ -2325,7 +2325,7 @@ void PdfFunction::clipIn(const float* in, float* x) const {
 }
 
 void PdfFunction::clipIn(const double* in, double* x) const {
-    for (int i = 0; i < nIn && i < 16; ++i) {
+    for (int i = 0; i < nIn && i < kMaxIn; ++i) {
         double v = std::isfinite(in[i]) ? in[i] : 0.0;
         if (size_t(2 * i + 1) < domainD.size())
             v = std::clamp(v, domainD[size_t(2 * i)], std::max(domainD[size_t(2 * i)], domainD[size_t(2 * i + 1)]));
@@ -2334,8 +2334,8 @@ void PdfFunction::clipIn(const double* in, double* x) const {
 }
 
 void PdfFunction::evalD(const double* in, float* out) const {
-    float x[16];
-    for (int i = 0; i < nIn && i < 16; ++i) x[i] = float(in[i]);
+    float x[kMaxIn];
+    for (int i = 0; i < nIn && i < kMaxIn; ++i) x[i] = float(in[i]);
     eval(x, out);
 }
 
@@ -2368,7 +2368,7 @@ bool PdfFunction::parseCommon(Document& doc, const Dict* d) {
     range = nums(doc, d->get("Range"));
     if (domain.size() < 2) domain = {0, 1}, domainD = {0, 1};
     nIn = int(domain.size() / 2);
-    return nIn >= 1 && nIn <= 16 && range.size() <= 2 * size_t(kMaxOut);
+    return nIn >= 1 && nIn <= kMaxIn && range.size() <= 2 * size_t(kMaxOut);
 }
 
 namespace {

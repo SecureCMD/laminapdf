@@ -16,7 +16,7 @@
 #include <cstring>
 #include <iterator>
 #include <fstream>
-#include <functional>
+#include <unordered_set>
 
 #include "displaylist/display_list.h"
 #include "font/cjk.h"
@@ -741,7 +741,9 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         }
         return code < uint32_t(f->num_glyphs) ? code : 0;
     }
-    // Type 1 / CFF: by glyph name, else the font's built-in encoding.
+    // Type 1 / CFF: by glyph name, else the font's built-in encoding. A code the encoding names .notdef draws the
+    // font's .notdef, not the glyph the built-in encoding gives that code.
+    if (nm == ".notdef") return 0;
     if (!nm.empty())
         if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
     for (FT_Encoding e : {FT_ENCODING_ADOBE_CUSTOM, FT_ENCODING_ADOBE_STANDARD, FT_ENCODING_ADOBE_EXPERT, FT_ENCODING_ADOBE_LATIN_1})
@@ -1115,16 +1117,23 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         if (const Obj* enc = fd->get("Encoding")) {
             Obj e = doc.resolve(*enc);
             if (e.t == ObjType::Strm) {
-                // An embedded CMap, and the one it uses: named in its program or in its dictionary's /UseCMap (a
-                // predefined CMap's name, or another embedded CMap).
-                std::function<std::shared_ptr<CMap>(const Stream*, int)> embedded = [&](const Stream* s, int depth) {
+                // An embedded CMap, and the ones it uses in turn: each named in its program or in its dictionary's
+                // /UseCMap (a predefined CMap's name, or another embedded CMap). A chain ends at the first CMap that
+                // cannot be read, at one already in it, or after kMaxCMapChain of them.
+                constexpr size_t kMaxCMapChain = 1024;
+                std::vector<std::shared_ptr<CMap>> chain;
+                std::unordered_set<const Stream*> seen;
+                for (const Stream* s = e.s; s && chain.size() < kMaxCMapChain && seen.insert(s).second;) {
                     std::vector<uint8_t> b;
                     auto m = std::make_shared<CMap>();
-                    if (!doc.decode(s, b) || !m->parse(b.data(), b.size())) return std::shared_ptr<CMap>();
+                    if (!doc.decode(s, b) || !m->parse(b.data(), b.size())) break;
+                    if (!chain.empty()) chain.back()->setParent(m);
+                    chain.push_back(m);
                     const Obj* u = s->dict->get("UseCMap");
                     const Obj uo = u ? doc.resolve(*u) : Obj();
-                    if (uo.t == ObjType::Strm && depth < 4 && uo.s != s) {
-                        if (auto parent = embedded(uo.s, depth + 1)) m->setParent(std::move(parent));
+                    s = nullptr;
+                    if (uo.t == ObjType::Strm) {
+                        s = uo.s;
                     } else {
                         const std::string name = uo.t == ObjType::Name ? std::string(uo.str()) : m->useCMap();
                         if (!name.empty()) {
@@ -1132,9 +1141,8 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
                             if (!P.coll_) P.coll_ = uint8_t(collectionOfCMap(name));
                         }
                     }
-                    return m;
-                };
-                if (auto m = embedded(e.s, 0)) P.enc_ = std::move(m);
+                }
+                if (!chain.empty()) P.enc_ = chain.front();
             } else if (e.isName("Identity-V")) {
                 auto m = std::make_shared<CMap>(CMap::identity(true));
                 P.enc_ = std::move(m);
@@ -1274,7 +1282,7 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
     if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));
     if (!face && P.cid_ && P.coll_) {  // a Chinese, Japanese or Korean font from the system
         // The name decides (Latin words, or the ideographs in Shift-JIS, GBK or Big5); the flags only when it does not.
-        std::string low = P.name_;
+        std::string low = programGlyphName(P.name_);  // its bytes, escaped in the name or not (7.3.5)
         for (char& ch : low)
             if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
         auto any = [&](std::initializer_list<const char*> ws) {

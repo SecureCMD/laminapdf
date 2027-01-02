@@ -806,6 +806,7 @@ TEST_CASE("c api: text drawn exactly or fast, the same each time") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -1057,6 +1058,7 @@ TEST_CASE("c api: a font's glyphs added on one thread while another draws with i
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     lp_document* doc = nullptr;
@@ -1209,6 +1211,7 @@ TEST_CASE("c api: object at a point: paths, text, images, forms, clips, layers")
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     PdfBuilder a;
@@ -1492,6 +1495,7 @@ TEST_CASE("c api: visual diff of two pages") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     const std::string text = "BT /F1 14 Tf 20 150 Td (Total: 1,250 EUR) Tj ET ";
@@ -1719,6 +1723,7 @@ TEST_CASE("c api: loading a document in pieces") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
 
@@ -2398,28 +2403,30 @@ TEST_CASE("c api: forms nested past the depth limit are reported as dropped, tho
         lp_context_destroy(ctx);
         return d;
     };
-    // Near the limit the interpreter's stack guard may cut sooner, by how much stack each level takes here.
+    // Past the levels this thread's stack holds, the page is read again on a larger one.
     CHECK(dropped(40) == 0);
-    CHECK(dropped(70) == LP_DROP_FORM_DEPTH);
+    CHECK(dropped(70) == 0);
+    CHECK(dropped(700) == 0);
 }
 
 TEST_CASE("c api: the strict profile is set at open, by size, and on the document") {
-    // A Type 3 glyph in render mode 3: painted only with LP_STRICT_TYPE3_RENDER_MODES.
+    // A fill in gray 0 under a /DefaultGray that maps it to red. The document ignores Default colour spaces
+    // (LP_COMPAT_IGNORE_DEFAULT_COLORSPACES), so the fill is black, unless LP_STRICT_DEFAULT_COLORSPACES
+    // applies them anyway: the red shows the strict bit whatever the defaults are.
     PdfBuilder pb;
     pb.add("<< /Type /Catalog /Pages 2 0 R >>");
     pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>");
-    pb.add(streamObj("", "3 Tr 0 g BT /F 20 Tf 10 5 Td (a) Tj ET"));
-    pb.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
-           "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>");
-    pb.add(streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /ColorSpace << "
+           "/DefaultGray [/Separation /X /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>] "
+           ">> >> >>");
+    pb.add(streamObj("", "0 g 10 5 20 20 re f"));
     const std::string pdf = pb.build();
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     const double m[6] = {1, 0, 0, -1, 0, 30};
-    auto painted = [&](lp_page* page) {  // the glyph's middle, page (20, 15)
+    auto painted = [&](lp_page* page) {  // red rather than black at the fill's middle, page (20, 15)
         const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
-        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) == 0;
+        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) != 0;
     };
     auto open = [&](const lp_open_options* o, lp_document** doc) {
         *doc = nullptr;
@@ -2428,18 +2435,20 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     lp_open_options o;
     lp_open_options_init(&o);
     CHECK(o.strict == 0);
+    o.compat = LP_COMPAT_IGNORE_DEFAULT_COLORSPACES;
     lp_document* doc = nullptr;
     // Default: none.
     CHECK(open(&o, &doc) == LP_OK);
     REQUIRE(doc);
     CHECK(lp_document_strict(doc) == 0);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
     lp_page* before = nullptr;
     CHECK(lp_page_load(doc, 0, nullptr, &before) == LP_OK);
     REQUIRE(before);
     CHECK(!painted(before));
     // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
-    CHECK(lp_document_set_strict(doc, LP_STRICT_TYPE3_RENDER_MODES) == LP_OK);
-    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_DEFAULT_COLORSPACES) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEFAULT_COLORSPACES);
     lp_page* after = nullptr;
     CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
     REQUIRE(after);
@@ -2448,7 +2457,8 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     // Unknown bits are refused and change nothing.
     CHECK(lp_document_set_strict(doc, 32) == LP_ERR_ARGUMENT);
     CHECK(lp_document_set_strict(doc, LP_STRICT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
-    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEFAULT_COLORSPACES);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
     CHECK(lp_document_set_strict(nullptr, 0) == LP_ERR_ARGUMENT);
     CHECK(lp_document_strict(nullptr) == 0);
     CHECK(lp_document_set_strict(doc, 0) == LP_OK);
@@ -2601,25 +2611,15 @@ std::string nestedPage(Nest kind, int n) {
 TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a small stack") {
     // 512 KB: what a secondary thread has on macOS. Larger frames get a larger stack.
     const size_t stack = RELEASE_FRAMES ? size_t(512) << 10 : size_t(16) << 20;
-    constexpr uint32_t kForm = LP_DROP_FORM_DEPTH, kGroup = LP_DROP_GROUP_DEPTH, kMask = LP_DROP_MASK_DEPTH,
-                       kPattern = LP_DROP_PATTERN_DEPTH;
+    constexpr uint32_t kGroup = LP_DROP_GROUP_DEPTH;
     struct Case {
         Nest kind;
-        uint32_t plain, strict;  // what is reported dropped, without and with strict deep nesting
+        uint32_t dropped;  // what is reported dropped, with strict deep nesting and without
     };
     const Case cases[] = {
-        {Nest::Form, kForm, 0},
-        {Nest::Alpha, kForm | kGroup, kGroup},
-        {Nest::Isolated, kForm | kGroup, kGroup},
-        {Nest::Knockout, kForm | kGroup, kGroup},
-        {Nest::Multiply, kForm | kGroup, kGroup},
-        {Nest::Darken, kForm | kGroup, kGroup},
-        {Nest::Hue, kForm | kGroup, kGroup},
-        {Nest::SoftMask, kMask | kGroup, kGroup},
-        {Nest::Mix, kForm | kGroup, kGroup},
-        {Nest::Clip, kForm, 0},
-        {Nest::Type3, kForm, 0},
-        {Nest::Pattern, kPattern, kPattern},
+        {Nest::Form, 0},          {Nest::Alpha, kGroup}, {Nest::Isolated, kGroup}, {Nest::Knockout, kGroup},
+        {Nest::Multiply, kGroup}, {Nest::Darken, kGroup}, {Nest::Hue, kGroup},     {Nest::SoftMask, kGroup},
+        {Nest::Mix, kGroup},      {Nest::Clip, 0},       {Nest::Type3, 0},         {Nest::Pattern, 0},
     };
     struct Run {
         lp_document* doc;
@@ -2645,20 +2645,104 @@ TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a 
                 lp_page_close(page);
             }, &run));
             CHECK(run.drawn);
-            const uint32_t want = strict ? c.strict : c.plain;
 #if RELEASE_FRAMES
-            if (c.kind == Nest::SoftMask && !strict) {
-                // Each level is a mask and a form: which of their limits comes first depends on the frames.
-                CHECK((run.dropped & ~kForm & ~kMask) == (want & ~kForm & ~kMask));
-                CHECK((run.dropped & (kForm | kMask)) != 0);
-            } else {
-                CHECK(run.dropped == want);
-            }
+            CHECK(run.dropped == c.dropped);
 #else
-            CHECK((run.dropped != 0) == (want != 0));  // the levels that fit vary with the size of the frames
+            CHECK((run.dropped != 0) == (c.dropped != 0));  // the levels that fit vary with the size of the frames
 #endif
             lp_document_close(run.doc);
         }
     }
+    lp_context_destroy(ctx);
+}
+
+TEST_CASE("c api: compatibility switches are set at open, by size, and on the document") {
+    // A red fill under a DefaultRGB that turns (r, g, b) into (b, r, g): green unless the defaults are ignored.
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /ColorSpace << "
+           "/DefaultRGB [/DeviceN [/R /G /B] /DeviceRGB 5 0 R] >> >> >>");
+    pb.add(streamObj("", "1 0 0 rg 0 0 40 30 re f"));
+    pb.add(streamObj("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ 3 1 roll }"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const double m[6] = {1, 0, 0, -1, 0, 30};
+    auto green = [&](lp_page* page) {
+        const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
+        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) == 0x00ff00u;
+    };
+    auto open = [&](const lp_open_options* o, lp_document** doc) {
+        *doc = nullptr;
+        return lp_document_open_memory(ctx, pdf.data(), pdf.size(), o, nullptr, nullptr, doc);
+    };
+    auto load = [&](lp_document* doc) {
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        return page;
+    };
+    lp_open_options o;
+    lp_open_options_init(&o);
+    CHECK(o.compat == 0);
+    lp_document* doc = nullptr;
+    // Default: the defaults apply.
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_compat(doc) == 0);
+    lp_page* before = load(doc);
+    REQUIRE(before);
+    CHECK(green(before));
+    // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
+    CHECK(lp_document_set_compat(doc, LP_COMPAT_IGNORE_DEFAULT_COLORSPACES) == LP_OK);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+    lp_page* after = load(doc);
+    REQUIRE(after);
+    CHECK(!green(after));
+    CHECK(green(before));
+    lp_page_close(after);
+    // The strict bit applies them all the same.
+    CHECK(lp_document_set_strict(doc, LP_STRICT_DEFAULT_COLORSPACES) == LP_OK);
+    after = load(doc);
+    REQUIRE(after);
+    CHECK(green(after));
+    lp_page_close(after);
+    CHECK(lp_document_set_strict(doc, 0) == LP_OK);
+    // Unknown bits are refused and change nothing.
+    CHECK(lp_document_set_compat(doc, 2) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_compat(doc, LP_COMPAT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+    CHECK(lp_document_set_compat(nullptr, 0) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_compat(nullptr) == 0);
+    CHECK(lp_document_set_compat(doc, 0) == LP_OK);
+    CHECK(lp_document_compat(doc) == 0);
+    lp_page_close(before);
+    lp_document_close(doc);
+    // The open option.
+    o.compat = LP_COMPAT_IGNORE_DEFAULT_COLORSPACES;
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
+    after = load(doc);
+    REQUIRE(after);
+    CHECK(!green(after));
+    lp_page_close(after);
+    lp_document_close(doc);
+    CHECK(LP_COMPAT_ALL == 1);
+    // Options from before 'compat' (the size up to 'strict') open with none, whatever the field holds.
+    o.size = uint32_t(offsetof(lp_open_options, compat));
+    CHECK(open(&o, &doc) == LP_OK);
+    REQUIRE(doc);
+    CHECK(lp_document_compat(doc) == 0);
+    after = load(doc);
+    REQUIRE(after);
+    CHECK(green(after));
+    lp_page_close(after);
+    lp_document_close(doc);
+    // Unknown bits at open are refused.
+    lp_open_options_init(&o);
+    o.compat = 2;
+    CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
+    CHECK(doc == nullptr);
     lp_context_destroy(ctx);
 }

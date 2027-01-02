@@ -133,6 +133,7 @@ TEST_CASE("parallel lexing: the same page as read on one thread, wherever the co
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     leyenda::g_parLexMode = 2;
@@ -228,6 +229,7 @@ TEST_CASE("parallel interpretation: the same page as interpreted on one thread, 
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     leyenda::g_parLexMode = 1;
@@ -281,6 +283,7 @@ TEST_CASE("parallel lexing: a string of many MB, across many windows, reads as o
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(&co, &ctx) == LP_OK);
     leyenda::g_parLexMode = 2;
@@ -415,6 +418,7 @@ void sameHoweverCut(const std::string& pdf, const char* name, bool whole = false
         lp_context_options co;  // a context each time: its fonts start with no glyph loaded
         lp_context_options_init(&co);
         co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context* ctx = nullptr;
         CHECK(lp_context_create(&co, &ctx) == LP_OK);
         leyenda::g_parLexMode = whole && mode == 2 ? 2 : 1;
@@ -485,6 +489,7 @@ TEST_CASE("text without a font draws nothing, on one thread or several") {
         lp_context_options co;
         lp_context_options_init(&co);
         co.font_dir = LEYENDA_TEST_FONT_DIR;
+        co.system_fonts = 0;  // the same output on every machine
         lp_context* ctx = nullptr;
         CHECK(lp_context_create(&co, &ctx) == LP_OK);
         uint32_t problems = 0;
@@ -528,6 +533,22 @@ TEST_CASE("parallel interpretation: text that clips, in a mode set long before i
         s += "Q 0.1 0.8 0.3 rg " + y + " " + x + " 7 7 re f\n";
     }
     sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >>"), "text-clips");
+}
+
+TEST_CASE("parallel interpretation: translucent text knocks out its own glyphs the same on any thread") {
+    // Each text object overlaps its own glyphs (negative character spacing) at half opacity, some under TK false,
+    // between opaque shapes, so segments start and end on both sides of them.
+    std::string s;
+    for (int i = 0; i < 80; ++i) {
+        const std::string x = std::to_string((i * 37) % 120), y = std::to_string((i * 53) % 240);
+        s += std::string(i % 4 == 3 ? "/Off" : "/Half") + " gs 0." + std::to_string(i % 10) + " 0.2 0.6 rg\n";
+        for (int k = 0; k < i % 7; ++k) s += std::to_string((i + k * 31) % 190) + " " + y + " 5 5 re f\n";
+        s += "BT /F2 36 Tf -12 Tc " + x + " " + y + " Td (WWMM) Tj ET\n";
+        s += "/Opaque gs 0.9 0." + std::to_string(i % 7) + " 0.1 rg " + y + " " + x + " 7 7 re f\n";
+    }
+    sameHoweverCut(pageOf(s, "/Font << /F1 5 0 R /F2 6 0 R >> /ExtGState << /Half << /ca 0.5 >> "
+                             "/Off << /ca 0.5 /TK false >> /Opaque << /ca 1 >> >>"),
+                   "text-knockout");
 }
 
 TEST_CASE("inline images longer than the window contents are read through end where they do read whole") {

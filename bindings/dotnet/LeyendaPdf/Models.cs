@@ -549,19 +549,35 @@ public enum StrictSpec : uint
 {
     /// <summary>None (default).</summary>
     None = 0,
-    /// <summary>Text knockout: glyphs of one text object painted with transparency do not add up where they overlap.</summary>
+    /// <summary>No effect: text knockout is always followed, so glyphs of one text object painted with transparency do not add up where they overlap.</summary>
     TextKnockout = 1,
-    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name.</summary>
+    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name, even
+    /// with <see cref="CompatSpec.IgnoreDefaultColorSpaces"/> (they do by default).</summary>
     DefaultColorSpaces = 2,
-    /// <summary>Type 3 glyphs are painted whatever the text rendering mode, the invisible modes 3 and 7 included.</summary>
+    /// <summary>No effect: Type 3 glyphs are always painted in every text rendering mode but the invisible mode 3, the only one that applies to them.</summary>
     Type3RenderModes = 4,
-    /// <summary>Forms, Type 3 glyphs and soft masks nest without the depth limit of 64.</summary>
+    /// <summary>Every page is read on a thread with a large stack, rather than only those whose forms, Type 3 glyphs or soft
+    /// masks nest past 64 levels.</summary>
     DeepNesting = 8,
     /// <summary>Groups with a nonlinear blend mode over detail finer than a pixel are blended point by point rather
     /// than from each pixel's mean colour: closer to the infinitely fine result, slower.</summary>
     PointBlend = 16,
     /// <summary>All of them.</summary>
     All = 31,
+}
+
+/// <summary>Switches that follow other readers where they part from ISO 32000, given when a document is opened or set
+/// with <see cref="PdfDocument.Compat"/>.</summary>
+[Flags]
+public enum CompatSpec : uint
+{
+    /// <summary>None (default).</summary>
+    None = 0,
+    /// <summary>DefaultGray, DefaultRGB and DefaultCMYK are ignored and the device colour spaces used as they are, unless
+    /// <see cref="StrictSpec.DefaultColorSpaces"/> is set.</summary>
+    IgnoreDefaultColorSpaces = 1,
+    /// <summary>All of them.</summary>
+    All = 1,
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

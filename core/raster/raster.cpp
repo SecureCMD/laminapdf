@@ -26,7 +26,9 @@
 #include "fastpath/fast_point_quadrature.h"
 #include "fastpath/stroke_lattice.h"
 #include "fastpath/strip_runs.h"
+#include "cpu/big_stack.h"
 #include "cpu/per_thread.h"
+#include "cpu/thread_limit.h"
 #include "gpu/gpu.h"
 #include "raster/looks.h"
 #include "raster/rkernels.h"
@@ -561,6 +563,11 @@ struct PtTex {  // a group evaluated point by point at the centre of each texel,
         for (size_t i = 0; i < nblk; ++i) delete[] blk[i].load();
     }
 };
+// The small forms a page draws through a tile (Band::tinyInstance), settled before its bands: per form and scale
+// (eighths of an octave), the key of its tile.
+struct InstancePlan {
+    std::unordered_set<uint64_t> tiles;
+};
 struct PtShare {
     std::mutex mu;  // guards the maps; entries never move
     std::map<std::pair<uint32_t, int>, PointLeaf> leaf;
@@ -649,7 +656,7 @@ public:
         // 11.4.7). Only blend modes painted onto the page itself can tell: then the page is drawn in a layer.
         // Annotations are not part of that group: they go over the page on its paper (a Difference over a
         // blank page shows), as mature readers draw them.
-        if (!pageBlends() || nest_ >= kMaxNest) {
+        if (!pageBlends() || nest_ >= maxNest()) {
             runTopIn(bin, M);
             return;
         }
@@ -716,6 +723,7 @@ public:
         bool ringsDrawn = false, ringsGeneral = false;
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
+            if (tiny_.on && !tinyJoins(d, c, M)) flushTiny();  // before the fast paths and the state set for c
             if (rings_ && !ringsGeneral && bin[k] >= rings_->first() && bin[k] < rings_->end()) {  // settled before the bands
                 if (!ringsDrawn) {
                     for (size_t i = 1; i < clips_.size(); ++i) ringsGeneral = ringsGeneral || clips_[i].soft >= 0;
@@ -771,6 +779,7 @@ public:
             }
             cmd(d, c, M, sc, 0, false);
         }
+        flushTiny();
         flushPending();
         inChain_ = false;
         loneNow_ = false;
@@ -790,6 +799,7 @@ private:
     int pageBlends_ = -1;
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
+        if (tiny_.on && !tinyJoins(d, c, M)) flushTiny();
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
         chainFillNow_ = inChain_ && depth == 0 && fastpath::chainFill(pd_, c);
         if (pending_.any() && !chainFillNow_ && !(inChain_ && depth == 0 && c.op == Op::ClipPush)) flushPending();
@@ -814,7 +824,11 @@ private:
                 pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             case Op::Instance: {
-                if (depth > kListDepth || c.b >= pd_.dls.size()) return;
+                if (c.b >= pd_.dls.size()) return;
+                if (depth > kListDepth) {  // lists nested past what is drawn: reported, as the interpreter's limits are
+                    st.dropped |= groupOf(c) ? kDropGroupDepth : kDropFormDepth;
+                    return;
+                }
                 if (test && validBox(d.box(c))) {
                     DevBox b = xfBox(M, d.box(c));
                     if (b.y1 + 2 <= Y0_ || b.y0 - 2 >= Y1_ || b.x1 + 2 <= 0 || b.x0 - 2 >= W_) return;
@@ -836,8 +850,8 @@ private:
                 const bool needsLayer =
                     gi && (gi->alpha < 0.999f || gi->blend != kBlendNormal || gi->knockout || (gi->isolated && blendInside(c.b)) ||
                            (grp_ && grp_->knockout) || (softMasked() && paintsSeveral(c.b)));
-                if (needsLayer && nest_ >= kMaxNest) st.dropped |= kDropGroupDepth;
-                if (needsLayer && nest_ < kMaxNest) {
+                if (needsLayer && nest_ >= maxNest()) st.dropped |= kDropGroupDepth;
+                if (needsLayer && nest_ < maxNest()) {
                     if (gi->alpha <= 0 && !(grp_ && grp_->knockout)) return;  // in a knockout group it still knocks out
                     DevBox fb{0, 0, float(W_), float(Y1_)};
                     if (validBox(d.box(c))) fb = xfBox(M, d.box(c));
@@ -856,6 +870,7 @@ private:
                         glyphLateNow_ = lateOf(lone_.size() + base + i);
                         cmd(sub, sub.cmds[i], M2, sc2, depth + 1, true);
                     }
+                    flushTiny();
                     loneNow_ = own;
                     glyphLateNow_ = ownLate;
                 } else {
@@ -895,8 +910,10 @@ private:
 
     // The commands of a form, one by one; runs of repeats go to their fast path.
     void drawList(const DL& sub, const Mat& M, float sc, int depth) {
-        if (opt_.fastPaths & kFastRepeatedInstance) return drawRepeats(sub, M, sc, depth);
-        for (const Cmd& s : sub.cmds) cmd(sub, s, M, sc, depth, true);
+        if (opt_.fastPaths & kFastRepeatedInstance) drawRepeats(sub, M, sc, depth);
+        else
+            for (const Cmd& s : sub.cmds) cmd(sub, s, M, sc, depth, true);
+        flushTiny();  // the form's runs end with it
     }
 #include "raster/fast_repeated_instance.inc"
 
@@ -1825,6 +1842,7 @@ private:
             sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;  // outlines of thousands of pieces: costly, gain little
             opposite_ = (c.flags & kOpposite) != 0;
             if (needleFill(d, c, M)) {
+            } else if (!p.fillShade && coverFill(d, c, M)) {  // fast path kFastCoverRows: composite() draws the rows covered whole
             } else if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
@@ -1881,8 +1899,15 @@ private:
                     dash = &dashDev_;
                     phase = dp.phase * sc;
                 } else if (period > 0) {  // sub-2-px period: solid at the coverage of the dashes with their caps
-                    alpha *= dashCoverage(dp.len, period, p.width, p.cap);
+                    alpha *= fineDashCoverage(d, c, M, dp, sc, p.width, p.cap, dashCoverage(dp.len, period, p.width, p.cap));
                 }
+            }
+            if (!dash && wdev >= 1.f && !pen_ && !p.strokeShade && coverStroke(d, c, M, hw, p.cap)) {
+                // fast path kFastCoverRows: one segment whose outline covers the clip's rows whole
+                composite(false, p.stroke, alpha);
+                dotScale_ = 1.f;
+                sampling_ = combining_ = false;
+                return;
             }
             const bool thin = wdev < 1.f && thinFull_ && validBox(d.box(c));
             recPieces_ = opt_.exactOverlaps && wdev >= 1.f && c.b < kDenseMinVerbs;
@@ -2124,31 +2149,86 @@ private:
     }
 
     // ---- text ---------------------------------------------------------------------------------
+    // Runs of glyphs smaller than a pixel, one after the other in a list: their areas add up in acc_ and are
+    // composited once, where one at a time each would add less than a pixel's rounding (a glyph's area, and a
+    // run's, can be far below 1/255 of a pixel). Only runs next to one another in the same list join, with the
+    // same matrix, colour and clips, whatever reaches the band: every band height groups them the same. They
+    // are filled with a plain colour, never sampled; anything else between them composites them first.
+    struct TinyRun {
+        bool on = false;
+        const DL* dl = nullptr;
+        size_t idx = 0;  // the last run in
+        Mat M{};
+        uint32_t color = 0;
+        size_t clips = 0;
+    };
+    TinyRun tiny_;
+    bool tinyRun(const Paint& p, bool fill, bool stroke, float em) const {
+        return fill && !stroke && em < 1.f && !p.fillShade && p.blend == 0 && mode_ == kBlendNormal && !grp_ &&
+               !knocking() && capture_ == kNoCapture && !maskOut_ && !maskSink_ && !planes_;  // not a texture drawn per command, nor a separation
+    }
+    // Whether command c, at M, is the run after the pending ones.
+    bool tinyJoins(const DL& d, const Cmd& c, const Mat& M) const {
+        const Mat& T = tiny_.M;
+        return c.op == Op::Glyphs && tiny_.dl == &d && &c > d.cmds.data() && size_t(&c - d.cmds.data()) == tiny_.idx + 1 &&
+               M.a == T.a && M.b == T.b && M.c == T.c && M.d == T.d && M.e == T.e && M.f == T.f;
+    }
+    void startTiny(bool tiny, const DL& d, const Mat& M, const Paint& p) {
+        if (!tiny || tiny_.on) return;
+        tiny_.on = true;
+        tiny_.dl = &d;
+        tiny_.M = M;
+        tiny_.color = p.fill;
+        tiny_.clips = clips_.size();
+    }
+    void flushTiny() {
+        if (!tiny_.on) return;
+        tiny_.on = false;
+        const bool smp = sampling_, comb = combining_, chain = chainFillNow_, hid = hide_.on;
+        const ShadeSampler* sh = shade_;
+        const int mode = mode_;
+        sampling_ = combining_ = chainFillNow_ = hide_.on = false;
+        shade_ = nullptr;
+        mode_ = kBlendNormal;
+        updateSimple();
+        composite(false, tiny_.color, 1.f);
+        sampling_ = smp, combining_ = comb, chainFillNow_ = chain, hide_.on = hid;
+        shade_ = sh;
+        mode_ = mode;
+        updateSimple();
+    }
+
     // Glyph outlines (1 em = 1 unit) are placed with the run's 2x2 matrix at each glyph origin and
     // accumulated together; the whole run is composited with one sweep.
     void glyphs(const DL& d, const Cmd& c, const Mat& M) {
         uint32_t fi = c.b >> 16, n = c.b & 0xffff;
-        if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
-        const FontProgram& fp = *pd_.fonts[fi];
+        const bool font = fi < pd_.fonts.size() && pd_.fonts[fi] && pd_.fonts[fi]->valid();
         const Paint& p = (*glyphPaints_)[c.paint];
         bool fill = (c.flags & kFill) && ((p.fill >> 24) || knocking()),
              stroke = (c.flags & kStroke) && ((p.stroke >> 24) || knocking());
-        if (!fill && !stroke) return;
-        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
-        ensureMask(int(clips_.size()) - 1);
-        uint32_t mi;
+        uint32_t mi = ~0u;
         memcpy(&mi, &d.glyphPos[c.c], sizeof mi);
-        if (mi >= d.mats.size()) return;
-        const Mat& R = d.mats[mi];
-        const float* gp = d.glyphPos.data() + c.c + 1;
-        const bool oneBaseline = c.flags & kOneBaseline;
+        const bool placed = font && (fill || stroke) && mi < d.mats.size();
+        const Mat R = placed ? d.mats[mi] : Mat{};
         Mat RM{R.a * M.a + R.b * M.c, R.a * M.b + R.b * M.d, R.c * M.a + R.d * M.c, R.c * M.b + R.d * M.d, 0, 0};
         float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
-        if (em < 0.05f) return;
+        // Glyphs smaller than a pixel (see TinyRun): decided from the page alone, before anything of the band.
+        const bool tiny = placed && tinyRun(p, fill, stroke, em);
+        if (tiny_.on && !(tiny && tiny_.color == p.fill && tiny_.clips == clips_.size())) flushTiny();
+        if (tiny) tiny_.idx = size_t(&c - d.cmds.data());  // joined, or the first: the next may join it
+        if (!placed) return;
+        const FontProgram& fp = *pd_.fonts[fi];
+        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return startTiny(tiny, d, M, p);
+        ensureMask(int(clips_.size()) - 1);
+        const float* gp = d.glyphPos.data() + c.c + 1;
+        const bool oneBaseline = c.flags & kOneBaseline;
+        // However small, glyphs keep their ink: each one inside a pixel adds its area there (glyphCell), and
+        // many tiny glyphs together cover the pixel as far as their areas reach.
+        if (!(em > 0.f)) return startTiny(tiny, d, M, p);
         const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
         const bool quarter = opt_.glyphPhase == GlyphPhase::kQuarter;  // glyphs from their masks (localGlyph)
         auto pass = [&](bool isStroke) {
-            sampling_ = combining_ = wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
+            sampling_ = combining_ = !tiny && wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
             // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
@@ -2210,7 +2290,7 @@ private:
                     const bool inside = insideWidth(gb);
                     if (perGlyph) sampling_ = glyphSampled_[i] != 0;
                     if (!glyphCell(g, gb, G, chords) &&
-                        !(quarter && inside && !runSampling && capture_ == kNoCapture &&
+                        !(quarter && inside && !runSampling && capture_ == kNoCapture && !tiny &&
                           localGlyph(g, fp, d.glyphs[c.a + i], RM, o, chords)))
                         emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, inside, chords);
                 } else {
@@ -2241,6 +2321,10 @@ private:
                 st.glyphsDrawn++;
             }
             sampling_ = runSampling;
+            if (tiny) {  // composited with the runs after it (flushTiny)
+                startTiny(true, d, M, p);
+                return;
+            }
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
             composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
@@ -2453,6 +2537,70 @@ private:
         }
         if (n % 2) open *= 0.5f;  // the doubled array spans two periods
         return std::clamp(1.f - open / period, 0.f, 1.f);
+    }
+
+    // Dashes too fine to draw over a path: the pattern starts again at its phase in every subpath (8.4.3.6), so a
+    // subpath shorter than a few periods covers what its own stretch of the pattern covers, not the mean. When every
+    // subpath is short, the path gets their shares weighed by length; with one long subpath or more, 'whole'
+    // (dashCoverage, the share of a long one): one opacity for the path cannot serve both.
+    float fineDashCoverage(const DL& d, const Cmd& c, const Mat& M, const DashPattern& dp, float sc, float width, int cap,
+                           float whole) {
+        const size_t n = dp.len.size();
+        const size_t m = n % 2 ? 2 * n : n;  // one cycle of dash and gap
+        auto len = [&](size_t k) { return std::max(dp.len[k % n], 0.f) * sc; };
+        float cyc = 0;
+        for (size_t k = 0; k < m; ++k) cyc += len(k);
+        if (n == 0 || !(cyc > 0) || !std::isfinite(cyc)) return whole;
+        // how far a cap reaches into the gap past its dash's end, on average over the width (round: pi r / 4)
+        const float w = std::max(width, 0.f) * sc;
+        const float reach = cap == 2 ? 0.5f * w : cap == 1 ? 0.39269908f * w : 0.f;
+        const float ph = std::fmod(std::max(dp.phase, 0.f) * sc, cyc);
+        size_t k0 = 0;
+        float left0 = len(0), acc = 0;
+        for (size_t k = 0; k < m; ++k) {  // the dash or gap the phase falls in, and what is left of it
+            if (acc + len(k) > ph) { k0 = k; left0 = acc + len(k) - ph; break; }
+            acc += len(k);
+        }
+        double total = 0, covered = 0;
+        bool anyLong = false;
+        auto subpath = [&](float L) {
+            if (!(L > 0) || !std::isfinite(L)) return;
+            total += L;
+            if (L >= 8.f * cyc) { anyLong = true; return; }
+            float t = 0, open = 0, left = left0;
+            for (size_t k = k0; t < L; k = (k + 1) % m) {
+                const float l = std::min(left, L - t);
+                if (k % 2) {  // a gap, less what the caps of the dashes beside it in this subpath cover
+                    const int sides = (t > 0) + (t + l < L);
+                    open += std::max(0.f, l - reach * float(sides));
+                }
+                t += l;
+                left = len(k + 1);
+            }
+            covered += double(L) - double(std::min(open, L));
+        };
+        const PathData pd = pathOf(d, c, M, -1.f);
+        const float* q = pd.pts;
+        Pt cur{0, 0}, start{0, 0};
+        float L = 0;
+        auto dist = [](Pt a, Pt b) { return std::hypot(b.x - a.x, b.y - a.y); };
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            switch (Verb(pd.verbs[i])) {
+                case Verb::Move: subpath(L); L = 0; start = cur = xf(M, q[0], q[1]); q += 2; break;
+                case Verb::Line: { const Pt e = xf(M, q[0], q[1]); L += dist(cur, e); cur = e; q += 2; break; }
+                case Verb::Cubic: {  // between the chord and the control polygon
+                    const Pt a = xf(M, q[0], q[1]), b = xf(M, q[2], q[3]), e = xf(M, q[4], q[5]);
+                    L += 0.5f * (dist(cur, e) + dist(cur, a) + dist(a, b) + dist(b, e));
+                    cur = e;
+                    q += 6;
+                    break;
+                }
+                case Verb::Close: subpath(L + dist(cur, start)); L = 0; cur = start; break;  // what follows is a new one
+            }
+        }
+        subpath(L);
+        if (anyLong || !(total > 0)) return whole;
+        return std::clamp(float(covered / total), 0.f, 1.f);
     }
 
     // ---- images -------------------------------------------------------------------------------
@@ -3283,6 +3431,12 @@ private:
     // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
     // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
     void ensureMask(int top) {
+        if (tiny_.on)  // a clip made here uses acc_
+            for (int i = std::max(1, pendingFrom_); i <= top; ++i)
+                if (clips_[size_t(i)].pending) {
+                    flushTiny();
+                    break;
+                }
         for (int i = std::max(1, pendingFrom_); i <= top; ++i) {
             Clip& cl = clips_[size_t(i)];
             int parentMask = clips_[size_t(i - 1)].mask;
@@ -4251,6 +4405,127 @@ private:
         rmax_ = -1;
     }
 
+    // ---- fast path kFastCoverRows --------------------------------------------------------------------------
+    // An outline that holds every pixel of the clip's rows in this band, with no clip mask, gives the sweep the
+    // same rows every time: line() turns what lies left of the band into vertical edges at x = 0 and drops what
+    // lies right of it, so each of those rows holds one winding step in column 0 (the sum of the pieces there, an
+    // exact +-1) and nothing else. coverSweep() makes the calls sweepAll() makes for such a row, without the edges
+    // that would put it there; where the rows are not covered whole, or anything else could differ, the general
+    // path draws the shape.
+    struct Cover {
+        bool on = false;
+        int r0 = 0, r1 = 0;  // band rows [r0, r1): the clip's rows
+    } cover_;
+    static constexpr float kCoverMargin = 1.f;  // device px between a stroke's outline and the rows it must hold
+
+    // The clip's band rows, if the fast path may replace the sweep for this shape at all.
+    bool coverRowsOf(int& r0, int& r1) const {
+        const Clip& cl = clips_.back();
+        if (!(opt_.fastPaths & kFastCoverRows) || tileDepth_ != 0 || vpx_ != 1.f || cl.mask >= 0 || maskOut_ ||
+            grp_ || !simple_ || transparent_ || mode_ != kBlendNormal || W_ < 32 || opt_.exactOverlaps)
+            return false;
+        r0 = std::max(cl.y0 - Y0_, 0);
+        r1 = std::min(cl.y1 - Y0_, H_);
+        return r0 < r1 && cl.x0 < cl.x1;
+    }
+
+    // A fill of one rectangle, upright in device space, that holds [0, W] x the clip's rows: its points are the
+    // ones emitFill() draws (xf() of the same values), so the comparisons are exact.
+    bool coverFill(const DL& d, const Cmd& c, const Mat& M) {
+        int r0, r1;
+        if ((c.flags & kChunked) || c.b < 4 || c.b > 6 || !coverRowsOf(r0, r1)) return false;
+        const PathData pd = pathOf(d, c, M, 1.f);
+        if (pd.nv < 4 || pd.nv > 6 || Verb(pd.verbs[0]) != Verb::Move) return false;
+        Pt q[6];
+        int n = 0;
+        const float* pt = pd.pts;
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            const Verb v = Verb(pd.verbs[i]);
+            if (v == Verb::Close) {
+                if (i + 1 != pd.nv) return false;
+                break;
+            }
+            if (v == Verb::Cubic || (v == Verb::Move) != (i == 0)) return false;
+            q[n++] = xf(M, pt[0], pt[1]);
+            pt += 2;
+        }
+        if (n == 5 && q[4].x == q[0].x && q[4].y == q[0].y) n = 4;  // drawn back to its start
+        if (n != 4) return false;
+        for (int i = 0; i < 4; ++i) {  // each side upright or level
+            const Pt a = q[i], b = q[(i + 1) & 3];
+            if (!(a.x == b.x) == !(a.y == b.y)) return false;
+        }
+        const float x0 = std::min(q[0].x, q[2].x), x1 = std::max(q[0].x, q[2].x);
+        const float y0 = std::min(q[0].y, q[2].y), y1 = std::max(q[0].y, q[2].y);
+        if (!(x0 <= 0.f && x1 >= float(W_) && y0 <= float(Y0_ + r0) && y1 >= float(Y0_ + r1))) return false;
+        cover_ = {true, r0, r1};
+        return true;
+    }
+
+    // A stroke of one segment (no joins), hw px to each side, whose quadrilateral holds [0, W] x the clip's rows
+    // kCoverMargin px in from its sides: the caps lie beyond its ends, away from those rows (square caps lengthen
+    // it by hw at both ends, as strokePoly() draws them).
+    bool coverStroke(const DL& d, const Cmd& c, const Mat& M, float hw, uint8_t cap) {
+        int r0, r1;
+        if ((c.flags & kChunked) || c.b != 2 || !coverRowsOf(r0, r1)) return false;
+        const PathData pd = pathOf(d, c, M, 1.f);
+        if (pd.nv != 2 || Verb(pd.verbs[0]) != Verb::Move || Verb(pd.verbs[1]) != Verb::Line) return false;
+        const Pt a = xf(M, pd.pts[0], pd.pts[1]), b = xf(M, pd.pts[2], pd.pts[3]);
+        const double dx = double(b.x) - a.x, dy = double(b.y) - a.y, len = std::sqrt(dx * dx + dy * dy);
+        if (!(len > 0) || !std::isfinite(len) || !(hw > 0) || !std::isfinite(hw)) return false;
+        const double ux = dx / len, uy = dy / len;
+        const double ya = double(Y0_ + r0) - kCoverMargin, yb = double(Y0_ + r1) + kCoverMargin;
+        const double xs[2] = {-kCoverMargin, double(W_) + kCoverMargin}, ys[2] = {ya, yb};
+        const double ext = cap == 2 ? double(hw) : 0.0;  // a square cap: the rectangle carried on by hw
+        // A round cap is drawn as a fan of 'segs' pieces (capAt) whose vertices lie hw or more from the end: it
+        // holds the disc of radius hw cos(pi / 2 segs) about it, on the side away from the segment.
+        const int segs = std::clamp(int(2.5f * std::sqrt(hw)), 4, 32);
+        const double round = double(hw) * std::cos(3.14159265358979 / (2 * segs)) - kCoverMargin;
+        for (double x : xs)
+            for (double y : ys) {
+                const double along = (x - a.x) * ux + (y - a.y) * uy;  // from a towards b
+                const double across = -(x - a.x) * uy + (y - a.y) * ux;
+                if (along >= -ext && along <= len + ext && std::fabs(across) <= double(hw)) continue;
+                if (cap == 1 && (along < 0 || along > len)) {
+                    const double o = along < 0 ? along : along - len;  // past the end it is nearest to
+                    if (std::sqrt(o * o + across * across) <= round) continue;
+                }
+                return false;
+            }
+        cover_ = {true, r0, r1};
+        return true;
+    }
+
+    // What sweepAll() calls for the rows of cover_ (see above): column 0 holds the row's winding step, so block 0
+    // has the sums +-1 (the kernels and coverage() take their magnitude) and its pixels whole (no partial pixel,
+    // so no masks); the rest of the row is one span at coverage 1, over samples the step fills on all eight rows.
+    template <class SpanF, class PixF, class BlockF>
+    void coverSweep(bool eo, SpanF&& span, PixF&& pix, BlockF&& block, int lo, int hi) {
+        hi = std::min(hi, W_);
+        float sums[16];
+        std::fill(sums, sums + 16, 1.f);
+        uint64_t masks[16] = {};
+        const uint64_t all = ~0ull;
+        const float cv = coverage(1.f, eo);
+        st.coverRows += uint64_t(cover_.r1 - cover_.r0);
+        for (int r = cover_.r0; r < cover_.r1; ++r) {
+            rowPieces_[size_t(r)] = 0;
+            if (sampling_) blockMasks_ = masks;
+            if (!(16 <= W_ && block(r, 0, sums))) {
+                for (int i = std::max(0, lo), e = std::min(16, hi); i < e; ++i) {
+                    pixMask_ = sampling_ ? &masks[i] : nullptr;
+                    pix(r, i, cv);
+                }
+                pixMask_ = nullptr;
+            }
+            spanMask_ = sampling_ ? &all : nullptr;
+            span(r, 16, W_, cv);
+            spanMask_ = nullptr;
+        }
+        rmin_ = H_;
+        rmax_ = -1;
+    }
+
     void composite(bool eo, uint32_t color, float alpha) {
         const Clip& cl = clips_.back();
         alpha *= (color >> 24) / 255.f;
@@ -4267,6 +4542,7 @@ private:
                                !maskOut_ && !wideOp_;
         if (!chainFill) flushPending();
         if (shade_) {  // per-pixel colour from a shading
+            cover_.on = false;  // never set with a shading
             const ShadeSampler& sh = *shade_;
             // a pattern in a knockout group: the element's opacity per pixel, from the cell's shape (knockShape)
             const float q0 = grp_ ? grp_->q : 1.f;
@@ -4515,8 +4791,11 @@ private:
             if (k1 < x1) drawSpan(r, k1, x1, 1.f);
             return true;
         };
-        sweepAll(
-            eo,
+        auto sweep = [&](auto&& span, auto&& pix, auto&& block) {
+            if (cover_.on) coverSweep(eo, span, pix, block, cx0, cx1);
+            else sweepAll(eo, span, pix, block, cx0, cx1);
+        };
+        sweep(
             [&](int r, int x0, int x1, float cv) {
                 if (r < cy0 || r >= cy1) return;
                 x0 = std::max(x0, cx0); x1 = std::min(x1, cx1);
@@ -4560,8 +4839,8 @@ private:
                 }
                 if (mk) return k_->blockMasked(rowPtr(r) + x0, mk + size_t(r) * W_ + x0, sums, eo, color, alpha);
                 return k_->blockOpaque(rowPtr(r) + x0, sums, eo, color, alpha);
-            },
-            cx0, cx1);
+            });
+        cover_.on = false;
     }
 
     // ---- shadings --------------------------------------------------------------------------------
@@ -4819,9 +5098,29 @@ private:
         const double kx = std::hypot(dev.a, dev.b), ky = std::hypot(dev.c, dev.d);  // device px per pattern unit
         const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
         if (!(kx > 0) || !(ky > 0)) return nullptr;
-        if (stackSpent()) {  // tiles in tiles in tiles...: stop well before the thread's stack ends
-            st.dropped |= kDropPatternDepth;
-            return nullptr;
+        if (stackSpent()) {  // tiles in tiles in tiles...: on a large stack well before the thread's ends
+            struct Deep {
+                Band* band;
+                const Shading& S;
+                uint16_t ref;
+                const Mat& dev;
+                const Tile* tile = nullptr;
+                std::exception_ptr err = nullptr;
+            } deep{this, S, ref, dev};
+            const char* const top = stackTop_;
+            const ptrdiff_t budget = stackBudget_;
+            const bool ran = budget == kStackBudget && runOnLargeStack(kDeepStack, [](void* arg) {
+                Deep& w = *static_cast<Deep*>(arg);
+                w.band->stackTop_ = stackHere();
+                w.band->stackBudget_ = kDeepStack / 2;
+                try { w.tile = w.band->tileFor(w.S, w.ref, w.dev); }
+                catch (...) { w.err = std::current_exception(); }
+            }, &deep);
+            stackTop_ = top;
+            stackBudget_ = budget;
+            if (deep.err) std::rethrow_exception(deep.err);
+            if (!ran) st.dropped |= kDropPatternDepth;
+            return deep.tile;
         }
         if (std::max(ax * kx, ay * ky) > kDirectAbove && directFits(S, dev)) return directTile(S, ref, dev);
         Band& owner = cacheOwner();
@@ -4841,13 +5140,17 @@ private:
         const double cellSamples = cellPx * filterSS_;
 #endif
         // A cell small one way only (very low and wide, or narrow and tall) still shows its period the other way:
-        // averaged across its small side alone, a tile one pixel deep, whose marks stay where they are.
+        // averaged across its small side alone, a tile one pixel deep, whose marks stay where they are. In a turned
+        // pattern that tile is drawn finer and filtered over each device pixel's area, as other turned ones are.
         const bool upright = std::fabs(dev.b) <= 1e-6 * kx && std::fabs(dev.c) <= 1e-6 * ky;
-        if (!avgMode_ && cellSamples < kAverageBelow && upright && tileSS_ == 1 &&
+        if (!avgMode_ && cellSamples < kAverageBelow && tileSS_ == 1 &&
             std::max(ax * kx, ay * ky) * filterSS_ >= kAverageBelow) {
             const bool lowCell = ay * ky < ax * kx;  // averaged over its height (else over its width)
             const double c = std::round(lowCell ? ax * kx : ay * ky);
-            const int n = int(std::clamp(std::ceil(64.0 / c), 1.0, 256.0)), len = int(n * c);
+            const int n = int(std::clamp(std::ceil(64.0 / c), 1.0, 256.0));
+            int f = upright ? 1 : kTileSSLarge;
+            while (f > 1 && n * c * f * kAverageSide > kTileSSMaxPx) f /= 2;
+            const int len = int(n * c) * f;
             if (lowCell) t.spanX = float(ax * n), t.spanY = float(ay), t.tw = len, t.th = kAverageSide;
             else t.spanX = float(ax), t.spanY = float(ay * n), t.tw = kAverageSide, t.th = len;
             if (!nestedRoom(int64_t(t.tw) * t.th)) {
@@ -4865,16 +5168,31 @@ private:
                 uint32_t a = (ch[3] + kAverageSide / 2) / kAverageSide, o = a << 24;
                 for (int k = 0; k < 3; ++k) {
                     const uint32_t v = (ch[k] + kAverageSide / 2) / kAverageSide;
-                    o |= (a ? std::min(255u, (v * 255u + a / 2) / a) : 0u) << (8 * k);
+                    o |= (!upright ? v : a ? std::min(255u, (v * 255u + a / 2) / a) : 0u) << (8 * k);
                 }
                 line[size_t(i)] = o;
             }
             t.px = std::move(line);
             if (lowCell) t.th = 1;
             else t.tw = 1;
+            if (!upright) {  // the same all along the small side: a pixel of it as long as the other side's are
+                if (lowCell) t.spanY = float(t.spanX / len * kx / ky);
+                else t.spanX = float(t.spanY / len * ky / kx);
+                t.smooth = true;
+                t.ss = f;
+                areaFilter(t, dev);
+            }
             return &t;
         }
-        if (avgMode_ || cellSamples < kAverageBelow) {
+        // In a cell drawn to average it, a pattern whose own cells are not small there is drawn as it is: the parts of
+        // it that the cell shows need not average as the whole does. One with patterns of its own goes by its average.
+        bool meanOnly = avgMode_;
+        if (avgMode_ && cellSamples >= kAverageBelow) {
+            std::vector<uint16_t> kids;
+            tilingKids(S, kids);
+            meanOnly = !kids.empty();
+        }
+        if (meanOnly || cellSamples < kAverageBelow) {
             t.tw = t.th = 1;
             t.spanX = float(ax); t.spanY = float(ay);
             t.px.assign(1, averageOf(S, ref));
@@ -4906,8 +5224,12 @@ private:
             t.th *= f;
         }
         if (!nestedRoom(int64_t(t.tw) * t.th)) {
-            t.tw = t.th = 0;
-            return nullptr;
+            t.tw = t.th = avgMode_ ? 1 : 0;
+            if (!avgMode_) return nullptr;
+            t.spanX = float(ax); t.spanY = float(ay);
+            t.smooth = false;
+            t.px.assign(1, averageOf(S, ref));
+            return &t;
         }
         // Cells this small make a texture: thin lines in them keep their true coverage instead of being
         // drawn a pixel wide in every copy, which would darken the whole fill.
@@ -5101,6 +5423,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &owner;
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         tb->filterSS_ = filterSS_;
         if (tileSS_ != 1) {  // inside a finer tile
             tb->vpx_ = vpx_;
@@ -5132,7 +5455,10 @@ private:
                 tb->clips_[0] = Clip{0, 0, tw, th};
                 tb->pendingFrom_ = 1;
                 if (!inside) tb->pushClip(box, clipCmd, Tk);  // the view crosses the copy's edge
-                for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+                {
+                    for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+                    tb->flushTiny();
+                }
             }
         for (uint32_t& q : t.px) {  // premultiplied -> straight
             uint32_t a = q >> 24;
@@ -5239,7 +5565,7 @@ private:
     std::unordered_map<uint32_t, bool> instSeveral_;
     std::vector<uint32_t> instRefs_;                 // Instance commands naming each DL, counted on first need
     size_t instTileBytes_ = 0;
-    static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per thread
+    static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per page (planInstanceTiles), so per thread
 
     // A soft mask is among the clips in effect, in this layer.
     bool softMasked() const {
@@ -5299,31 +5625,25 @@ private:
         return mode;
     }
 
-    bool tinyInstance(uint32_t dl, const Mat& M2, const GroupInfo* gi) {
-        Band& owner = cacheOwner();
-        const double scale = M2.scale() / vpx_;  // device px per form unit
+    // The key of the tile of form 'dl' placed by M2 in a band of 'vpx' px per device px: the form and its scale,
+    // in eighths of an octave. False: no scale.
+    static bool instanceKey(uint32_t dl, const Mat& M2, double vpx, int& bin, uint64_t& key) {
+        const double scale = M2.scale() / vpx;  // device px per form unit
         if (!(scale > 0) || !std::isfinite(scale)) return false;
-        const int bin = int(std::lround(std::log2(scale) * 8));
-        const uint64_t key = uint64_t(dl) << 32 | uint32_t(bin);
-        auto it = owner.instTiles_.find(key);
-        if (it == owner.instTiles_.end()) {
-            if (owner.instTileBytes_ >= kMaxInstanceTileBytes || !reused(dl)) return false;
-            InstanceTile t;
-            if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
-            it = owner.instTiles_.emplace(key, std::move(t)).first;
-        }
-        InstanceTile& t = it->second;  // nodes stay put while drawing the tile adds entries
-        const float* b = t.box;
-        if (!(b[2] > b[0] && b[3] > b[1])) return false;
+        bin = int(std::lround(std::log2(scale) * 8));
+        key = uint64_t(dl) << 32 | uint32_t(bin);
+        return true;
+    }
+    // Whether a copy of form 'dl' (content box 'b', not empty) placed by M2, in a band of 'vpx' px per device px,
+    // is drawn through its tile, as far as the form and the copy tell; q: the copy's box there. What is in force
+    // around it (a knockout group) is for tinyInstance to see.
+    bool instanceFits(uint32_t dl, const float* b, const Mat& M2, const GroupInfo* gi, double vpx, float* q) {
         const Pt p0 = xf(M2, b[0], b[1]), p1 = xf(M2, b[2], b[1]), p2 = xf(M2, b[2], b[3]), p3 = xf(M2, b[0], b[3]);
-        const float qx0 = std::min({p0.x, p1.x, p2.x, p3.x}), qx1 = std::max({p0.x, p1.x, p2.x, p3.x});
-        const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
-        const float extent = std::max(qx1 - qx0, qy1 - qy0);
-        if (!(extent < kInstanceTileBelow * vpx_)) return false;
-        // Inside a knockout group each element replaces what earlier ones drew, and a group in it composites
-        // with the knockout group's initial backdrop (groupLayer); a tile composited here would do neither.
-        if (knocking()) return false;
-        if (!(extent < kInstanceTextureBelow * vpx_)) {
+        q[0] = std::min({p0.x, p1.x, p2.x, p3.x}), q[2] = std::max({p0.x, p1.x, p2.x, p3.x});
+        q[1] = std::min({p0.y, p1.y, p2.y, p3.y}), q[3] = std::max({p0.y, p1.y, p2.y, p3.y});
+        const float extent = std::max(q[2] - q[0], q[3] - q[1]);
+        if (!(extent < kInstanceTileBelow * vpx)) return false;
+        if (!(extent < kInstanceTextureBelow * vpx)) {
             // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
             if (!paintsSeveral(dl)) return false;
             // A tile is drawn over transparency: right for an isolated group, and for content that paints
@@ -5332,8 +5652,97 @@ private:
             if (gi && gi->knockout) return false;
             if (!(gi && gi->isolated) && instanceBlend(dl, nullptr) != kBlendNormal) return false;
         }
+        return instanceBlend(dl, gi) >= 0;
+    }
+    // What a tile of side n takes, with its reductions (tinyInstance).
+    static size_t instanceTileBytes(int n) {
+        size_t bytes = size_t(n) * n * 6;
+        for (int m = n; m >= 4 && m % 2 == 0; m /= 2) bytes += size_t(m / 2) * (m / 2) * 4;
+        return bytes;
+    }
+
+    // The page's plan of tiles, before the bands: the copies of small forms met in the page's order, through
+    // forms and into the tiles they are drawn from, as the bands would meet them, each form and scale once, until
+    // their tiles take kMaxInstanceTileBytes. The forms past that are drawn directly. Which are is the page's,
+    // whatever threads and band heights draw it, and no thread keeps more tiles than that. What the walk does not
+    // follow (clips, knockout groups, groups drawn point by point) only makes it count tiles that are then not
+    // made: it stays within the budget.
+    void planInstanceTiles(const Mat& M, InstancePlan& plan) {
+        if (pd_.dls.empty()) return;
+        std::unordered_set<uint64_t> met, direct;  // forms and scales met; copies walked into, drawn directly
+        size_t bytes = 0;
+        int visits = 0;
+        std::function<void(uint32_t, const Mat&, double, int)> walk = [&](uint32_t dl, const Mat& Mx, double f, int depth) {
+            const DL& d = pd_.dls[dl];
+            for (const Cmd& c : d.cmds) {
+                if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden)) continue;
+                if (depth > kListDepth || ++visits > kPlanVisits) return;
+                const Mat M2 = d.mats[c.a].mul(Mx);
+                int bin = 0;
+                uint64_t key = 0;
+                if (!instanceKey(c.b, M2, f, bin, key)) continue;
+                float box[4], cq[4];
+                Mat inv;
+                if (reused(c.b) && contentBox(c.b, box) && box[2] > box[0] && box[3] > box[1] &&
+                    instanceFits(c.b, box, M2, groupOf(c), f, cq) && invert(M2, inv)) {
+                    if (plan.tiles.count(key)) continue;
+                    if (met.insert(key).second && bytes < kMaxInstanceTileBytes) {
+                        // its tile, drawn as drawInstanceTile draws it
+                        const double scale = std::exp2(bin / 8.0);
+                        const double bw = box[2] - box[0], bh = box[3] - box[1];
+                        const int N = instanceTileSide(std::max(bw, bh) * scale);
+                        const double k = N / std::max(bw, bh);
+                        const Mat T{k, 0, 0, k, -box[0] * k + (N - bw * k) / 2, -box[1] * k + (N - bh * k) / 2};
+                        plan.tiles.insert(key);
+                        bytes += instanceTileBytes(N);
+                        walk(c.b, T, double(float(k / scale)), depth + 1);
+                        continue;
+                    }
+                }
+                // A copy drawn directly is walked once per placement that differs in more than its offset: copies of
+                // one form and scale bin placed a little larger or turned hold their own copies at other bins.
+                if (direct.insert(placementKey(c.b, M2, f)).second) walk(c.b, M2, f, depth + 1);
+            }
+        };
+        walk(0, M, 1, 0);
+    }
+    static constexpr int kPlanVisits = 1 << 20;  // forms looked at by planInstanceTiles at most
+    // A form placed by M in a band of f px per device px, but for where: what decides the copies it holds.
+    static uint64_t placementKey(uint32_t dl, const Mat& M, double f) {
+        uint64_t h = 1469598103934665603ull ^ dl;
+        for (double v : {double(M.a), double(M.b), double(M.c), double(M.d), f}) {
+            uint64_t bits;
+            std::memcpy(&bits, &v, sizeof bits);
+            h = (h ^ bits) * 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+
+    bool tinyInstance(uint32_t dl, const Mat& M2, const GroupInfo* gi) {
+        Band& owner = cacheOwner();
+        int bin = 0;
+        uint64_t key = 0;
+        if (!instanceKey(dl, M2, vpx_, bin, key)) return false;
+        auto it = owner.instTiles_.find(key);
+        if (it == owner.instTiles_.end()) {
+            // the page's plan; with none, the tiles this thread has room for
+            if (owner.instPlan_ ? !owner.instPlan_->tiles.count(key) : owner.instTileBytes_ >= kMaxInstanceTileBytes) return false;
+            if (!reused(dl)) return false;
+            InstanceTile t;
+            if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
+            it = owner.instTiles_.emplace(key, std::move(t)).first;
+        }
+        InstanceTile& t = it->second;  // nodes stay put while drawing the tile adds entries
+        const float* b = t.box;
+        if (!(b[2] > b[0] && b[3] > b[1])) return false;
+        float cq[4];  // the copy's box
+        if (!instanceFits(dl, b, M2, gi, vpx_, cq)) return false;
+        const float qx0 = cq[0], qy0 = cq[1], qx1 = cq[2], qy1 = cq[3];
+        // Inside a knockout group each element replaces what earlier ones drew, and a group in it composites
+        // with the knockout group's initial backdrop (groupLayer); a tile composited here would do neither.
+        if (knocking()) return false;
         const int blend = instanceBlend(dl, gi);
-        if (blend < 0) return false;
         Mat inv;
         if (!invert(M2, inv)) return true;  // degenerate: nothing to see
         if (!t.valid) {
@@ -5472,6 +5881,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         tb->vpx_ = float(t.k / scale);
         // Copies this small make a texture, as pattern cells do: a thin line widened to a pixel in each of
         // them would cover the whole area, so thin lines keep their true coverage. Larger ones are drawn as
@@ -5486,6 +5896,7 @@ private:
             y1 = bandEnd(y0, opt_.bandH, N);
             tb->begin(y0, y1);
             for (const Cmd& cc : sub.cmds) tb->cmd(sub, cc, T, sc, 1, true);
+            tb->flushTiny();
         }
     }
 
@@ -5553,6 +5964,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         if (average || exact) tb->thinFull_ = false;
         tb->avgMode_ = average;
         // A finer tile: thin lines drawn a pixel wide keep the device pixel's width; with their true coverage
@@ -5585,7 +5997,10 @@ private:
                     tb->clips_[0] = Clip{rx0, ry0, rx1, ry1};
                     tb->pendingFrom_ = 1;
                     float sc = float(Tk.scale());
+                    {
                     for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+                    tb->flushTiny();
+                }
                 }
         }
     }
@@ -6123,9 +6538,15 @@ private:
         std::vector<MaskBuf> pool;
         int pendingFrom;
     };
-    static constexpr int kMaxNest = 32;  // a layer is one band of pixels, allocated on first use
     // Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
     static constexpr int kListDepth = 64;
+    // Layers: as deep as the lists nest groups. A layer is one band of pixels, allocated on first use. While a soft
+    // mask is drawn, no deeper than 32: a mask whose group draws the masked content again draws it twice at each
+    // such level, and its cost doubles with every level the limit allows.
+    static constexpr int kMaxNest = kListDepth;
+    static constexpr int kMaxMaskNest = 32;
+    int maskNest_ = 0;  // soft masks being drawn
+    int maxNest() const { return maskNest_ > 0 ? kMaxMaskNest : kMaxNest; }
 
     // Only the rectangle [x0, x1) x [y0, y1) is cleared, drawn and read.
     uint32_t* beginLayer(int x0, int y0, int x1, int y1) {
@@ -6511,6 +6932,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         tb->vpx_ = float(texPerPx);
         tb->thinFull_ = false;
         tb->pointTex_ = true;
@@ -6592,6 +7014,7 @@ private:
                     }
                     tb->cmd(d, c, T, sc, 1, true);
                 }
+                tb->flushTiny();
             }
             // A texel partial in one command alone blends by its coverage exactly as its points would, inside
             // and outside it; only where two meet (abutting strips) is the mean of their colours not what any
@@ -6666,6 +7089,7 @@ private:
                 y1 = bandEnd(y0, kDecideRows, N);  // the same rows whatever the page's bands
                 tb->begin(y0, y1);
                 for (const Cmd& c : d.cmds) tb->cmd(d, c, T, sc, 1, true);
+                tb->flushTiny();
             }
             P.v.resize(px.size());
             for (size_t i = 0; i < px.size(); ++i) {
@@ -7406,7 +7830,7 @@ private:
     void renderSoftMask(Clip& cl, std::vector<uint8_t>& m, const uint8_t* pm, int sr0, int sr1) {
         const SoftMask& sm = pd_.softMasks[size_t(cl.soft)];
         if (sm.dl >= pd_.dls.size()) return;
-        if (nest_ >= kMaxNest) {
+        if (nest_ >= kMaxMaskNest) {
             st.dropped |= kDropGroupDepth;
             return;
         }
@@ -7422,7 +7846,10 @@ private:
             paints_ = glyphPaints_ = &pd_.paints;
             shadings_ = &pd_.shadings;
             groups_ = &pd_.groups;
+            ++maskNest_;
             for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+            flushTiny();
+            --maskNest_;
             std::tie(paints_, glyphPaints_, shadings_, groups_) = saved;
         }
         endLayer();
@@ -7532,7 +7959,7 @@ private:
     std::vector<std::vector<uint8_t>> shBufs_;
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
-    static constexpr int kMaxTileDepth = 64;
+    static constexpr int kMaxTileDepth = 256;
     int64_t nestedPx_ = 0;  // pixels of the tiles drawn two or more levels down, for this band
     static constexpr int64_t kNestedPx = int64_t(1) << 24;
     static constexpr int kTileSS = 6;                // rotated / sheared tiles: samples per device px side
@@ -8372,8 +8799,10 @@ private:
     float vpx_ = 1.f;  // band pixels per device pixel, for the policies stated in pixels (tiles for averages)
     bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use
+    static constexpr ptrdiff_t kDeepStack = 64 * 1024 * 1024;  // of the stack for tiles nested past that
+    ptrdiff_t stackBudget_ = kStackBudget;
     bool stackSpent() const {
-        return stackTop_ && stackTop_ - stackHere() > kStackBudget;  // the stack grows down on every target
+        return stackTop_ && stackTop_ - stackHere() > stackBudget_;  // the stack grows down on every target
     }
     std::map<uint32_t, uint32_t> avg_;          // average colour per tiling pattern (cacheRef)
     // device-space vertices of the lattice level last used by meshBuffer
@@ -8472,6 +8901,8 @@ public:
 #include "raster/fast_stroke_lattice.inc"
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
+    const InstancePlan* instPlan_ = nullptr;  // set by rasterize: the page's tiles of small forms (tinyInstance)
+    void planTiles(const Mat& M, InstancePlan& plan) { planInstanceTiles(M, plan); }  // rasterize, before the bands
     double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
     int pageH_ = INT_MAX;           // rows of the page (tiles: of the tile), for the blocks of decisions
     // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the
@@ -8688,7 +9119,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             while (int(threads_.size()) < n - 1) threads_.emplace_back([this] { loop(); });
             for (int i = 1; i < n; ++i)
-                q_.push_back([&, i] {
+                q_.push_back([&, i, limit = ThreadLimit::current()] {
+                    const ThreadLimit keep(limit);
                     std::exception_ptr e;
                     try {
                         f(i);
@@ -9065,11 +9497,13 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     ThinDenShare thinDen;
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     PtShare ptShare;
+    InstancePlan instPlan;
     {
         Band pre(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         pre.pageH_ = vp.h;
         pre.ptShare_ = &ptShare;
         ptShare.limit = pre.pagePointLimit(vp.m);
+        pre.planTiles(vp.m, instPlan);
     }
     // Fast path for chains of nested star-shaped clips: settled once for the page, copied by each band.
     fastpath::ClipRings rings;
@@ -9090,6 +9524,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.strokeLatShare_ = &strokeLatShare;
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
+        band.instPlan_ = &instPlan;
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;
@@ -9126,7 +9561,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             st->exactSkipped += s.exactSkipped;
             st->tinyShapes += s.tinyShapes;
             st->problems |= s.problems;
-            st->rowsDeferred += s.rowsDeferred; st->ringRows += s.ringRows; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+            st->rowsDeferred += s.rowsDeferred; st->coverRows += s.coverRows; st->ringRows += s.ringRows; st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->clipsReplayed += s.clipsReplayed; st->glyphsDrawn += s.glyphsDrawn; st->glyphHits += s.glyphHits; st->glyphMisses += s.glyphMisses; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
         }
         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();

@@ -288,6 +288,7 @@ TEST_CASE("nav: layers") {
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = LEYENDA_TEST_FONT_DIR;
+    co.system_fonts = 0;  // the same output on every machine
     lp_context* ctx = nullptr;
     lp_context_create(&co, &ctx);
     const std::string bytes = layersPdf();

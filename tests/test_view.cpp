@@ -20,8 +20,10 @@
 #include <vector>
 
 #include <lcms2.h>
+#include <turbojpeg.h>
 
 #include "check.h"
+#include "cmyk_profile.h"
 #include "pdf_builder.h"
 
 using namespace leyenda::test;
@@ -542,6 +544,7 @@ DiskRun diskRun(const std::string& pdf, const std::string& dir, uint64_t limit, 
     lp_context_options co;
     lp_context_options_init(&co);
     co.font_dir = fontDir;
+    co.system_fonts = 0;  // the same output on every machine
     co.disk_cache_dir = dir.c_str();
     co.disk_cache_limit = limit;
     lp_context* ctx = nullptr;
@@ -852,6 +855,37 @@ bool near(uint32_t a, uint32_t b, int tol) {
     return true;
 }
 
+// As intentPage, with two red 30 x 40 images at x 10 and 50, under soft masks of gray 0 | gray 128 (left half, right
+// half): one of bytes as they are, and one of JPEG data.
+std::string intentMaskPage(const std::string& where, const std::vector<uint8_t>& profile) {
+    const std::string oi = "[<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier (test) /DestOutputProfile 6 0 R >>]";
+    std::vector<uint8_t> gray(32 * 16);
+    for (size_t i = 0; i < gray.size(); ++i) gray[i] = i % 32 < 16 ? 0 : 128;
+    tjhandle tj = tj3Init(TJINIT_COMPRESS);
+    tj3Set(tj, TJPARAM_QUALITY, 100);
+    tj3Set(tj, TJPARAM_SUBSAMP, TJSAMP_GRAY);
+    unsigned char* jpg = nullptr;
+    size_t n = 0;
+    CHECK(tj3Compress8(tj, gray.data(), 32, 0, 16, TJPF_GRAY, &jpg, &n) == 0);
+    const std::string coded(reinterpret_cast<const char*>(jpg), n);
+    tj3Free(jpg);
+    tj3Destroy(tj);
+    const std::string mask = "/Type /XObject /Subtype /Image /Width 32 /Height 16 /BitsPerComponent 8 /ColorSpace /DeviceGray";
+    const std::string image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask ";
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R" + std::string(where == "catalog" ? " /OutputIntents " + oi : "") + " >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Contents 4 0 R" +
+          std::string(where == "page" ? " /OutputIntents " + oi : "") + " /Resources << /XObject << /A 5 0 R /B 7 0 R >> >> >>");
+    b.add(streamObj("", "q 30 0 0 40 10 10 cm /A Do Q q 30 0 0 40 50 10 cm /B Do Q"));
+    b.add(streamObj(image + "8 0 R", std::string("\xff\0\0", 3)));
+    b.add(streamObj("/N 4", std::string(profile.begin(), profile.end())));
+    b.add(streamObj(image + "9 0 R", std::string("\xff\0\0", 3)));
+    b.add(streamObj(mask, std::string(gray.begin(), gray.end())));
+    b.add(streamObj(mask + " /Filter /DCTDecode", coded));
+    return b.build();
+}
+
 }  // namespace
 
 TEST_CASE("display profile: colours converted once for the display") {
@@ -1092,11 +1126,49 @@ std::string intentPage(const std::string& where, const std::string& kind, const 
 
 }  // namespace
 
+TEST_CASE("render: overprint in a PDF/X document whose profile has no tables to its inks keeps RGB colours") {
+    // The output profile converts only from its inks (A2B0). An RGB green page, and black ink overprinted in
+    // mode 1 at half opacity on its left half: overprint is simulated (PDF/X), and the green must stay green.
+    const std::vector<uint8_t> prof = cmykProfile(96, 70);
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX "
+          "/OutputConditionIdentifier (test) /DestOutputProfile 5 0 R >>] >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 60] /Contents 4 0 R "
+          "/Resources << /ExtGState << /G << /OP true /op true /OPM 1 /ca 0.5 >> >> >> >>");
+    b.add(streamObj("", "0.06 0.56 0.37 rg 0 0 200 60 re f /G gs 0 0 0 1 k 0 0 100 60 re f"));
+    b.add(streamObj("/N 4", std::string(prof.begin(), prof.end())));
+    const std::string pdf = b.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    lp_document* doc = nullptr;
+    CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
+    lp_page* page = nullptr;
+    if (doc) CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+    std::vector<uint32_t> px(200 * 60, 0);
+    if (page) {
+        lp_bitmap bm{px.data(), 200, 60, 200 * 4, LP_RGBA8};
+        lp_render_params rp;
+        lp_render_params_init(&rp);
+        rp.matrix[0] = 1, rp.matrix[3] = -1, rp.matrix[5] = 60;
+        CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
+    }
+    const uint32_t bare = px[size_t(30) * 200 + 150], inked = px[size_t(30) * 200 + 50];
+    auto ch = [](uint32_t c, int k) { return int(c >> (8 * k) & 0xff); };
+    CHECK_MSG(ch(bare, 1) > ch(bare, 0) + 60, std::to_string(ch(bare, 0)) + " " + std::to_string(ch(bare, 1)));
+    CHECK_MSG(ch(inked, 1) > ch(inked, 0) + 20, std::to_string(ch(inked, 0)) + " " + std::to_string(ch(inked, 1)));
+    CHECK(ch(inked, 1) < ch(bare, 1));  // the black ink darkens it
+    lp_page_close(page);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
 TEST_CASE("render: output intents of the document and of a page") {
     const std::vector<uint8_t> prof = oddCmykProfile();
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     // pixels at the middle of the four squares
+    int xs[4] = {25, 65, 105, 165};
     auto draw = [&](const std::string& pdf, uint32_t* out) {
         lp_document* doc = nullptr;
         CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), nullptr, nullptr, nullptr, &doc) == LP_OK);
@@ -1109,7 +1181,6 @@ TEST_CASE("render: output intents of the document and of a page") {
         lp_render_params_init(&rp);
         rp.matrix[0] = 1, rp.matrix[3] = -1, rp.matrix[5] = 60;
         CHECK(lp_page_render(page, &rp, &bm) == LP_OK);
-        const int xs[4] = {25, 65, 105, 165};
         for (int i = 0; i < 4; ++i) out[i] = px[size_t(30) * 200 + size_t(xs[i])] & 0xffffffu;
         lp_page_close(page);
         lp_document_close(doc);
@@ -1133,6 +1204,14 @@ TEST_CASE("render: output intents of the document and of a page") {
     for (int i = 0; i < 4; ++i) CHECK(near(pg[i], cat[i], 1));
     // a page intent that is not PDF/X: its profile for CMYK, gray stays gray
     CHECK(near(pga[0], cat[0], 1) && std::abs(r(pga[1]) - 64) <= 2);
+    // the soft mask of an image is no colour either: nothing where it is black, half where it is half gray
+    xs[0] = 15, xs[1] = 35, xs[2] = 55, xs[3] = 75;
+    for (const char* where : {"", "catalog", "page"}) {
+        uint32_t m[4] = {};
+        draw(intentMaskPage(where, prof), m);
+        CHECK(near(m[0], 0xffffff, 1) && near(m[2], 0xffffff, 1));
+        CHECK(near(m[1], 0x7f7fff, 3) && near(m[3], 0x7f7fff, 3));
+    }
     lp_context_destroy(ctx);
 }
 

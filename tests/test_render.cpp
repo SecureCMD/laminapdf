@@ -1287,6 +1287,52 @@ TEST_CASE("render: small forms past the budget of their tiles are drawn the same
         }
 }
 
+TEST_CASE("render: a fill of pieces one over another covers their union, however sparse") {
+    // Slivers 0.5 wide and 4 tall, leaning a little, one in each cell of 1 x 5, each drawn twice in the same path.
+    const auto slivers = [](int times) {
+        std::string s;
+        for (int row = 0; row < 18; ++row)
+            for (int col = 0; col < 90; ++col)
+                for (int k = 0; k < times; ++k) {
+                    char b[160];
+                    const double x = 5 + col + 0.13, y = 5 + row * 5 + 0.21;
+                    snprintf(b, sizeof b, "%.2f %.2f m %.2f %.2f l %.2f %.2f l %.2f %.2f l h ", x, y, x + 0.5, y, x + 0.8, y + 4, x + 0.3, y + 4);
+                    s += b;
+                }
+        return s + "f";
+    };
+    const std::string once = onePage(slivers(1)), twice = onePage(slivers(2));
+    const auto ink = [](const Rendered& r) {
+        double sum = 0;
+        for (int y = 10; y < 90; ++y)
+            for (int x = 10; x < 90; ++x) sum += 255 - R(r.at(x, y));
+        return sum / (80 * 80 * 255);
+    };
+    const double a = ink(render(once));
+    CHECK_MSG(std::fabs(a - 0.4) < 0.01, std::to_string(a));
+    const Rendered two = render(twice);
+    CHECK_MSG(std::fabs(ink(two) - a) < 0.02, std::to_string(ink(two)));  // added, 0.8
+    for (int threads : {1, 4})
+        for (int bandH : {0, 16, 32, 64}) {
+            RenderSetup rs;
+            rs.threads = threads;
+            rs.bandH = bandH;
+            CHECK(render(twice, rs).px == two.px);
+        }
+    // Boxes that overlap by a tenth of a pixel and leave nothing uncovered: still covered whole.
+    std::string boxes;
+    for (int i = 0; i < 60 * 60; ++i) {
+        char b[64];
+        snprintf(b, sizeof b, "%.3f %.3f 1.6 1.6 re ", 2.5 + (i % 60) * 1.5, 2.5 + (i / 60) * 1.5);
+        boxes += b;
+    }
+    const Rendered full = render(onePage(boxes + "f"));
+    int light = 0;
+    for (int y = 12; y < 90; ++y)
+        for (int x = 8; x < 88; ++x) light += R(full.at(x, y)) != 0;
+    CHECK_EQ(light, 0);
+}
+
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {
     // A form of 100 abutting white and black strips 0.01 wide, each its own command (finer than the pixels of a
     // small form's tile, too), placed 50 x 32 times by a second form, inside a group composited with Difference:

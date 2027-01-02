@@ -1033,16 +1033,23 @@ private:
     // lines found covered. Others keep the accumulated area.
     static constexpr uint32_t kDenseMinVerbs = 4096;
     static constexpr float kDenseCrossings = 4;   // edge crossings per pixel, on average, to sample the union
-    static constexpr int kDenseLines = 2;
+    // A fill's pieces may overlap at any density, and the fill rule asks for their union. Below this, few pixels hold
+    // more than one piece. With less than kDenseCrossings a pixel holds so few that each line counts for much: more
+    // lines are sampled, and an overlap under kLeastOverlap of the area, which they would measure badly, stays added.
+    static constexpr float kFillCrossings = 0.25f;
+    static constexpr float kLeastOverlap = 0.25f;
+    static constexpr int kDenseLines = 2, kSparseLines = 8;
+    int dLines_ = kDenseLines;  // lines sampled per pixel row in this capture
     static constexpr float kWideOverlap = 1;  // device length per pixel of a thin stroke's span that makes it dense
     // An edge as the sample lines see it: s0, the first line it crosses in the band (lines numbered from the
-    // band's top, kDenseLines per row), n of them; x on its first line in the band's block and the step per
+    // band's top, dLines_ per row), n of them; x on its first line in the band's block and the step per
     // line, and 'skip', its lines in the block above the band. Edges between two lines are not kept.
     struct DEdge {
         float x, dx;
-        uint16_t s0, nd;  // nd: skip << 9 | n << 1 | upward
+        uint32_t s0 : 10, skip : 10, n : 11, up : 1;
     };
-    static constexpr int kDenseMaxRows = kDecideRows;  // a band within one block: n < 256 and skip < 128
+    static constexpr int kDenseMaxRows = kDecideRows;  // a band within one block
+    static_assert(kDecideRows * kSparseLines + 2 < 1024 && sizeof(DEdge) == 12);
     std::vector<DEdge> dEdges_;
     std::vector<float> dV_;
     std::vector<uint32_t> dU_, dK_, dKs_, dCnt_;
@@ -1087,17 +1094,20 @@ private:
         capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
     }
     // Whether the captured edges cross pixel rows often enough for overlaps to matter.
-    bool captureDense() const {
+    double capMean_ = 0;  // edge crossings per pixel, as captureDense last found them
+    bool captureDense(float least = kDenseCrossings) {
         if (!capture_ || capDy_ <= 0 || rmax_ < rmin_ || H_ > kDenseMaxRows) return false;
+        capMean_ = kDenseCrossings;
         if (opposite_ || forceDense_) return true;
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
         const double width = std::clamp(capHi_, 0.0, double(W_)) - std::clamp(capLo_, 0.0, double(W_));
-        return r1 >= r0 && capDy_ >= kDenseCrossings * std::max(1.0, width) * double(r1 - r0 + 1);
+        capMean_ = r1 >= r0 ? capDy_ / (std::max(1.0, width) * double(r1 - r0 + 1)) : 0;
+        return capMean_ >= least;
     }
 
     // Orders dEdges_ by first line, in place (a counting sort over the band's lines, by cycles).
     void sortByLine() {
-        const size_t nb = size_t(H_) * kDenseLines + 2 * size_t(dExtra_) + 1;
+        const size_t nb = size_t(H_) * size_t(dLines_) + 2 * size_t(dExtra_) + 1;
         dCnt_.assign(nb + 1, 0u);
         for (const DEdge& e : dEdges_) dCnt_[size_t(e.s0) + 1]++;
         for (size_t i = 1; i <= nb; ++i) dCnt_[i] += dCnt_[i - 1];
@@ -1149,9 +1159,9 @@ private:
             uint32_t* U = &dU_[dRow_];
             uint64_t* P = &dP_[dRow_];
             uint8_t* F = &dFlag_[dRow_];
-            const int k0 = r < 0 ? kDenseLines - 1 : 0, k1 = r >= H_ ? 1 : kDenseLines;
+            const int k0 = r < 0 ? dLines_ - 1 : 0, k1 = r >= H_ ? 1 : dLines_;
             for (int k = k0; k < k1; ++k) {
-                const int sl = r * kDenseLines + k + dExtra_;
+                const int sl = r * dLines_ + k + dExtra_;
                 DEdge* E = dEdges_.data();
                 while (next < dEdges_.size() && E[next].s0 <= sl) E[nlive++] = E[next++];
                 // Live edges stay in place, in order; their crossings become keys, counted for every radix digit.
@@ -1163,10 +1173,10 @@ private:
                 for (size_t i = 0; i < nlive; ++i) {
                     const DEdge e = E[i];
                     const int ds = sl - int(e.s0);
-                    if (ds >= int((e.nd >> 1) & 0xff)) continue;
+                    if (ds >= int(e.n)) continue;
                     E[live] = e;
-                    const float x = std::clamp(e.x + float(ds + (e.nd >> 9)) * e.dx, 0.f, xmax);
-                    const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.nd & 1);
+                    const float x = std::clamp(e.x + float(ds + int(e.skip)) * e.dx, 0.f, xmax);
+                    const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.up);
                     keys[live++] = key;
                     for (int p = 0; p < passes; ++p) cnt[(size_t(p) << digit) + ((key >> (p * digit)) & dmask)]++;
                 }
@@ -1215,7 +1225,8 @@ private:
         // coverage. Where both signs met, area accumulation cancelled them: U is used directly. Both signs also
         // meet in a pixel whose row saw one sign and the row above or below the other in that column: the
         // boundary between them can fall between two rows' sample lines.
-        const float unit = 1.f / float(kDenseLines << kDenseShift);
+        const float unit = 1.f / float(dLines_ << kDenseShift);
+        const bool sparse = dLines_ != kDenseLines;
         settleDeep();
         for (int r = r0; r <= r1; ++r) {
             const size_t base = size_t(r - ra) * rowLen;
@@ -1228,11 +1239,12 @@ private:
             for (int x = 0; x < W; ++x) {
                 const uint8_t fl = F[x];
                 if (!fl) continue;
-                const bool both = (fl & 3) == 3 || (Fa && ((fl | Fa[x]) & 3) == 3) || (Fb && ((fl | Fb[x]) & 3) == 3);
+                const bool both = (fl & 3) == 3 || (!sparse && Fa && ((fl | Fa[x]) & 3) == 3) || (!sparse && Fb && ((fl | Fb[x]) & 3) == 3);
                 if ((fl & 4) || both) {
                     const float vx = dV_[size_t(x)];
                     const uint32_t ux = dU_[base + size_t(x)];
                     const uint64_t px = dP_[base + size_t(x)];
+                    if (sparse && !both && double(px) < double(ux) * (1 + kLeastOverlap)) continue;
                     float u;
                     if (both || px == 0) u = float(ux) * unit;
                     else u = std::min(1.f, std::fabs(vx) * float(double(ux) / double(px)));
@@ -1728,7 +1740,7 @@ private:
     }
 
     template <class F>
-    bool measure(F&& emit) {
+    bool measure(float least, F&& emit) {
         const int y0 = Y0_, y1 = Y1_, h = H_, r0 = rmin_, r1 = rmax_;
         Y0_ = blockY0(); Y1_ = blockY1(); H_ = Y1_ - Y0_;
         rmin_ = H_; rmax_ = -1;
@@ -1736,7 +1748,7 @@ private:
         dEdges_.clear();
         capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
         emit();
-        const bool dense = captureDense();
+        const bool dense = captureDense(least);
         Y0_ = y0; Y1_ = y1; H_ = h; rmin_ = r0; rmax_ = r1;
         capture_ = kNoCapture;
         return dense;
@@ -1844,18 +1856,22 @@ private:
             } else if (wholeBlock() || c.b < kDenseMinVerbs) {
                 startCapture(c.b);
                 emitFill(d, c, M);
-                if (captureDense()) {
+                if (captureDense(kFillCrossings)) {
+                    dLines_ = capMean_ < kDenseCrossings ? kSparseLines : kDenseLines;
                     startCapture(c.b, kStoreOnly);
                     emitFill(d, c, M);
+                    denseKnown_ = 1;
                 }
                 densify((c.flags & kEvenOdd) != 0);
             } else {
-                const bool dense = measure([&] { emitFill(d, c, M); });
+                const bool dense = measure(kFillCrossings, [&] { emitFill(d, c, M); });
+                dLines_ = dense && capMean_ < kDenseCrossings ? kSparseLines : kDenseLines;
                 startCapture(c.b, dense ? kStore : kNoCapture);
                 denseKnown_ = dense;
                 emitFill(d, c, M);
                 densify((c.flags & kEvenOdd) != 0);
             }
+            dLines_ = kDenseLines;
             opposite_ = false;
             if (p.fillShade) { shade_ = prepShade(p.fillShade, M); if (!shade_) { discard(); return; } }
             composite((c.flags & kEvenOdd) != 0, p.fill, 1.f);
@@ -1963,7 +1979,7 @@ private:
                                   (thinMany ? strokeDense
                                             : wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
                                                   W_ < (1 << (30 - kDenseShift)) && !forceDense_ && likelyDense(d, c, M) &&
-                                                  measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); }));
+                                                  measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash, phase); }));
             if (forceDense_) {  // known before drawing: drawn once, at its true width, and unioned
                 hw = wdev * 0.5f * vpx_;
                 sampling_ = (combining_ && !loneNow_) || maskOut_;
@@ -2005,7 +2021,7 @@ private:
                 bool dense = false;
                 float len = 0;
                 if (many || (thin && thinArea(xfBox(M, d.box(c))) >= kThinMinArea)) {
-                    dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); }) && many;
+                    dense = measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash, phase); }) && many;
                     len = strokeLen_;
                 }
                 if (thinMany) dense = strokeDense;
@@ -2013,7 +2029,7 @@ private:
                     hw = wdev * 0.5f * vpx_;
                     sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;
-                    if (!thinMany) dense = measure([&] { emitStroke(d, c, M, hw, ss, dash, phase); });
+                    if (!thinMany) dense = measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash, phase); });
                     startCapture(c.b, kStore);
                 } else {
                     startCapture(c.b, dense ? kStore : kNoCapture);
@@ -4299,20 +4315,26 @@ private:
         if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); dir = -1.f; }
         float ys = std::max(y0, float(Y0_)), ye = std::min(y1, float(Y1_));
         if (capture_ == kStore || capture_ == kStoreOnly) {
-            // Page line g lies at (g + 0.5) / kDenseLines; the edge holds for y0 <= y < y1. Its lines are found
+            // Page line g lies at (g + 0.5) / dLines_; the edge holds for y0 <= y < y1. Its lines are found
             // from the page and its x from the first of them in the band's block, not from the band, so that
             // every band height gives the same values. dExtra_ more lines are kept beyond each side of the band.
-            const float L = float(kDenseLines);
+            const float L = float(dLines_);
             const auto line = [L](float y) { return int(std::clamp(std::ceil(y * L - 0.5f), -1e9f, 1e9f)); };
-            const int top = Y0_ * kDenseLines - dExtra_;
-            const int g0 = std::max(line(y0), blockY0() * kDenseLines - dExtra_);
+            const int top = Y0_ * dLines_ - dExtra_;
+            const int g0 = std::max(line(y0), blockY0() * dLines_ - dExtra_);
             const int s0 = std::max(0, g0 - top);
-            const int s1 = std::min(H_ * kDenseLines + 2 * dExtra_, line(y1) - top);
+            const int s1 = std::min(H_ * dLines_ + 2 * dExtra_, line(y1) - top);
             if (s1 > s0) {
                 const float dxdy = (x1 - x0) / (y1 - y0);
                 const float yl = (float(g0) + 0.5f) / L;
-                dEdges_.push_back({x0 + (yl - y0) * dxdy, dxdy / L, uint16_t(s0),
-                                   uint16_t((s0 + top - g0) << 9 | (s1 - s0) << 1 | (dir > 0))});
+                DEdge e;
+                e.x = x0 + (yl - y0) * dxdy;
+                e.dx = dxdy / L;
+                e.s0 = uint32_t(s0) & 1023u;
+                e.skip = uint32_t(s0 + top - g0) & 1023u;
+                e.n = uint32_t(s1 - s0) & 2047u;
+                e.up = dir > 0 ? 1u : 0u;
+                dEdges_.push_back(e);
             }
         }
         if (ys >= ye) return;

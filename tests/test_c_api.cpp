@@ -2409,25 +2409,21 @@ TEST_CASE("c api: forms nested past the depth limit are reported as dropped, tho
 }
 
 TEST_CASE("c api: the strict profile is set at open, by size, and on the document") {
-    // A black page and 70 forms, each drawing the next; the innermost fills a square blue. Past the usual
-    // nesting limit, the square shows only with LP_STRICT_DEEP_NESTING.
-    constexpr int kForms = 70;
+    // A fill in gray 0 under a /DefaultGray that maps it to red. The document ignores Default colour spaces
+    // (LP_COMPAT_IGNORE_DEFAULT_COLORSPACES), so the fill is black, unless LP_STRICT_DEFAULT_COLORSPACES
+    // applies them anyway: the red shows the strict bit whatever the defaults are.
     PdfBuilder pb;
     pb.add("<< /Type /Catalog /Pages 2 0 R >>");
     pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>");
-    pb.add(streamObj("", "0 g 0 0 40 30 re f /F Do"));
-    for (int i = 0; i < kForms; ++i) {  // objects 5 .. 4 + kForms
-        const bool last = i + 1 == kForms;
-        pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 30]" +
-                             (last ? std::string() : " /Resources << /XObject << /F " + std::to_string(6 + i) + " 0 R >> >>"),
-                         last ? "0 0 1 rg 10 5 20 20 re f" : "/F Do"));
-    }
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /ColorSpace << "
+           "/DefaultGray [/Separation /X /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>] "
+           ">> >> >>");
+    pb.add(streamObj("", "0 g 10 5 20 20 re f"));
     const std::string pdf = pb.build();
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     const double m[6] = {1, 0, 0, -1, 0, 30};
-    auto painted = [&](lp_page* page) {  // blue rather than black at the square's middle, page (20, 15)
+    auto painted = [&](lp_page* page) {  // red rather than black at the fill's middle, page (20, 15)
         const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
         return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) != 0;
     };
@@ -2438,18 +2434,20 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     lp_open_options o;
     lp_open_options_init(&o);
     CHECK(o.strict == 0);
+    o.compat = LP_COMPAT_IGNORE_DEFAULT_COLORSPACES;
     lp_document* doc = nullptr;
     // Default: none.
     CHECK(open(&o, &doc) == LP_OK);
     REQUIRE(doc);
     CHECK(lp_document_strict(doc) == 0);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
     lp_page* before = nullptr;
     CHECK(lp_page_load(doc, 0, nullptr, &before) == LP_OK);
     REQUIRE(before);
     CHECK(!painted(before));
     // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
-    CHECK(lp_document_set_strict(doc, LP_STRICT_DEEP_NESTING) == LP_OK);
-    CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_DEFAULT_COLORSPACES) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEFAULT_COLORSPACES);
     lp_page* after = nullptr;
     CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
     REQUIRE(after);
@@ -2458,7 +2456,8 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     // Unknown bits are refused and change nothing.
     CHECK(lp_document_set_strict(doc, 32) == LP_ERR_ARGUMENT);
     CHECK(lp_document_set_strict(doc, LP_STRICT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
-    CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEFAULT_COLORSPACES);
+    CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
     CHECK(lp_document_set_strict(nullptr, 0) == LP_ERR_ARGUMENT);
     CHECK(lp_document_strict(nullptr) == 0);
     CHECK(lp_document_set_strict(doc, 0) == LP_OK);

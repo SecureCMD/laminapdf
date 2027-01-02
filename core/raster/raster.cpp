@@ -7587,6 +7587,8 @@ private:
     static constexpr double kPtGroupWork = 6e9 * kPtPointsPer8, kPtPageWork = 6e9 * kPtPointsPer8;
     static constexpr int kPtPassVisits = 1 << 20;  // forms looked at by pointThreshold at most
     static constexpr int kPtPlanVisits = 1 << 16;  // forms at their scales looked at by each walk of planBudget
+    static constexpr int kPtPlanTries = 10;  // times fewer groups are planned, half of them each, before taking none
+    static constexpr int kPtRounds = 64;     // levels of groups opened in search of a limit, at most
 
     // Would group instance c (in d at M, its form at M2) be drawn point by point, cost aside?
     // With 'limit' >= 0, also within it (pointWork), tested before the costlier search for detail.
@@ -7748,34 +7750,46 @@ private:
             }
         };
         walk(0, M, 1, Box4{0, 0, float(W_), float(pageH_)}, 0);
-        double limit = kPtGroupWork;
-        for (int round = 0; round < 18; ++round) {
-            std::vector<double> e;
-            for (const Cand& k : cand) e.push_back(k.work);
-            std::sort(e.begin(), e.end());
-            double sum = 0, t = 0;
-            size_t i = 0;
-            for (; i < e.size() && e[i] <= kPtGroupWork && sum + e[i] <= kPtPageWork; ++i) sum += e[i], t = e[i];
-            if (i < e.size() && e[i] <= kPtGroupWork) {  // the page is full: groups of e[i] and above are not drawn so
-                while (i > 0 && e[i - 1] >= e[i]) --i;
-                t = i > 0 ? e[i - 1] : -1;
-            } else {
-                t = kPtGroupWork;
-            }
-            limit = visits > kPtPassVisits ? -1 : t;  // too many forms to know: every group as before
-            bool more = false;
-            const size_t n = cand.size();
-            for (size_t k = 0; k < n; ++k)
-                if (!cand[k].open && cand[k].work > limit) {
-                    cand[k].open = true;
-                    const Cand ck = cand[k];
-                    walk(ck.dl, ck.M2, ck.f, ck.clip, 1);
-                    more = true;
+        double most = kPtGroupWork;  // the largest estimate taken: lowered until the textures of the groups left fit
+        for (int tries = 0;; ++tries) {
+            double limit = most;
+            bool more = true;
+            for (int round = 0; more && round < kPtRounds; ++round) {
+                std::vector<double> e;
+                for (const Cand& k : cand) e.push_back(k.work);
+                std::sort(e.begin(), e.end());
+                double sum = 0, t = 0;
+                size_t i = 0;
+                for (; i < e.size() && e[i] <= most && sum + e[i] <= kPtPageWork; ++i) sum += e[i], t = e[i];
+                if (i < e.size() && e[i] <= most) {  // the page is full: groups of e[i] and above are not drawn so
+                    while (i > 0 && e[i - 1] >= e[i]) --i;
+                    t = i > 0 ? e[i - 1] : 0;
+                } else {
+                    t = most;
                 }
-            if (!more || limit < 0) break;
+                if (visits > kPtPassVisits) return 0;  // too many forms to know: every group as before
+                limit = t;
+                more = false;
+                const size_t n = cand.size();
+                for (size_t k = 0; k < n; ++k)
+                    if (!cand[k].open && cand[k].work > limit) {
+                        cand[k].open = true;
+                        const Cand ck = cand[k];
+                        walk(ck.dl, ck.M2, ck.f, ck.clip, 1);
+                        more = true;
+                    }
+            }
+            if (more || visits > kPtPassVisits) return 0;
+            if (planBudget(cand, limit)) return limit;
+            // No plan for them all: the costlier half is drawn as before, and the groups inside it are met in turn.
+            std::vector<double> in;
+            for (const Cand& k : cand)
+                if (!k.open) in.push_back(k.work);
+            std::sort(in.begin(), in.end());
+            const auto half = std::lower_bound(in.begin(), in.end(), in.empty() ? 0 : in[in.size() / 2]);
+            if (half == in.begin() || tries == kPtPlanTries) return 0;
+            most = *(half - 1);
         }
-        if (limit >= 0) planBudget(cand, limit);
-        return limit < 0 ? 0 : limit;
     }
 
     // What the groups drawn point by point (the candidates within 'limit') ask of the texture budget: the leaf
@@ -7786,11 +7800,11 @@ private:
     // evaluated at the points themselves, as large copies are, and a leaf texture that does not is made at a
     // lower resolution, down to the least. The bands then follow those decisions. Either way each leaf texture
     // is drawn for the largest scale it is used at. When a walk is cut short (more than kPtPlanVisits forms at
-    // their scales, or cancelled), or the textures do not fit even at the least resolution, there is no plan:
-    // the bands take the budget as they ask, the first come first served (so such a page may differ with the
-    // threads and bands, but draws its groups point by point as far as the budget goes).
+    // their scales, or cancelled), or the textures do not fit even at the least resolution, there is no plan for
+    // these groups (false): the caller asks again with fewer. The bands never share the budget out as they ask, the
+    // first come the first served: the page would change with their threads.
     template <class Cand>
-    void planBudget(const std::vector<Cand>& cand, double limit) {
+    bool planBudget(const std::vector<Cand>& cand, double limit) {
         PtShare& sh = ptShare();
         sh.over = false;
         sh.leafScale.clear();
@@ -7831,6 +7845,8 @@ private:
                             n /= 2;
                             squeezed = true;
                         }
+                        // at the least side already and still over: smaller ones for the others may make room
+                        if (!leaves.count(Key{dl, n}) && total + perTexel * n * n > cap) squeezed = true;
                         it->second = n;
                     }
                     n = it->second;
@@ -7891,6 +7907,7 @@ private:
             sh.leafWant.clear();
             sh.texDirect.clear();
             sh.leafScale.clear();
+            return false;
         };
         if (!walkAll()) return none();
         if (total > cap) {
@@ -7909,10 +7926,11 @@ private:
                 if (!walkAll()) return none();
                 if (!squeezed) break;
             }
-            if (total > cap) return none();  // too much even at the least: the budget refuses some, as it asks
+            if (total > cap) return none();  // too much even at the least
             sh.over = true;
         }
         sh.leafScale = std::move(scale);
+        return true;
     }
 
     // Draws group 'dl' (at M2, content box fb) point-sampled; false (nothing drawn) when it cannot.

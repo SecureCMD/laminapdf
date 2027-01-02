@@ -16,7 +16,7 @@ class TextSink;
 
 // InterpOptions::strict: behaviours of ISO 32000 that are off by default (the same values as LP_STRICT_*).
 enum : uint32_t {
-    kStrictTextKnockout = 1,        // TK (9.3.8): the glyphs of one text object do not composite with each other
+    kStrictTextKnockout = 1,        // no effect: text knockout (TK, 9.3.8) is always followed; the bit is still accepted
     kStrictDefaultColorSpaces = 2,  // DefaultGray, DefaultRGB, DefaultCMYK replace the device spaces (8.6.5.6),
                                     // even with InterpOptions::defaultColorSpaces off (they are on by default)
     kStrictType3RenderModes = 4,    // no effect: Type 3 glyphs follow mode 3 only (9.3.6); the bit is still accepted

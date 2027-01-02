@@ -558,7 +558,7 @@ private:
             contentTotal_ = compressed;
             if (opt_.progress) opt_.progress->report(kStageContents, 0, contentTotal_, true);
             inContents_ = true;
-            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode) && !serialOnly(pg.resources)) {
+            if (!streams.empty() && ParallelLexer::wanted(compressed, g_parLexMode)) {
                 GState g;
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
@@ -586,9 +586,6 @@ private:
         if (chain.missing) problem(kProblemMissingContent);
         if (chain.damaged) problem(kProblemStreamData);
     }
-
-    // Strict behaviours the parallel interpretation does not follow: text knockout.
-    bool serialOnly(const Dict*) { return (opt_.strict & kStrictTextKnockout) != 0; }
 
     // PDF 12.5.5: draw the normal appearance of each visible annotation. The appearance form's BBox,
     // transformed by its Matrix, is mapped onto the annotation's Rect (matrix A), then the page CTM.
@@ -3215,15 +3212,16 @@ private:
     bool inlineDeep(const Ctx& c) const { return deep_ && c.depth >= kMaxDepth; }
     bool deepSpent(const Ctx& c) const { return inlineDeep(c) && out_.st.ops > deepOps_; }
 
-    // Text knockout (kStrictTextKnockout): from the first glyph of a text object painted with transparency (an
-    // opacity below 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own,
-    // drawn as a non-isolated knockout group. An operator other than text, colour or graphics state ends it.
+    // Text knockout (TK, 9.3.8): from the first glyph of a text object painted with transparency (an opacity below
+    // 1, a blend mode other than Normal, or a soft mask) until ET, glyphs go to a list of their own, drawn as a
+    // non-isolated knockout group. An operator other than text, colour or graphics state ends it. A segment's
+    // worker leaves such a text object to the page's thread.
     const Ctx* knockCtx_ = nullptr;  // the run whose text object is in a group
     uint32_t knockOuter_ = 0;        // the list the group is drawn in
     uint32_t textDl(const Ctx& c) const { return knockCtx_ == &c ? knockOuter_ : c.dl; }
     void knockText(Ctx& c) {
-        if (!(opt_.strict & kStrictTextKnockout) || knockCtx_ || !c.inText || mode_ != Mode::Normal ||
-            c.depth >= kMaxDepth || !c.gs.tk)
+        // Inside a knockout group each glyph is an element already, and knocks out those before it.
+        if (knockCtx_ || !c.inText || mode_ == Mode::Scan || c.depth >= kMaxDepth || !c.gs.tk || knockoutDepth_ > 0)
             return;
         const GState& g = c.gs;
         const int tr = g.tr & 3;
@@ -3231,6 +3229,10 @@ private:
         if (!((fill && g.fillAlpha < 1) || (stroke && g.strokeAlpha < 1) || g.paint.blend != kBlendNormal ||
               g.smaskDepth > 0))
             return;
+        if (mode_ == Mode::Worker) {
+            abort_ = true;
+            return;
+        }
         const uint32_t sub = uint32_t(out_.dls.size());
         out_.dls.emplace_back();
         const DL& outer = out_.dls[c.dl];

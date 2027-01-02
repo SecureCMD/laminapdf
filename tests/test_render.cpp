@@ -6358,6 +6358,34 @@ const std::string kBoxCff(
 
 }  // namespace
 
+namespace {
+
+// A bare CFF font with StandardEncoding as its built-in encoding: .notdef (empty) and "A", a square (100..900 units).
+const std::string kSquareACff(
+    "\x01\x00\x04\x01\x00\x01\x01\x01\x03\x53\x71\x00\x01\x01\x01\x12\xf8\x1b\x02\xef\xef\xfa\x18\xfa\x18\x05\xb5"
+    "\x0f\x8b\xce\x12\xb8\x11\x00\x01\x01\x01\x03\x53\x71\x00\x00\x00\x00\x22\x00\x02\x01\x01\x04\x11\xfa\x7c\x0e"
+    "\xfa\x7c\xef\xef\x15\xf9\xb4\xf9\xb4\xfd\xb4\x06\x0e",
+    67);
+
+}  // namespace
+
+TEST_CASE("render: a code Differences names .notdef draws nothing, not the built-in encoding's glyph") {
+    auto page = [](const std::string& differences) {
+        return onePage("0 g BT /F1 50 Tf 20 30 Td (A) Tj ET", "/Font << /F1 5 0 R >>", "",
+                       {"<< /Type /Font /Subtype /Type1 /BaseFont /Sq /FirstChar 65 /LastChar 65 /Widths [1000] "
+                        "/FontDescriptor 6 0 R" + differences + " >>",
+                        "<< /Type /FontDescriptor /FontName /Sq /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 "
+                        "/Ascent 1000 /Descent 0 /CapHeight 1000 /StemV 80 /FontFile3 7 0 R >>",
+                        streamObj("/Subtype /Type1C", kSquareACff)});
+    };
+    const Rendered plain = render(page(""));  // the built-in encoding: code 65 is the square
+    CHECK(plain.ok);
+    CHECK(near(plain.at(45, 50), 0, 0, 0, 3));
+    const Rendered notdef = render(page(" /Encoding << /Type /Encoding /Differences [65 /.notdef] >>"));
+    CHECK(notdef.ok);
+    CHECK_MSG(near(notdef.at(45, 50), 255, 255, 255, 3), std::to_string(G(notdef.at(45, 50))));
+}
+
 TEST_CASE("render: a CID font whose CFF is not CID-keyed maps CIDs through its CIDToGIDMap") {
     // CID 1 maps to glyph 2, the square; glyph 1 is empty.
     const std::string pdf = onePage(

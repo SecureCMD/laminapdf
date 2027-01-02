@@ -1925,6 +1925,41 @@ TEST_CASE("render: a page past its budgets of operators and saves stops at the s
     leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
 }
 
+TEST_CASE("render: forms placing each other twice, forty levels deep, are drawn within the page's budget of work") {
+    // Each form draws the next twice, a hair apart: 2^40 copies of the square at the bottom, written in a few KB.
+    // Copies past the page's budget of work are left out and reported; the square is there.
+    std::vector<std::string> objs;
+    const int n = 40;
+    for (int i = 0; i < n; ++i)
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " +
+                                     std::to_string(6 + i) + " 0 R >> >>",
+                                 "q /F Do Q q 1 0 0 1 .00" + std::to_string(i % 9 + 1) + " 0 cm /F Do Q"));
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 1 rg 20 20 60 60 re f"));
+    const auto t0 = std::chrono::steady_clock::now();
+    const Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", objs));
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r.ok);
+    CHECK(s < 30);  // unbounded, it would not end
+    CHECK((r.st.dropped & kDropFormDepth) != 0);
+    CHECK(near(r.at(50, 50), 0, 0, 255));
+    CHECK(near(r.at(10, 10), 255, 255, 255));
+}
+
+TEST_CASE("render: forms nested sixty deep, one copy each, are all drawn") {
+    // Deep but narrow nesting asks for little work: no level is left out.
+    std::vector<std::string> objs;
+    const int n = 60;
+    for (int i = 0; i < n; ++i)
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " +
+                                     std::to_string(6 + i) + " 0 R >> >>",
+                                 "/F Do"));
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", "0 0 1 rg 20 20 60 60 re f"));
+    const Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", objs));
+    CHECK(r.ok);
+    CHECK((r.st.dropped & kDropFormDepth) == 0);
+    CHECK(near(r.at(50, 50), 0, 0, 255));
+}
+
 TEST_CASE("render: form XObject drawn twice") {
     const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 10 10 re f");
     Rendered r = render(onePage("/F0 Do 1 0 0 1 50 50 cm /F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));

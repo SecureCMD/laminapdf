@@ -695,6 +695,8 @@ public enum DroppedContent
     PatternDepth = 32,
     /// <summary>Transparency groups nested too deep.</summary>
     GroupDepth = 64,
+    /// <summary>Page contents larger than the engine reads for one page: the rest of them.</summary>
+    ContentSize = 128,
 }
 
 /// <summary>An image a page draws.</summary>

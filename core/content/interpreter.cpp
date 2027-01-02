@@ -64,6 +64,9 @@ constexpr size_t kMaxLatticeVertices = size_t(1) << 25;  // lattice vertices (ty
 bool g_lexOnly = false;
 int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
 size_t g_parLexChunk = 0;   // its chunk size (0: the default; small in tests)
+uint64_t g_maxPageContent = kMaxPageContent;
+uint64_t g_maxPageOps = kMaxPageOps;
+uint64_t g_maxPageSaves = kMaxPageSaves;
 int g_parInterpMode = 0;     // interpreting its segments on other threads: 0 automatic, 1 always (2+ threads), 2 never
 uint32_t g_parInterpOps = 0; // operators per segment (0: the default; small in tests)
 
@@ -92,6 +95,10 @@ public:
             keep_.clear();
         }
         for (;;) {
+            if (bytes >= g_maxPageContent && (single_ || i_ < items_.size())) {  // past the page's budget
+                cut = true;
+                return false;
+            }
             const Stream* s = nullptr;
             if (single_) {
                 s = single_;
@@ -166,12 +173,22 @@ public:
     uint64_t bytes = 0;
     bool missing = false;  // a stream of the contents array is missing
     bool damaged = false;  // a stream's data is damaged
+    bool cut = false;      // the rest of the contents was left out: past g_maxPageContent decoded bytes
 
 private:
     // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
     // separating space).
     void fill(std::vector<uint8_t>& b, size_t want) {
         while (b.size() < want && partial()) {
+            if (bytes >= g_maxPageContent) {  // past the page's budget: the contents end here
+                cut = true;
+                stopPipe();
+                single_ = nullptr;
+                i_ = items_.size();
+                b.push_back('\n');
+                bytes += 1;
+                break;
+            }
             if (!pipe_ || pipeEnd_) {  // the next stream
                 stopPipe();
                 Obj so = doc_.resolve(*items_[i_++]);
@@ -201,7 +218,8 @@ private:
                 continue;
             }
             const size_t at = b.size();
-            const size_t room = std::min(want - at, kMaxDecoded - piped_);
+            const size_t room = size_t(std::min<uint64_t>({uint64_t(want - at), uint64_t(kMaxDecoded - piped_),
+                                                            g_maxPageContent - std::min(bytes, g_maxPageContent)}));
             b.resize(at + room);
             const size_t got = room ? pipe_->read(b.data() + at, room) : 0;
             b.resize(at + got);
@@ -292,7 +310,8 @@ private:
 
 std::string droppedNames(uint32_t dropped) {
     static const char* const kNames[] = {"mesh-size",  "shading-count", "dash-count",   "form-depth",
-                                         "mask-depth", "pattern-depth", "group-depth"};
+                                         "mask-depth", "pattern-depth", "group-depth",
+                                         "content-size"};
     std::string out;
     for (size_t i = 0; i < sizeof kNames / sizeof kNames[0]; ++i)
         if (dropped & (1u << i)) {
@@ -500,7 +519,7 @@ public:
         if (plane_ >= 0) inkStore_ = color_;
     }
 
-    bool cancelled() const { return cancelled_; }
+    bool cancelled() const { return cancelled_ && !spent_; }
 
     void runPage(const Page& pg) {
         out_.dls.emplace_back();
@@ -608,6 +627,7 @@ private:
         inContents_ = false;
         out_.st.decodeMs += chain.ms;
         out_.st.contentBytes += chain.bytes;
+        if (chain.cut) out_.dropped |= kDropContentSize;
         if (chain.missing) problem(kProblemMissingContent);
         if (chain.damaged) problem(kProblemStreamData);
     }
@@ -789,6 +809,13 @@ private:
     const InterpOptions& opt_;
     bool cancelled_ = false;
     uint32_t cancelTick_ = 0;
+    uint64_t seen_ = 0, saves_ = 0;  // operators and saves so far, in page order (see serial_)
+    bool spent_ = false;             // past a budget: the rest of the page is left out
+    bool parUsed_ = false;           // the page's contents were interpreted in segments
+    void spend() {
+        spent_ = cancelled_ = true;
+        if (!parUsed_) out_.dropped |= kDropContentSize;
+    }
     // Progress through the page's contents (opt_.progress): stored bytes, from decoded positions.
     static constexpr uint64_t kNoPosition = ~uint64_t(0);
     ContentProgress contentProgress_;
@@ -917,6 +944,15 @@ public:
     ptrdiff_t stackBudget_ = kStackBudget;
     int maxDepth_ = kMaxDepth;
     bool deep_ = false;
+    // The page's budgets of operators and saves (g_maxPageOps, g_maxPageSaves), counted in page order on the
+    // page's thread. Past one, the page stops there. The cut is exact only when the page is interpreted on one
+    // thread: segments on other threads run ahead of the count and draw forms it does not see. So a page
+    // interpreted in segments that reaches a budget (or whose totals show that it did) is interpreted again on
+    // one thread (serial_); only hostile pages come near.
+    bool serial_ = false;
+    bool needSerial() const {
+        return parUsed_ && (spent_ || out_.st.ops > g_maxPageOps || out_.st.qOps > g_maxPageSaves);
+    }
     bool stackSpent() const { return stackTop_ && stackTop_ - interpStackHere() > stackBudget_; }  // grows down
 private:
     ImageStore* images_ = nullptr;
@@ -5267,6 +5303,7 @@ private:
         if (n == 0) return 0;
         seg_->add(&ch, uint32_t(i), n);
         cancelTick_ += n;
+        if ((seen_ += n) > g_maxPageOps) spend();
         if (poll(ch.endOf(ch.groups[i + n - 1]))) cancelled_ = true;
         return n;
     }
@@ -5360,7 +5397,7 @@ private:
         // Segments interpreted on other threads (see Mode); not for a separation plane, whose inks the page's
         // interpreter keeps.
         SegPool pool;
-        parInterp_ = g_parInterpMode != 2 && plane_ < 0 && !g_lexOnly;
+        parInterp_ = !serial_ && g_parInterpMode != 2 && plane_ < 0 && !g_lexOnly;
         if (parInterp_) {
             pool_ = &pool;
             if (g_parInterpOps) segOps_ = g_parInterpOps;
@@ -5370,6 +5407,7 @@ private:
             for (unsigned k = 0; k < n; ++k) pool.threads.emplace_back([this, &pool] { segmentWorker(pool); });
             if (n > 0) pool.threads.emplace_back([this, &pool] { placer(pool); });
             parInterp_ = n > 0;
+            parUsed_ = parUsed_ || parInterp_;
         }
         const bool scanRuns = opt_.fastPaths & kFastScanRuns;
         uint64_t cur = 0;
@@ -5433,6 +5471,7 @@ private:
         knockAt_ = ~uint64_t(0);
         out_.st.decodeMs += pl.ms;
         out_.st.contentBytes += pl.bytes;
+        if (pl.cut) out_.dropped |= kDropContentSize;
         if (pl.missing) problem(kProblemMissingContent);
         if (pl.damaged) problem(kProblemStreamData);
         while (!c.stack.empty()) {
@@ -5610,6 +5649,13 @@ private:
 
     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
     LEYENDA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
+        if (mode_ != Mode::Worker) {
+            if (spent_) return;
+            if (++seen_ > g_maxPageOps) {
+                spend();
+                return;
+            }
+        }
         if (mode_ != Mode::Normal) {
             if (mode_ == Mode::Worker && !workerRuns(c, k)) {
                 abort_ = true;
@@ -5727,6 +5773,10 @@ private:
                 break;
             // ---- state
             case K("q"):
+                if (mode_ != Mode::Worker && ++saves_ > g_maxPageSaves) {
+                    spend();
+                    break;
+                }
                 if (mode_ != Mode::Scan) out_.st.qOps++;
                 if (c.stack.size() < 256) {
                     c.stack.push_back(g);
@@ -6371,7 +6421,9 @@ struct DeepRun {
     PageDL& out;
     const InterpOptions& opt;
     uint64_t ops = Interp::kDeepOps;
+    bool serial = false;
     bool cancelled = false;
+    bool again = false;  // reached a budget in segments: to interpret again on one thread
     std::exception_ptr err = nullptr;
 };
 
@@ -6384,8 +6436,10 @@ void deepRun(void* p) {
         in.maxDepth_ = INT_MAX;
         in.deep_ = true;
         in.deepOps_ = r.ops;
+        in.serial_ = r.serial;
         in.runPage(r.page);
         r.cancelled = in.cancelled();
+        r.again = in.needSerial();
     } catch (...) {
         r.err = std::current_exception();
     }
@@ -6396,37 +6450,51 @@ void deepRun(void* p) {
 bool interpretPage(Document& doc, const Page& page, PageDL& out, const InterpOptions& opt) {
     memcpy(out.box, page.box, sizeof(out.box));
     const auto stopped = [&opt](bool c) { return c || (opt.cancel && opt.cancel->load(std::memory_order_relaxed)); };
-    bool cancelled = false, done = false;
-    if (opt.strict & kStrictDeepNesting) {
-        DeepRun deep{doc, page, out, opt};
-        done = runOnLargeStack(kDeepStack, deepRun, &deep);
-        if (deep.err) std::rethrow_exception(deep.err);
-        cancelled = stopped(deep.cancelled);
-    }
-    if (!done) {
-        {
-            Interp in(doc, out, opt);
-            in.stackTop_ = interpStackHere();
-            in.stackBudget_ = Interp::pageStackBudget();
-            in.runPage(page);
-            cancelled = stopped(in.cancelled());
+    bool cancelled = false;
+    for (bool serial = false;; serial = true) {
+        bool done = false, redo = false;
+        if (opt.strict & kStrictDeepNesting) {
+            DeepRun deep{doc, page, out, opt};
+            deep.serial = serial;
+            done = runOnLargeStack(kDeepStack, deepRun, &deep);
+            if (deep.err) std::rethrow_exception(deep.err);
+            cancelled = stopped(deep.cancelled);
+            redo = deep.again;
         }
-        // Something nested too deep for this thread's stack: the page is read again on a large one, without the limit.
-        // Few pages need it, and the rest do not pay for the thread. What the caller's progress was told stands.
-        if (!cancelled && !(opt.strict & kStrictDeepNesting) && (out.dropped & (kDropFormDepth | kDropMaskDepth))) {
-            PageDL whole;
-            memcpy(whole.box, page.box, sizeof(whole.box));
-            TextSink text;
-            InterpOptions again = opt;
-            again.progress = nullptr;
-            if (opt.text) again.text = &text;
-            DeepRun deep{doc, page, whole, again, Interp::kDeepOpsAgain};
-            if (runOnLargeStack(kDeepStack, deepRun, &deep) && !deep.err) {  // else the page stays as it was cut
-                cancelled = stopped(deep.cancelled);
-                out = std::move(whole);
-                if (opt.text) *opt.text = std::move(text);
+        if (!done) {
+            {
+                Interp in(doc, out, opt);
+                in.stackTop_ = interpStackHere();
+                in.stackBudget_ = Interp::pageStackBudget();
+                in.serial_ = serial;
+                in.runPage(page);
+                cancelled = stopped(in.cancelled());
+                redo = in.needSerial();
+            }
+            // Something nested too deep for this thread's stack: the page is read again on a large one, without the
+            // limit. Few pages need it, and the rest do not pay for the thread. What the caller's progress was told
+            // stands.
+            if (!cancelled && !(opt.strict & kStrictDeepNesting) && (out.dropped & (kDropFormDepth | kDropMaskDepth))) {
+                PageDL whole;
+                memcpy(whole.box, page.box, sizeof(whole.box));
+                TextSink text;
+                InterpOptions again = opt;
+                again.progress = nullptr;
+                if (opt.text) again.text = &text;
+                DeepRun deep{doc, page, whole, again, Interp::kDeepOpsAgain};
+                deep.serial = serial;
+                if (runOnLargeStack(kDeepStack, deepRun, &deep) && !deep.err) {  // else the page stays as it was cut
+                    cancelled = stopped(deep.cancelled);
+                    redo = deep.again;
+                    out = std::move(whole);
+                    if (opt.text) *opt.text = std::move(text);
+                }
             }
         }
+        if (cancelled || !redo || serial) break;
+        out = PageDL();  // past a budget in segments: the page again, on one thread, for the exact cut
+        memcpy(out.box, page.box, sizeof(out.box));
+        if (opt.text) *opt.text = TextSink();
     }
     out.overprint = out.overprint || (out.inkMarks & out.inkLeaves);
     for (DL& d : out.dls) compactSettle(d);

@@ -523,6 +523,7 @@ public struct DroppedContent: OptionSet, Sendable {
     public static let maskDepth = DroppedContent(rawValue: UInt32(LP_DROP_MASK_DEPTH))
     public static let patternDepth = DroppedContent(rawValue: UInt32(LP_DROP_PATTERN_DEPTH))
     public static let groupDepth = DroppedContent(rawValue: UInt32(LP_DROP_GROUP_DEPTH))
+    public static let contentSize = DroppedContent(rawValue: UInt32(LP_DROP_CONTENT_SIZE))
 }
 
 /// Content of a page that damage in the file kept from being read completely: the page is drawn without it.

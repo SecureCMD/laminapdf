@@ -6349,9 +6349,31 @@ TEST_CASE("render: text in a clipping render mode clips what follows until Q") {
     CHECK(near(m4.at(mid, 30), 0, 255, 0, 3));   // the letter, filled green, above the blue
     CHECK(near(m4.at(mid, 75), 0, 0, 255, 3));   // the blue, inside the letter
     CHECK(near(m4.at(80, 75), 255, 255, 255, 3));
-    // A text object in clip mode that shows no glyph clips everything away.
-    Rendered none = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td () Tj ET 0 0 1 rg 0 0 100 100 re f Q", font));
-    CHECK(near(none.at(50, 50), 255, 255, 255, 0));
+    // A text object in clip mode that shows no glyph, or only spaces, does not clip; a space with a letter adds nothing.
+    for (const char* show : {"()", "(   )", "[(  ) -200 ( )]"}) {
+        const std::string op = show[0] == '[' ? " TJ" : " Tj";
+        Rendered none = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td " + (show + op) + " ET 0 0 1 rg 0 0 100 100 re f Q", font));
+        CHECK(near(none.at(50, 50), 0, 0, 255, 0) && near(none.at(3, 3), 0, 0, 255, 0));
+    }
+    // A letter whose glyph is missing its outline still clips: to nothing, as does one beside spaces.
+    std::string cmap, post;
+    be16(cmap, 0); be16(cmap, 1); be16(cmap, 3); be16(cmap, 1); be32(cmap, 12);
+    cmap += cmapFormat4({{0x20, 0}, {0x41, 0}, {0x42, 1}});
+    be32(post, 0x30000); be32(post, 0); be16(post, 0); be16(post, 0); be32(post, 0);
+    for (int i = 0; i < 4; ++i) be32(post, 0);
+    const std::string ttf = squareTrueType(2, 1, cmap, post);
+    for (const bool letter : {false, true}) {
+        Rendered lost = render(onePage(std::string("q BT /F1 90 Tf 7 Tr 40 10 Td (") + (letter ? " A " : "  ") + ") Tj ET 0 0 1 rg 0 0 100 100 re f Q",
+                                       "/Font << /F1 5 0 R >>", "",
+                                       {"<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Sq /FirstChar 32 /LastChar 32 /Widths [1000] "
+                                        "/Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>",
+                                        "<< /Type /FontDescriptor /FontName /AAAAAA+Sq /Flags 32 /FontBBox [0 0 1000 900] /ItalicAngle 0 "
+                                        "/Ascent 900 /Descent 0 /CapHeight 900 /StemV 80 /FontFile2 7 0 R >>",
+                                        streamObj("/Length1 " + std::to_string(ttf.size()), ttf)}));
+        CHECK(near(lost.at(50, 50), letter ? 255 : 0, letter ? 255 : 0, 255, 0));
+    }
+    Rendered both = render(onePage("q BT /F1 90 Tf 7 Tr 40 10 Td (I ) Tj ET 0 0 1 rg 0 0 100 100 re f Q", font));
+    CHECK(near(both.at(mid, 50), 0, 0, 255, 3) && near(both.at(80, 50), 255, 255, 255, 3));
 }
 
 TEST_CASE("render: a page box with no area is ignored") {

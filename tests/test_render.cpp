@@ -1261,6 +1261,63 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     }
 }
 
+TEST_CASE("render: small forms held by copies of a larger one placed a little larger all get their tiles") {
+    // A form of 60 small copies of a three-square form, too large for a tile itself, placed twice: at scale 1, and 3 % larger. The
+    // two placements fall in one scale bin, but the small copies in them in two: each gets its tile, drawn once,
+    // as when either placement is drawn alone; missed, the second's 60 copies would draw their squares one by one.
+    const std::string leaf = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+                                       "0 0 1 rg 0 0 40 40 re f 1 0 0 rg 60 0 40 40 re f 0 1 0 rg 0 60 100 40 re f");
+    std::string held;
+    for (int i = 0; i < 60; ++i)
+        held += "q 0.0296 0 0 0.0296 " + std::to_string(i % 10 * 9) + " " + std::to_string(i / 10 * 8) + " cm /L Do Q ";
+    const std::string mid = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Resources << /XObject << /L 6 0 R >> >>", held);
+    const auto page = [&](const std::string& content) {
+        RenderSetup rs;
+        rs.threads = 1;
+        return render(onePage(content, "/XObject << /M 5 0 R >>", "", {mid, leaf}), rs);
+    };
+    const Rendered a = page("q 1 0 0 1 2 2 cm /M Do Q"), b = page("q 1.03 0 0 1.03 2 50 cm /M Do Q"),
+                   ab = page("q 1 0 0 1 2 2 cm /M Do Q q 1.03 0 0 1.03 2 50 cm /M Do Q");
+    CHECK((a.ok && b.ok && ab.ok));
+    CHECK(a.st.pathsDrawn < 60 * 3);  // the copies come from a tile
+    CHECK(ab.st.pathsDrawn <= a.st.pathsDrawn + b.st.pathsDrawn);
+}
+
+TEST_CASE("render: small forms past the budget of their tiles are drawn the same by any threads and bands") {
+    // 40 forms, each a triangle and a thin line of its own colours, 7 units (42 px) across and each placed twice:
+    // every one would be drawn once into a tile of 256 px a side (about 480 KB with its reductions), 19 MB in
+    // all, past the 8 MB the tiles of a page take. The page decides before its bands which are drawn through a
+    // tile (the first met, in its order) and which directly; a thread's bands would otherwise fill the budget in
+    // the order they come, and the forms past it would change with the threads and band heights.
+    std::vector<std::string> objs;
+    std::string xobjs, content;
+    for (int i = 0; i < 40; ++i) {
+        char body[192];
+        snprintf(body, sizeof body, "%.2f %.2f 0.3 rg 0.3 0.2 m 6.7 %.2f l %.2f 6.8 l h f 0 0.2 %.2f RG 0.1 w 0.5 6.5 m 6.5 0.5 l S",
+                 i / 40.0, 1 - i / 40.0, 0.5 + 0.1 * (i % 7), 1.0 + 0.1 * (i % 5), i / 40.0);
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 7 7]", body));
+        xobjs += " /F" + std::to_string(i) + " " + std::to_string(5 + i) + " 0 R";
+    }
+    for (int k = 0; k < 80; ++k) {  // each form twice: cells k and k + 40 of a grid 10 across, 8 down
+        char place[96];
+        snprintf(place, sizeof place, "q 1 0 0 1 %d %.1f cm /F%d Do Q ", 10 * (k % 10) + 1, 12.5 * (k / 10) + 1, k % 40);
+        content += place;
+    }
+    const std::string page = onePage(content, "/XObject <<" + xobjs + " >>", "", objs);
+    RenderSetup one;
+    one.width = 600;
+    one.threads = 1;
+    const Rendered a = render(page, one);
+    CHECK(a.ok);
+    for (int threads : {1, 4})
+        for (int bandH : {0, 16, 64}) {
+            RenderSetup rs = one;
+            rs.threads = threads;
+            rs.bandH = bandH;
+            CHECK_MSG(render(page, rs).px == a.px, "threads " + std::to_string(threads) + " band " + std::to_string(bandH));
+        }
+}
+
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {
     // A form of 100 abutting white and black strips 0.01 wide, each its own command (finer than the pixels of a
     // small form's tile, too), placed 50 x 32 times by a second form, inside a group composited with Difference:

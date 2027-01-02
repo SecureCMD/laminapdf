@@ -563,6 +563,11 @@ struct PtTex {  // a group evaluated point by point at the centre of each texel,
         for (size_t i = 0; i < nblk; ++i) delete[] blk[i].load();
     }
 };
+// The small forms a page draws through a tile (Band::tinyInstance), settled before its bands: per form and scale
+// (eighths of an octave), the key of its tile.
+struct InstancePlan {
+    std::unordered_set<uint64_t> tiles;
+};
 struct PtShare {
     std::mutex mu;  // guards the maps; entries never move
     std::map<std::pair<uint32_t, int>, PointLeaf> leaf;
@@ -5494,7 +5499,7 @@ private:
     std::unordered_map<uint32_t, bool> instSeveral_;
     std::vector<uint32_t> instRefs_;                 // Instance commands naming each DL, counted on first need
     size_t instTileBytes_ = 0;
-    static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per thread
+    static constexpr size_t kMaxInstanceTileBytes = size_t(8) << 20;  // per page (planInstanceTiles), so per thread
 
     // A soft mask is among the clips in effect, in this layer.
     bool softMasked() const {
@@ -5554,31 +5559,25 @@ private:
         return mode;
     }
 
-    bool tinyInstance(uint32_t dl, const Mat& M2, const GroupInfo* gi) {
-        Band& owner = cacheOwner();
-        const double scale = M2.scale() / vpx_;  // device px per form unit
+    // The key of the tile of form 'dl' placed by M2 in a band of 'vpx' px per device px: the form and its scale,
+    // in eighths of an octave. False: no scale.
+    static bool instanceKey(uint32_t dl, const Mat& M2, double vpx, int& bin, uint64_t& key) {
+        const double scale = M2.scale() / vpx;  // device px per form unit
         if (!(scale > 0) || !std::isfinite(scale)) return false;
-        const int bin = int(std::lround(std::log2(scale) * 8));
-        const uint64_t key = uint64_t(dl) << 32 | uint32_t(bin);
-        auto it = owner.instTiles_.find(key);
-        if (it == owner.instTiles_.end()) {
-            if (owner.instTileBytes_ >= kMaxInstanceTileBytes || !reused(dl)) return false;
-            InstanceTile t;
-            if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
-            it = owner.instTiles_.emplace(key, std::move(t)).first;
-        }
-        InstanceTile& t = it->second;  // nodes stay put while drawing the tile adds entries
-        const float* b = t.box;
-        if (!(b[2] > b[0] && b[3] > b[1])) return false;
+        bin = int(std::lround(std::log2(scale) * 8));
+        key = uint64_t(dl) << 32 | uint32_t(bin);
+        return true;
+    }
+    // Whether a copy of form 'dl' (content box 'b', not empty) placed by M2, in a band of 'vpx' px per device px,
+    // is drawn through its tile, as far as the form and the copy tell; q: the copy's box there. What is in force
+    // around it (a knockout group) is for tinyInstance to see.
+    bool instanceFits(uint32_t dl, const float* b, const Mat& M2, const GroupInfo* gi, double vpx, float* q) {
         const Pt p0 = xf(M2, b[0], b[1]), p1 = xf(M2, b[2], b[1]), p2 = xf(M2, b[2], b[3]), p3 = xf(M2, b[0], b[3]);
-        const float qx0 = std::min({p0.x, p1.x, p2.x, p3.x}), qx1 = std::max({p0.x, p1.x, p2.x, p3.x});
-        const float qy0 = std::min({p0.y, p1.y, p2.y, p3.y}), qy1 = std::max({p0.y, p1.y, p2.y, p3.y});
-        const float extent = std::max(qx1 - qx0, qy1 - qy0);
-        if (!(extent < kInstanceTileBelow * vpx_)) return false;
-        // Inside a knockout group each element replaces what earlier ones drew, and a group in it composites
-        // with the knockout group's initial backdrop (groupLayer); a tile composited here would do neither.
-        if (knocking()) return false;
-        if (!(extent < kInstanceTextureBelow * vpx_)) {
+        q[0] = std::min({p0.x, p1.x, p2.x, p3.x}), q[2] = std::max({p0.x, p1.x, p2.x, p3.x});
+        q[1] = std::min({p0.y, p1.y, p2.y, p3.y}), q[3] = std::max({p0.y, p1.y, p2.y, p3.y});
+        const float extent = std::max(q[2] - q[0], q[3] - q[1]);
+        if (!(extent < kInstanceTileBelow * vpx)) return false;
+        if (!(extent < kInstanceTextureBelow * vpx)) {
             // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
             if (!paintsSeveral(dl)) return false;
             // A tile is drawn over transparency: right for an isolated group, and for content that paints
@@ -5587,8 +5586,97 @@ private:
             if (gi && gi->knockout) return false;
             if (!(gi && gi->isolated) && instanceBlend(dl, nullptr) != kBlendNormal) return false;
         }
+        return instanceBlend(dl, gi) >= 0;
+    }
+    // What a tile of side n takes, with its reductions (tinyInstance).
+    static size_t instanceTileBytes(int n) {
+        size_t bytes = size_t(n) * n * 6;
+        for (int m = n; m >= 4 && m % 2 == 0; m /= 2) bytes += size_t(m / 2) * (m / 2) * 4;
+        return bytes;
+    }
+
+    // The page's plan of tiles, before the bands: the copies of small forms met in the page's order, through
+    // forms and into the tiles they are drawn from, as the bands would meet them, each form and scale once, until
+    // their tiles take kMaxInstanceTileBytes. The forms past that are drawn directly. Which are is the page's,
+    // whatever threads and band heights draw it, and no thread keeps more tiles than that. What the walk does not
+    // follow (clips, knockout groups, groups drawn point by point) only makes it count tiles that are then not
+    // made: it stays within the budget.
+    void planInstanceTiles(const Mat& M, InstancePlan& plan) {
+        if (pd_.dls.empty()) return;
+        std::unordered_set<uint64_t> met, direct;  // forms and scales met; copies walked into, drawn directly
+        size_t bytes = 0;
+        int visits = 0;
+        std::function<void(uint32_t, const Mat&, double, int)> walk = [&](uint32_t dl, const Mat& Mx, double f, int depth) {
+            const DL& d = pd_.dls[dl];
+            for (const Cmd& c : d.cmds) {
+                if (c.op != Op::Instance || c.b >= pd_.dls.size() || pd_.hidden(c, opt_.ocgHidden)) continue;
+                if (depth > kListDepth || ++visits > kPlanVisits) return;
+                const Mat M2 = d.mats[c.a].mul(Mx);
+                int bin = 0;
+                uint64_t key = 0;
+                if (!instanceKey(c.b, M2, f, bin, key)) continue;
+                float box[4], cq[4];
+                Mat inv;
+                if (reused(c.b) && contentBox(c.b, box) && box[2] > box[0] && box[3] > box[1] &&
+                    instanceFits(c.b, box, M2, groupOf(c), f, cq) && invert(M2, inv)) {
+                    if (plan.tiles.count(key)) continue;
+                    if (met.insert(key).second && bytes < kMaxInstanceTileBytes) {
+                        // its tile, drawn as drawInstanceTile draws it
+                        const double scale = std::exp2(bin / 8.0);
+                        const double bw = box[2] - box[0], bh = box[3] - box[1];
+                        const int N = instanceTileSide(std::max(bw, bh) * scale);
+                        const double k = N / std::max(bw, bh);
+                        const Mat T{k, 0, 0, k, -box[0] * k + (N - bw * k) / 2, -box[1] * k + (N - bh * k) / 2};
+                        plan.tiles.insert(key);
+                        bytes += instanceTileBytes(N);
+                        walk(c.b, T, double(float(k / scale)), depth + 1);
+                        continue;
+                    }
+                }
+                // A copy drawn directly is walked once per placement that differs in more than its offset: copies of
+                // one form and scale bin placed a little larger or turned hold their own copies at other bins.
+                if (direct.insert(placementKey(c.b, M2, f)).second) walk(c.b, M2, f, depth + 1);
+            }
+        };
+        walk(0, M, 1, 0);
+    }
+    static constexpr int kPlanVisits = 1 << 20;  // forms looked at by planInstanceTiles at most
+    // A form placed by M in a band of f px per device px, but for where: what decides the copies it holds.
+    static uint64_t placementKey(uint32_t dl, const Mat& M, double f) {
+        uint64_t h = 1469598103934665603ull ^ dl;
+        for (double v : {double(M.a), double(M.b), double(M.c), double(M.d), f}) {
+            uint64_t bits;
+            std::memcpy(&bits, &v, sizeof bits);
+            h = (h ^ bits) * 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+
+    bool tinyInstance(uint32_t dl, const Mat& M2, const GroupInfo* gi) {
+        Band& owner = cacheOwner();
+        int bin = 0;
+        uint64_t key = 0;
+        if (!instanceKey(dl, M2, vpx_, bin, key)) return false;
+        auto it = owner.instTiles_.find(key);
+        if (it == owner.instTiles_.end()) {
+            // the page's plan; with none, the tiles this thread has room for
+            if (owner.instPlan_ ? !owner.instPlan_->tiles.count(key) : owner.instTileBytes_ >= kMaxInstanceTileBytes) return false;
+            if (!reused(dl)) return false;
+            InstanceTile t;
+            if (!contentBox(dl, t.box)) t.box[0] = t.box[2] = 0;
+            it = owner.instTiles_.emplace(key, std::move(t)).first;
+        }
+        InstanceTile& t = it->second;  // nodes stay put while drawing the tile adds entries
+        const float* b = t.box;
+        if (!(b[2] > b[0] && b[3] > b[1])) return false;
+        float cq[4];  // the copy's box
+        if (!instanceFits(dl, b, M2, gi, vpx_, cq)) return false;
+        const float qx0 = cq[0], qy0 = cq[1], qx1 = cq[2], qy1 = cq[3];
+        // Inside a knockout group each element replaces what earlier ones drew, and a group in it composites
+        // with the knockout group's initial backdrop (groupLayer); a tile composited here would do neither.
+        if (knocking()) return false;
         const int blend = instanceBlend(dl, gi);
-        if (blend < 0) return false;
         Mat inv;
         if (!invert(M2, inv)) return true;  // degenerate: nothing to see
         if (!t.valid) {
@@ -8801,6 +8889,8 @@ public:
 #include "raster/fast_stroke_lattice.inc"
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
+    const InstancePlan* instPlan_ = nullptr;  // set by rasterize: the page's tiles of small forms (tinyInstance)
+    void planTiles(const Mat& M, InstancePlan& plan) { planInstanceTiles(M, plan); }  // rasterize, before the bands
     double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
     int pageH_ = INT_MAX;           // rows of the page (tiles: of the tile), for the blocks of decisions
     // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the
@@ -9395,11 +9485,13 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     ThinDenShare thinDen;
     if (opt.thinFull && opt.thinDensity) buildThinDensity(pd, opt.recolor ? opt.recolor->paints : pd.paints, vp.m, vp.w, vp.h, opt, T, thinDen);
     PtShare ptShare;
+    InstancePlan instPlan;
     {
         Band pre(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         pre.pageH_ = vp.h;
         pre.ptShare_ = &ptShare;
         ptShare.limit = pre.pagePointLimit(vp.m);
+        pre.planTiles(vp.m, instPlan);
     }
     // Fast path for chains of nested star-shaped clips: settled once for the page, copied by each band.
     fastpath::ClipRings rings;
@@ -9420,6 +9512,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.strokeLatShare_ = &strokeLatShare;
         band.thinDen_ = &thinDen;
         band.ptShare_ = &ptShare;
+        band.instPlan_ = &instPlan;
         band.stackTop_ = stackHere();
         band.pageH_ = vp.h;
         band.planes_ = planes.empty() ? nullptr : &planes;

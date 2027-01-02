@@ -560,8 +560,7 @@ public enum StrictSpec : uint
     /// masks nest past 64 levels.</summary>
     DeepNesting = 8,
     /// <summary>Groups with a nonlinear blend mode over detail finer than a pixel are blended point by point rather
-    /// than from each pixel's mean colour: closer to the infinitely fine result, slower. Now the default: the bit applies
-    /// it even under <see cref="CompatSpec.PointBlendMean"/>.</summary>
+    /// than from each pixel's mean colour: closer to the infinitely fine result, slower.</summary>
     PointBlend = 16,
     /// <summary>All of them.</summary>
     All = 31,
@@ -577,11 +576,8 @@ public enum CompatSpec : uint
     /// <summary>DefaultGray, DefaultRGB and DefaultCMYK are ignored and the device colour spaces used as they are, unless
     /// <see cref="StrictSpec.DefaultColorSpaces"/> is set.</summary>
     IgnoreDefaultColorSpaces = 1,
-    /// <summary>Groups with a blend mode that is not linear are blended from each pixel's mean colour rather than point by
-    /// point, faster, unless <see cref="StrictSpec.PointBlend"/> is set.</summary>
-    PointBlendMean = 2,
     /// <summary>All of them.</summary>
-    All = 3,
+    All = 1,
 }
 
 /// <summary>Changes to how a page looks (<see cref="RenderOptions.Look"/>).</summary>

@@ -164,9 +164,8 @@ enum {
     LP_STRICT_POINT_BLEND = 16,        /* groups with a blend mode that is not linear (Darken, Difference, the non- */
                                        /* separable modes...) over detail finer than a pixel are blended point by   */
                                        /* point, at up to 32 x 32 points per pixel, rather than from each pixel's   */
-                                       /* mean colour: closer to the infinitely fine result, slower. Now the        */
-                                       /* default: the bit applies it even under LP_COMPAT_POINT_BLEND_MEAN. Read  */
-                                       /* at render time                                                             */
+                                       /* mean colour: closer to the infinitely fine result, slower. Read at render */
+                                       /* time                                                                       */
     LP_STRICT_ALL = 31
 };
 
@@ -175,9 +174,7 @@ enum {
 enum {
     LP_COMPAT_IGNORE_DEFAULT_COLORSPACES = 1, /* /DefaultGray, /DefaultRGB and /DefaultCMYK are not applied: device */
                                               /* colours stay device colours (unless LP_STRICT_DEFAULT_COLORSPACES) */
-    LP_COMPAT_POINT_BLEND_MEAN = 2,           /* groups with a blend mode that is not linear are blended from each  */
-                                              /* pixel's mean colour, faster (unless LP_STRICT_POINT_BLEND)         */
-    LP_COMPAT_ALL = 3
+    LP_COMPAT_ALL = 1
 };
 
 typedef struct lp_open_options {

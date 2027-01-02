@@ -2447,7 +2447,7 @@ lp_status lpPageRender(const lp_page* page, const lp_render_params* p, lp_bitmap
     ro.thinDensity = p->thin_lines == LP_THIN_LINES_BALANCED;
     ro.hairline = hairline;
     ro.strictJpx = p->jpx_decode == LP_JPX_DECODE_STRICT;
-    ro.pointGroups = (page->strict & LP_STRICT_POINT_BLEND) != 0 || !(page->compat & LP_COMPAT_POINT_BLEND_MEAN);
+    ro.pointGroups = (page->strict & LP_STRICT_POINT_BLEND) != 0;
     ro.pointBytes = d->pointBytes.load();
     ro.pointWork = d->pointWork.load();
     ro.glyphCache = &d->ctx->glyphs;

@@ -330,7 +330,7 @@ TEST_CASE("render: a form drawn again just as before is drawn once, not under a 
     CHECK((B(nested.at(50, 50)) > 100 && R(nested.at(50, 50)) < 60));
     // One form drawn twice comes out as drawn once; under a soft mask that lets half through, twice is darker
     // and both are kept.
-    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>",
                                        "0 0 0.6 rg 10.3 20.7 m 90.2 30.1 l 50.5 90.9 l h f");
     const std::string mask = streamObj(
         "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>", "0.5 g 0 0 100 100 re f");
@@ -1331,6 +1331,83 @@ TEST_CASE("render: a fill of pieces one over another covers their union, however
     for (int y = 12; y < 90; ++y)
         for (int x = 8; x < 88; ++x) light += R(full.at(x, y)) != 0;
     CHECK_EQ(light, 0);
+}
+
+TEST_CASE("render: a form without a group ends or replaces the soft mask it is placed under") {
+    // /M masks to a half, /Q to a quarter, /N is /None. Each form paints the lower half of the page black under a
+    // state of its own; the page then paints the upper half, under /M again.
+    const std::string gray = "/Group << /S /Transparency /CS /DeviceGray >>";
+    const std::string states = "/ExtGState << /M << /SMask << /S /Luminosity /G 6 0 R >> >> /Q << /SMask << /S /Luminosity /G 7 0 R >> >> "
+                               "/N << /SMask /None >> >>";
+    const auto form = [](const std::string& more, const std::string& content) {
+        return streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] " + more, content);
+    };
+    const auto draw = [&](const std::string& page, const std::string& f, const std::string& inner, int& low, int& high, int threads = 1) {
+        RenderSetup rs;
+        rs.threads = threads;
+        const Rendered r = render(onePage(page, "/XObject << /F 5 0 R >> " + states, "",
+                                          {f, form(gray, "0.5 g 0 0 100 100 re f"), form(gray, "0.25 g 0 0 100 100 re f"), inner}), rs);
+        CHECK(r.ok);
+        low = R(r.at(50, 75));
+        high = R(r.at(50, 25));
+    };
+    const std::string box = "0 g 0 0 100 50 re f", after = " 0 g 0 50 100 50 re f", none;
+    const std::string own = "/Resources << " + states + " >>";
+    const auto about = [](int a, int b) { return std::abs(a - b) <= 2; };
+    struct Case {
+        const char* what;
+        std::string page, form, inner;
+        int low;
+    };
+    const Case cases[] = {
+        {"ended", "/M gs /F Do" + after, form(own, "/N gs " + box), none, 0},
+        {"ended inside q and Q only", "/M gs /F Do" + after, form(own, "q /N gs Q " + box), none, 128},
+        {"replaced, not added to", "/M gs /F Do" + after, form(own, "/Q gs " + box), none, 191},
+        {"kept", "/M gs /F Do" + after, form(own, box), none, 128},
+        {"ended under clips of the page and of the form", "/M gs q 0 0 100 50 re W n /F Do Q" + after,
+         form(own, "10 0 80 50 re W n /N gs " + box), none, 0},
+        {"ended in a form within the form", "/M gs /F Do" + after, form("/Resources << /XObject << /G 8 0 R >> >>", "/G Do"),
+         form(own, "/N gs " + box), 0},
+        {"a group is masked whole", "/M gs /F Do" + after, form(own + " /Group << /S /Transparency >>", "/N gs " + box), none, 128},
+        {"placed twice", "/M gs /F Do /F Do" + after, form(own, "/N gs " + box), none, 0},
+    };
+    for (const Case& k : cases)
+        for (int threads : {1, 4}) {
+            int low = -1, high = -1;
+            draw(k.page, k.form, k.inner.empty() ? form("", "") : k.inner, low, high, threads);
+            CHECK_MSG(about(low, k.low), std::string(k.what) + ": " + std::to_string(low));
+            CHECK_MSG(about(high, 128), std::string(k.what) + ", after it: " + std::to_string(high));
+        }
+}
+
+TEST_CASE("render: forms under a soft mask that multiply end") {
+    // Twelve forms, each placing the next ten times, the last ending the mask: drawn in place they would be 10^12.
+    std::vector<std::string> objs = {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >>",
+                                               "0.5 g 0 0 100 100 re f")};
+    for (int i = 0; i < 12; ++i) {
+        std::string c;
+        for (int k = 0; k < 10; ++k) c += "q 0.999 0 0 1 0 0 cm /F Do Q ";
+        objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /F " + std::to_string(7 + i) + " 0 R >> >>", c));
+    }
+    objs.push_back(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /N << /SMask /None >> >> >>",
+                             "/N gs 0 g 0 0 1 1 re f"));
+    std::string err;
+    const auto doc = Document::open(std::make_unique<OwnedBytes>(
+        onePage("/M gs /F Do", "/XObject << /F 6 0 R >> /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >>", "", objs)), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    FontStore fonts(LEYENDA_TEST_FONT_DIR);
+    ColorStore color(*doc);
+    ImageStore images;
+    images.color = &color;
+    InterpOptions io;
+    io.fonts = &fonts;
+    io.images = &images;
+    io.color = &color;
+    PageDL pd;
+    interpretPage(*doc, doc->page(0), pd, io);
+    CHECK(pd.st.ops > 200'000);  // drawn in place up to the limit
+    CHECK(pd.st.ops < 1'000'000);
 }
 
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {

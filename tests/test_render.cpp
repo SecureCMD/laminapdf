@@ -2705,6 +2705,32 @@ TEST_CASE("render: only the two low bits of a mesh's edge flag count") {
     }
 }
 
+TEST_CASE("render: meshes in Lab are interpolated in Lab") {
+    // From a* = 90 on the left to -90 on the right: each column as a flat fill of its own Lab colour, which RGB
+    // interpolation between the two sides misses by far.
+    const std::string lab = "[/Lab << /WhitePoint [.9505 1 1.089] /Range [-100 100 -100 100] >>]";
+    const std::string dict = " /ColorSpace " + lab + " /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 100 0 100 0 100 -90 90 -100 100]";
+    auto v = [](int x, int y, int a) { return std::string{char(x), char(y), char(184), char(a), char(128)}; };
+    const std::string f(1, '\0'), w = v(0, 0, 255), x = v(255, 0, 0), y = v(0, 255, 255), z = v(255, 255, 0);
+    std::string patch = f;
+    for (int p : {0, 0, 0, 85, 0, 170, 0, 255, 85, 255, 170, 255, 255, 255, 255, 170, 255, 85, 255, 0, 170, 0, 85, 0}) patch += char(p);
+    for (int a : {255, 255, 0, 0}) patch += std::string{char(184), char(a), char(128)};
+    const std::string meshes[] = {streamObj("/ShadingType 4 /BitsPerFlag 8" + dict, f + w + f + x + f + z + f + w + f + z + f + y),
+                                  streamObj("/ShadingType 5 /VerticesPerRow 2" + dict, w + x + y + z),
+                                  streamObj("/ShadingType 6 /BitsPerFlag 8" + dict, patch)};
+    for (const std::string& m : meshes) {
+        const Rendered r = render(onePage("/S sh", "/Shading << /S 5 0 R >>", "", {m}));
+        CHECK(r.ok && r.pd.dropped == 0);
+        for (const int px : {3, 20, 50, 77, 96}) {
+            const double a = 90 - 180 * (px + 0.5) / 100;
+            const Rendered flat = render(onePage("/L cs " + std::to_string(18400.0 / 255) + " " + std::to_string(a) + " " +
+                                                 std::to_string(-100 + 200 * 128.0 / 255) + " sc 0 0 100 100 re f", "/ColorSpace << /L " + lab + " >>"));
+            const uint32_t c = flat.at(50, 50);
+            for (const int py : {10, 50, 90}) CHECK(near(r.at(px, py), int(c & 255), int(c >> 8 & 255), int(c >> 16 & 255), 4));
+        }
+    }
+}
+
 TEST_CASE("render: lattice mesh (type 5) at every level of detail") {
     // A G x G lattice over the page, left half red, right half blue. At 100 px the raster uses a coarse level;
     // the page must still be covered with no gaps, and the colours stay where they are.

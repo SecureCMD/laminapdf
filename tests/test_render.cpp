@@ -26,6 +26,7 @@
 #include "check.h"
 #include "fastpath/fast_reduce.h"
 #include "color/color.h"
+#include "cpu/thread_limit.h"
 #include "content/interpreter.h"
 #include "displaylist/display_list.h"
 #include "fastpath/fast_paths.h"
@@ -6196,9 +6197,12 @@ Rendered drawJpeg(const std::string& jpeg, const std::string& dict) {
 
 TEST_CASE("render: a large JPEG with restart markers draws as its whole decode") {
     // Large enough to be decoded in pieces; textured, so that every piece and seam matters. Each case is drawn at
-    // one image pixel per device pixel, against the same samples decoded at once and given uncompressed.
+    // one image pixel per device pixel, against the same samples decoded at once and given uncompressed, and at
+    // half that (a scaled decode), where one thread, which decodes the image whole, and several, which cut it
+    // into pieces taken in turn, must agree.
     struct Case { int nc, h, samp, restartRows; };
-    for (const Case& c : {Case{3, 1536, 2, 1}, Case{3, 1531, 1, 1}, Case{1, 1536, 1, 2}, Case{3, 1530, 2, 3}}) {
+    for (const Case& c : {Case{3, 1536, 2, 1}, Case{3, 1531, 1, 1}, Case{1, 1536, 1, 2}, Case{3, 1530, 2, 3},
+                          Case{4, 1536, 1, 1}}) {
         const int w = 1536, h = c.h;
         jpeg_compress_struct ci;
         jpeg_error_mgr je;
@@ -6210,7 +6214,7 @@ TEST_CASE("render: a large JPEG with restart markers draws as its whole decode")
         ci.image_width = JDIMENSION(w);
         ci.image_height = JDIMENSION(h);
         ci.input_components = c.nc;
-        ci.in_color_space = c.nc == 3 ? JCS_RGB : JCS_GRAYSCALE;
+        ci.in_color_space = c.nc == 4 ? JCS_CMYK : c.nc == 3 ? JCS_RGB : JCS_GRAYSCALE;
         jpeg_set_defaults(&ci);
         jpeg_set_quality(&ci, 85, TRUE);
         if (c.nc == 3) ci.comp_info[0].h_samp_factor = ci.comp_info[0].v_samp_factor = c.samp;
@@ -6234,24 +6238,60 @@ TEST_CASE("render: a large JPEG with restart markers draws as its whole decode")
         std::string samples(size_t(w) * size_t(h) * size_t(c.nc), '\0');
         const bool decoded = tj && tj3Decompress8(tj, reinterpret_cast<const uint8_t*>(jpeg.data()), jpeg.size(),
                                                   reinterpret_cast<uint8_t*>(samples.data()), 0,
-                                                  c.nc == 3 ? TJPF_RGB : TJPF_GRAY) == 0;
+                                                  c.nc == 4 ? TJPF_CMYK : c.nc == 3 ? TJPF_RGB : TJPF_GRAY) == 0;
         if (tj) tj3Destroy(tj);
         CHECK(decoded);
         if (!decoded) continue;
         const std::string dict = "/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " +
-                                 std::to_string(h) + " /ColorSpace " + (c.nc == 3 ? "/DeviceRGB" : "/DeviceGray") +
-                                 " /BitsPerComponent 8";
-        auto draw = [&](const std::string& image) {
+                                 std::to_string(h) + " /ColorSpace " +
+                                 (c.nc == 4 ? "/DeviceCMYK" : c.nc == 3 ? "/DeviceRGB" : "/DeviceGray") + " /BitsPerComponent 8";
+        auto draw = [&](const std::string& image, int width, int threads) {
+            const leyenda::ThreadLimit limit(threads);  // the decode's threads as well as the bands'
             RenderSetup rs;
-            rs.width = w;
-            rs.threads = 4;
+            rs.width = width;
+            rs.threads = threads;
             return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "", {image}), rs);
         };
-        Rendered a = draw(streamObj(dict + " /Filter /DCTDecode", jpeg)), b = draw(streamObj(dict, samples));
-        CHECK(a.ok && b.ok);
-        CHECK(a.w == w);
-        CHECK(a.px == b.px);
+        const std::string dct = streamObj(dict + " /Filter /DCTDecode", jpeg);
+        const Rendered b = draw(streamObj(dict, samples), w, 4);
+        CHECK(b.ok);
+        for (int threads : {1, 3, 8}) {
+            const Rendered a = draw(dct, w, threads);
+            CHECK(a.ok);
+            CHECK(a.w == w);
+            CHECK(a.px == b.px);
+        }
+        const Rendered half = draw(dct, w / 2, 1);
+        CHECK(half.ok);
+        for (int threads : {3, 8}) CHECK(draw(dct, w / 2, threads).px == half.px);
     }
+}
+
+TEST_CASE("render: a colour image under a finer soft mask scales up the same on any number of threads") {
+    // The colour scaled up to the mask's grid is worked out in bands of rows when large: one thread, which does it
+    // at once, and several must give the same pixels. Textured, so that every row and seam matters.
+    const int cw = 256, mw = 1024;
+    std::string colour(size_t(cw) * cw * 3, '\0'), mask(size_t(mw) * mw, '\0');
+    for (int y = 0; y < cw; ++y)
+        for (int x = 0; x < cw; ++x)
+            for (int k = 0; k < 3; ++k) colour[size_t((y * cw + x) * 3 + k)] = char((x * (k + 3) + y * (5 - k) + ((x * y) >> (4 + k))) & 0xff);
+    for (int y = 0; y < mw; ++y)
+        for (int x = 0; x < mw; ++x) mask[size_t(y * mw + x)] = char(((x ^ y) * 7 + (x * y >> 9)) & 0xff);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8 /SMask 6 0 R", colour);
+    const std::string sm = streamObj("/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray "
+                                     "/BitsPerComponent 8", mask);
+    auto draw = [&](int threads) {
+        const leyenda::ThreadLimit limit(threads);
+        RenderSetup rs;
+        rs.width = mw;
+        rs.threads = threads;
+        return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "", {img, sm}), rs);
+    };
+    const Rendered one = draw(1), eight = draw(8);
+    CHECK(one.ok && eight.ok);
+    CHECK(one.w == mw);
+    CHECK(one.px == eight.px);
 }
 
 TEST_CASE("render: JPEG images whose frame height is unknown or larger than the image's") {

@@ -1232,6 +1232,85 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     }
 }
 
+TEST_CASE("render: groups blended point by point draw the same page every time, however little of them fits") {
+    // Forms of thin strips, two textures each with sample masks: 24 bytes a texel, 1.5 MB at the least side (256).
+    std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w";
+    for (int i = 0; i < 160; ++i) {
+        char seg[64];
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.375 + 0.5 * i, 10.375 + 0.5 * i);
+        white += seg;
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.125 + 0.5 * i, 10.125 + 0.5 * i);
+        black += seg;
+    }
+    const std::string strips = white + " S " + black + " S";
+    auto place = [](double s, double x, double y, const std::string& name) {
+        char b[96];
+        snprintf(b, sizeof b, "q %.3f 0 0 %.3f %.2f %.2f cm /%s Do Q ", s, s, x, y, name.c_str());
+        return std::string(b);
+    };
+    const std::string leaf = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
+    const std::string group = leaf + " /Group << /S /Transparency /I true >>";
+    const std::string blend = "/ExtGState << /D << /BM /Difference >> >>";
+    auto sameEveryTime = [&](const std::string& page, size_t budget, const char* what) {
+        RenderSetup rs;
+        rs.width = 300;
+        rs.pointBytes = budget;
+        rs.threads = 1;
+        const Rendered a = render(page, rs);
+        for (int threads : {1, 3, 8})
+            for (int bandH : {0, 16})
+                for (int rep = 0; rep < (kSlowBuild ? 1 : 4); ++rep) {
+                    rs.threads = threads;
+                    rs.bandH = bandH;
+                    CHECK_MSG(render(page, rs).px == a.px, std::string(what) + ", threads " + std::to_string(threads) + " band " + std::to_string(bandH));
+                }
+        return a;
+    };
+    auto mean = [](const Rendered& r, int x0, int y0, int side) {
+        double sum = 0;
+        for (int y = y0; y < y0 + side; ++y)
+            for (int x = x0; x < x0 + side; ++x) sum += R(r.at(x, y));
+        return sum / (side * side);
+    };
+    {
+        // One large form and, after it, six small ones at the least side already. Halved once, the large one takes
+        // 24 MB and the small ones go over 26 MB; halved again there is room for all.
+        std::string in = place(0.9, 5, 5, "A"), res = "/A 6 0 R";
+        std::vector<std::string> objs{"", streamObj(leaf, strips)};
+        for (int i = 0; i < 6; ++i) {
+            const std::string name = "S" + std::to_string(i);
+            in += place(0.06, 10 + 14 * i, i % 2 ? 1 : 93, name);
+            res += " /" + name + " " + std::to_string(7 + i) + " 0 R";
+            objs.push_back(streamObj(leaf, strips));
+        }
+        objs[0] = streamObj(group + " /Resources << /XObject << " + res + " >> >>", in);
+        const std::string page = onePage("0.5 g 0 0 100 100 re f /D gs /G Do", "/XObject << /G 5 0 R >> " + blend, "", objs);
+        const Rendered a = sameEveryTime(page, size_t(26) << 20, "second halving");
+        CHECK_MSG(std::fabs(mean(a, 100, 100, 100) - 128) < 12, std::to_string(mean(a, 100, 100, 100)));
+    }
+    {
+        // Four groups of their own, each with its form, where two forms fit at the least side: the two smaller groups
+        // are blended point by point (grey), the two larger as groups without it (darker), on every thread.
+        std::string content = "0.5 g 0 0 100 100 re f /D gs ", res;
+        std::vector<std::string> objs;
+        const double at[4][3] = {{0.50, 0, 50}, {0.44, 52, 50}, {0.36, 2, 5}, {0.30, 55, 5}};
+        for (int i = 0; i < 4; ++i) {
+            const std::string name = "G" + std::to_string(i);
+            content += place(at[i][0], at[i][1], at[i][2], name);
+            res += "/" + name + " " + std::to_string(5 + 2 * i) + " 0 R ";
+            objs.push_back(streamObj(group + " /Resources << /XObject << /A " + std::to_string(6 + 2 * i) + " 0 R >> >>", "/A Do"));
+            objs.push_back(streamObj(leaf, strips));
+        }
+        const Rendered a = sameEveryTime(onePage(content, "/XObject << " + res + ">> " + blend, "", objs), (size_t(3) << 20) + 4096, "none fit");
+        double m[4];
+        for (int i = 0; i < 4; ++i)  // the middle of each
+            m[i] = mean(a, int(3 * (at[i][1] + 50 * at[i][0])) - 15, int(3 * (100 - at[i][2] - 50 * at[i][0])) - 15, 30);
+        const std::string all = std::to_string(m[0]) + " " + std::to_string(m[1]) + " " + std::to_string(m[2]) + " " + std::to_string(m[3]);
+        CHECK_MSG(m[0] < 100 && m[1] < 100, all);
+        CHECK_MSG(std::fabs(m[2] - 128) < 14 && std::fabs(m[3] - 128) < 14, all);
+    }
+}
+
 TEST_CASE("render: small forms held by copies of a larger one placed a little larger all get their tiles") {
     // A form of 60 small copies of a three-square form, too large for a tile itself, placed twice: at scale 1, and 3 % larger. The
     // two placements fall in one scale bin, but the small copies in them in two: each gets its tile, drawn once,

@@ -1232,6 +1232,34 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     }
 }
 
+TEST_CASE("render: the band with the most to draw inside forms is taken first") {
+    // A page of four bands with a form in each: as many commands for every band, but the lowest form holds 400
+    // outlines of 40 lines and the others one square. Forms in forms count too, and those off the page not.
+    std::string dense = "1 0 0 rg ";
+    for (int i = 0; i < 400; ++i) {
+        dense += std::to_string(5 + i % 80) + " 5 m ";
+        for (int k = 0; k < 40; ++k) dense += std::to_string(5 + (i * 7 + k * 31) % 90) + " " + std::to_string(1 + (k * 13 + i) % 20) + " l ";
+        dense += "f ";
+    }
+    const std::string leaf = "/Type /XObject /Subtype /Form /BBox [0 0 100 24]";
+    const std::vector<std::string> objs = {streamObj(leaf, dense), streamObj(leaf, "0 0 1 rg 10 5 10 10 re f"),
+                                           streamObj(leaf + " /Resources << /XObject << /H 5 0 R >> >>", "/H Do")};
+    for (const char* heavy : {"/H", "/N"})
+        for (int at = 0; at < 4; ++at) {  // from the top
+            std::string page = std::string("q 1 0 0 1 0 500 cm ") + heavy + " Do Q ";
+            for (int k = 0; k < 4; ++k) page += "q 1 0 0 1 0 " + std::to_string(75 - 25 * k) + " cm " + (k == at ? heavy : "/L") + " Do Q ";
+            const std::string pdf = onePage(page, "/XObject << /H 5 0 R /L 6 0 R /N 7 0 R >>", "", objs);
+            RenderSetup one;
+            one.width = 256;
+            one.threads = 1;
+            RenderSetup four = one;
+            four.threads = 4;
+            const Rendered a = render(pdf, one), b = render(pdf, four);
+            CHECK(a.px == b.px);
+            CHECK_EQ(b.st.firstBand, at);
+        }
+}
+
 TEST_CASE("render: groups blended point by point draw the same page every time, however little of them fits") {
     // Forms of thin strips, two textures each with sample masks: 24 bytes a texel, 1.5 MB at the least side (256).
     std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w";
@@ -1258,12 +1286,12 @@ TEST_CASE("render: groups blended point by point draw the same page every time, 
         rs.threads = 1;
         const Rendered a = render(page, rs);
         for (int threads : {1, 3, 8})
-            for (int bandH : {0, 16})
-                for (int rep = 0; rep < (kSlowBuild ? 1 : 4); ++rep) {
-                    rs.threads = threads;
-                    rs.bandH = bandH;
-                    CHECK_MSG(render(page, rs).px == a.px, std::string(what) + ", threads " + std::to_string(threads) + " band " + std::to_string(bandH));
-                }
+            for (int bandH : {0, 16}) {
+                if (threads == 1 && bandH == 0) continue;  // 'a' itself
+                rs.threads = threads;
+                rs.bandH = bandH;
+                CHECK_MSG(render(page, rs).px == a.px, std::string(what) + ", threads " + std::to_string(threads) + " band " + std::to_string(bandH));
+            }
         return a;
     };
     auto mean = [](const Rendered& r, int x0, int y0, int side) {

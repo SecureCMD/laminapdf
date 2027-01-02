@@ -3,6 +3,7 @@
 // Content stream interpreter producing a display list (see interpreter.h).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
 #include <chrono>
 #include <climits>
@@ -14,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -425,11 +427,19 @@ struct ClipRebuild {
     std::vector<ClipCopy> clips;  // and these
 };
 
+// The lengths of a dash array as set, in user space: never changed once made, and shared by every state that has them.
+struct DashLengths {
+    std::vector<float> len;  // normalized: even count, sum > 0
+    double period = 0;       // their sum
+    uint64_t id = 0;         // its own, never used again: tells long arrays apart without reading them
+};
+using DashRef = std::shared_ptr<const DashLengths>;
+
 struct GState {
     Mat ctm;
     Paint paint;
     float lineWidthUser = 1;
-    std::vector<float> dashUser;  // user-space dash array (normalized: even count, sum > 0) and phase
+    DashRef dashUser;  // user-space dash array (null: solid) and phase
     float dashPhaseUser = 0;
     CSInfo* fillCS = nullptr;
     CSInfo* strokeCS = nullptr;
@@ -861,8 +871,11 @@ private:
     }
     static std::string formStrokeKey(const GState& g) {
         std::string k;
-        put(k, g.paint.miter), put(k, g.paint.cap), put(k, g.paint.join), put(k, g.dashPhaseUser), put(k, g.dashUser.size());
-        put(k, g.dashUser.data(), g.dashUser.size() * sizeof(float));
+        put(k, g.paint.miter), put(k, g.paint.cap), put(k, g.paint.join), put(k, g.dashPhaseUser);
+        const size_t n = g.dashUser ? g.dashUser->len.size() : 0;
+        put(k, n);
+        if (n > kShortDash) put(k, g.dashUser->id);
+        else if (n) put(k, g.dashUser->len.data(), n * sizeof(float));
         return k;
     }
     // Separations: the plane drawn (-1: a full-colour page), its spots, and how deep in soft masks (drawn in
@@ -1002,42 +1015,84 @@ private:
     std::string sbuf_;
 
     // Dash pattern in DL units for the current CTM scale, interned (1-based; 0 = solid).
-    uint16_t dashIndex(const std::vector<float>& user, float phase, float scale) {
+    uint16_t dashIndex(const DashLengths& user, float phase, float scale) {
+        const bool longOne = user.len.size() > kShortDash;
+        const std::tuple<uint64_t, float, float> as{user.id, phase, scale};
+        if (longOne) {  // known by its id, not by its lengths
+            if (!std::isfinite(scale)) return 0;
+            if (auto it = longDashIdx_.find(as); it != longDashIdx_.end()) return it->second;
+            if (dashLengths_ + user.len.size() >= kMaxDashTotal) {
+                out_.dropped |= kDropDashCount;
+                return 0;
+            }
+        }
         std::vector<float> key;
-        key.reserve(user.size() + 1);
+        key.reserve(user.len.size() + 1);
         key.push_back(phase * scale);
-        for (float v : user) key.push_back(v * scale);
-        return internDash(std::move(key));
+        for (float v : user.len) key.push_back(v * scale);
+        const uint16_t idx = internDash(std::move(key));
+        if (longOne && idx) longDashIdx_.emplace(as, idx);
+        return idx;
     }
     // key: the phase, then the lengths, in DL units.
     uint16_t internDash(std::vector<float> key) {
         auto it = dashIdx_.find(key);
         if (it != dashIdx_.end()) return it->second;
-        if (out_.dashes.size() >= 65535) {
+        if (out_.dashes.size() >= 65535 || dashLengths_ + key.size() > kMaxDashTotal) {
             out_.dropped |= kDropDashCount;
             return 0;
         }
+        dashLengths_ += key.size();
         DashPattern dp;
         dp.phase = key[0];
         dp.len.assign(key.begin() + 1, key.end());
+        for (const float l : dp.len) dp.period += l;
         out_.dashes.push_back(std::move(dp));
         uint16_t idx = uint16_t(out_.dashes.size());
         dashIdx_.emplace(std::move(key), idx);
         return idx;
     }
     // PDF 8.4.3.6: an empty array means solid; odd counts repeat; all zero is invalid (treated as solid).
-    static void setDash(GState& g, const std::vector<float>& arr, float phase) {
-        g.dashUser.clear();
+    static DashRef dashLengths(std::vector<float> arr) {
         double sum = 0;
         for (float v : arr) {
-            if (!(v >= 0) || v > 1e9f) return;  // negative/NaN: invalid, solid
+            if (!(v >= 0) || v > 1e9f) return nullptr;  // negative/NaN: invalid, solid
             sum += v;
         }
-        if (arr.empty() || sum <= 0) return;
-        g.dashUser = arr;
-        if (arr.size() % 2) g.dashUser.insert(g.dashUser.end(), arr.begin(), arr.end());
-        g.dashPhaseUser = std::isfinite(phase) ? phase : 0;
+        if (arr.empty() || sum <= 0) return nullptr;
+        auto d = std::make_shared<DashLengths>();
+        if (const size_t n = arr.size(); n % 2) {
+            arr.resize(2 * n);
+            std::copy_n(arr.begin(), n, arr.begin() + std::ptrdiff_t(n));
+        }
+        d->len = std::move(arr);
+        for (float v : d->len) d->period += v;
+        static std::atomic<uint64_t> ids{0};
+        d->id = ++ids;
+        return d;
     }
+    static void setDash(GState& g, DashRef d, float phase) {
+        g.dashUser = std::move(d);
+        if (g.dashUser) g.dashPhaseUser = std::isfinite(phase) ? phase : 0;
+    }
+    // The lengths of an ExtGState's array, read the first time a state with it is set.
+    const DashRef& dashOf(const Array* a) {
+        auto [it, fresh] = gsDashes_.try_emplace(a);
+        if (fresh) {
+            std::vector<float> arr;
+            arr.reserve(std::min<size_t>(a->v.size(), kMaxDashLengths));
+            for (size_t i = 0; i < a->v.size() && i < kMaxDashLengths; ++i) arr.push_back(float(doc_.resolve(a->v[i]).num()));
+            it->second = dashLengths(std::move(arr));
+        }
+        return it->second;
+    }
+    std::unordered_map<const Array*, DashRef> gsDashes_;
+    // Lengths read from one dash array, and kept for all the page's patterns together: beyond them a pattern is
+    // drawn solid. Arrays over kShortDash lengths are told apart by their id.
+    static constexpr uint32_t kMaxDashLengths = 1u << 16;
+    static constexpr size_t kMaxDashTotal = size_t(1) << 24, kShortDash = 128;
+    size_t dashLengths_ = 0;
+    std::map<std::tuple<uint64_t, float, float>, uint16_t> longDashIdx_;  // id, phase, scale
 
     uint32_t paintIndex(const Paint& p) {
         // Paths in a row often share their paint; the table is large on big pages, and each look costs misses.
@@ -1117,8 +1172,7 @@ private:
                                        ? miterRatio(c.verbs.data(), c.verbs.size(), c.pts.data()) : 0.f;
             reach = std::max(0.0, double(gs.lineWidthUser)) * std::max(smax, m.scale()) * 0.5 * strokeReach(gs.paint, sharpest);
             if (!(reach >= 0)) reach = 0;
-            double period = 0;
-            for (const float v : gs.dashUser) period += v;
+            const double period = gs.dashUser ? gs.dashUser->period : 0;
             const double det = m.a * m.d - m.b * m.c;
             if (period > 0 && std::isfinite(period) && std::isfinite(1 / det))
                 dashes = {period, m.d / det, -m.b / det, -m.c / det, m.a / det};
@@ -1190,7 +1244,7 @@ private:
                 p.cap = p.join = 0;
                 p.miter = 10;
             } else {
-                if (!c.gs.dashUser.empty()) p.dash = dashIndex(c.gs.dashUser, c.gs.dashPhaseUser, float(c.gs.ctm.scale()));
+                if (c.gs.dashUser) p.dash = dashIndex(*c.gs.dashUser, c.gs.dashPhaseUser, float(c.gs.ctm.scale()));
                 p.pen = penIndex(c.gs.ctm);
             }
             if (!(flags & kFill)) p.fill = 0;
@@ -2885,7 +2939,7 @@ private:
         if (tr == 0 || tr == 2 || tr == 4 || tr == 6) fl |= kFill;
         if (tr == 1 || tr == 2 || tr == 5 || tr == 6) fl |= kStroke;
         p.width = (fl & kStroke) ? g.lineWidthUser * float(g.ctm.scale()) : 0;
-        if ((fl & kStroke) && !g.dashUser.empty()) p.dash = dashIndex(g.dashUser, g.dashPhaseUser, float(g.ctm.scale()));
+        if ((fl & kStroke) && g.dashUser) p.dash = dashIndex(*g.dashUser, g.dashPhaseUser, float(g.ctm.scale()));
         if (!(fl & kFill)) p.fill = 0;
         if (!(fl & kStroke)) p.stroke = 0;
         if (!(fl & kFill) || !g.fillPattern) p.fillShade = 0;
@@ -5480,9 +5534,9 @@ private:
             case K("d"): {
                 std::vector<float> arr;
                 if (nops_ > 0 && ops_[0].k == 4)
-                    for (uint32_t i = 0; i < ops_[0].an && i < 64; ++i)
+                    for (uint32_t i = 0; i < ops_[0].an && i < kMaxDashLengths; ++i)
                         if (arr_[ops_[0].a0 + i].k == 0) arr.push_back(float(arr_[ops_[0].a0 + i].n));
-                setDash(g, arr, float(num(1)));
+                setDash(g, dashLengths(std::move(arr)), float(num(1)));
                 break;
             }
             case K("M"): g.paint.miter = std::max(1.f, float(num(0))); break;
@@ -6083,10 +6137,7 @@ private:
                 softMask(c, v);
             } else if (k == "D" && v.t == ObjType::Arr && v.a->v.size() >= 2) {
                 Obj da = doc_.resolve(v.a->v[0]);
-                std::vector<float> arr;
-                if (da.t == ObjType::Arr)
-                    for (size_t i = 0; i < da.a->v.size() && i < 64; ++i) arr.push_back(float(doc_.resolve(da.a->v[i]).num()));
-                setDash(g, arr, float(doc_.resolve(v.a->v[1]).num()));
+                setDash(g, da.t == ObjType::Arr ? dashOf(da.a) : nullptr, float(doc_.resolve(v.a->v[1]).num()));
             }
         }
         inkAlpha(g);

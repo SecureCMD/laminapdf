@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // End-to-end rendering: synthetic pages through the interpreter, the display list and the CPU rasterizer.
+#include <chrono>
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -1506,6 +1507,27 @@ TEST_CASE("render: thin lines in tiny repeated forms keep their true coverage") 
     // The same form drawn once, large: its outline, far thinner than a pixel, stays one pixel wide and dark.
     Rendered one = render(onePage("q 0.1 0 0 0.1 0.5 0 cm /F0 Do Q", "/XObject << /F0 5 0 R >>", "", {form}));
     CHECK(R(one.at(10, 50)) < 60);
+}
+
+TEST_CASE("render: contents naming one blank stream many times are read once") {
+    // 5 000 references to one 4 MB stream of spaces, then a square: 20 GB of white space to read as written,
+    // nothing to draw. The square is drawn, and quickly.
+    PdfBuilder b;
+    std::string refs;
+    for (int i = 0; i < 5000; ++i) refs += "4 0 R ";
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 6 0 R >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(std::string(4 << 20, ' '))));
+    b.add(streamObj("", "0 0 1 rg 20 20 60 60 re f"));
+    b.add("[" + refs + "5 0 R 4 0 R]");
+    const auto t0 = std::chrono::steady_clock::now();
+    const Rendered r = render(b.build());
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r.ok);
+    CHECK(s < 10);  // read as written, it takes half a minute or more
+    CHECK(near(r.at(50, 50), 0, 0, 255));
+    CHECK(near(r.at(10, 10), 255, 255, 255));
 }
 
 TEST_CASE("render: form XObject drawn twice") {

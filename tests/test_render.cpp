@@ -1410,6 +1410,59 @@ TEST_CASE("render: forms under a soft mask that multiply end") {
     CHECK(pd.st.ops < 1'000'000);
 }
 
+TEST_CASE("render: strips finer than a pixel blended point by point come out near their exact mean") {
+    // White and black strokes, abutting, in a form blended with Difference over grey 0.25: a point gives 0.75 on white
+    // and 0.25 on black, so the exact pixel is 0.25 + 0.5 x its white fraction, which the strips' phase moves across
+    // the columns. The points of each pixel estimate that fraction, the closer the more of them there are. Six widths,
+    // one per band of rows, so that no count of points is favoured by strips that fall on its lattice.
+    constexpr double kW[] = {0.21, 0.26, 0.29, 0.34, 0.39, 0.43};
+    constexpr double kX0 = 10, kX1 = 90;
+    std::string strips;  // one path of each colour per band
+    for (int b = 0; b < 6; ++b) {
+        const double w = kW[b], y0 = 90 - 13 * (b + 1), y1 = y0 + 13;  // band b: rows 13b + 10 to 13b + 23 from the top
+        for (int c = 0; c < 2; ++c) {
+            char s[96];
+            snprintf(s, sizeof s, " %d G %.6f w", 1 - c, w);
+            strips += s;
+            for (double a = kX0; a + 2 * w <= kX1; a += 2 * w) {
+                const double x = a + (c + 0.5) * w;
+                snprintf(s, sizeof s, " %.6f %.6f m %.6f %.6f l", x, y0, x, y1);
+                strips += s;
+            }
+            strips += " S";
+        }
+    }
+    const std::vector<std::string> objs = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /XObject << /A 6 0 R >> >>",
+                  "/A Do"),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", strips),
+    };
+    const std::string page = onePage("0.25 g 0 0 100 100 re f /D gs /G Do",
+                                     "/XObject << /G 5 0 R >> /ExtGState << /D << /BM /Difference >> >>", "", objs);
+    RenderSetup rs;
+    rs.width = 100;
+    const Rendered r = render(page, rs);
+    CHECK(r.ok);
+    if (!r.ok) return;
+    double err = 0;
+    int n = 0;
+    for (int b = 0; b < 6; ++b) {
+        const double w = kW[b];
+        for (int x = 12; x < 86; ++x) {
+            double fw = 0;  // white fraction of column [x, x + 1)
+            for (double a = kX0; a + 2 * w <= kX1; a += 2 * w) fw += std::max(0.0, std::min(a + w, x + 1.0) - std::max(a, double(x)));
+            const double want = (0.25 + 0.5 * fw) * 255;
+            for (int y = 13 * b + 13; y < 13 * b + 21; y += 2) {
+                err += std::abs(double(r.at(x, y) & 0xff) - want);
+                ++n;
+            }
+        }
+    }
+    err /= n;
+    // 8 x 8 points per pixel miss the exact pixels by 6.2 of 255 on average here, 12 x 12 by 5.4, 16 x 16 by 3.5
+    CHECK_MSG(err < 5.8, "mean error " + std::to_string(err));
+}
+
 TEST_CASE("render: the textures of forms blended point by point are the same drawn on any threads") {
     // A form blended with Difference over strips finer than a pixel and many small shapes: its texture is drawn in
     // blocks of rows, on as many threads as the page has, and every block must come out as one thread draws it.

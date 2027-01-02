@@ -6806,7 +6806,9 @@ private:
     // the groups inside in textures of their own content evaluated at each texel's centre, shared by
     // every copy at that scale and by every band of the page. Nothing is averaged before the pixel's mean.
     // Over the memory budget, or for content of another shape, the group is drawn as before.
-    static constexpr int kPointK = 8;
+    // 12 x 12: against 8 x 8 it halves what the lattice still misses on strips finer than a pixel, for about twice the
+    // work; 16 x 16 gains little more for twice that again. A multiple of 4: the fast path composites four at once.
+    static constexpr int kPointK = 12;
     static constexpr int kPointTile = 8;  // px per side of the blocks a group is evaluated in
     static constexpr int kPointTexMin = 256, kPointTexMax = 2048, kPointMaskSide = 512;
     static constexpr size_t kPointTexBytes = size_t(128) << 20;
@@ -7470,10 +7472,12 @@ private:
     // exceed kPtPageWork: they are taken smallest first, and the limit is the largest estimate that fits
     // (pointThreshold). The estimates are work, not time, and use the boxes of the clip commands, never the
     // band's: the same page at the same size gives the same pixels on every machine and thread count.
-    // Drawn by four threads of a desktop CPU, a unit takes 1e-10 to 3e-10 s: kPtPageWork adds about 1.5 s to a
-    // page at most, at any size, and keeps on this path a page of 1000 px holding a deep nest of such groups
-    // (5.3e9 in all). A page with more forms than kPtPassVisits to look at is drawn as before.
-    static constexpr double kPtGroupWork = 6e9, kPtPageWork = 6e9;
+    // Drawn by four threads of a desktop CPU, a unit takes 1e-10 to 3e-10 s. A unit is a point: the limits are set at
+    // 8 x 8 points per pixel and grow with the points of kPointK, so that the same groups stay on this path. At 8 x 8,
+    // kPtPageWork adds about 1.5 s to a page at most, at any size, and keeps on this path a page of 1000 px holding a
+    // deep nest of such groups (5.3e9 in all). A page with more forms than kPtPassVisits to look at is drawn as before.
+    static constexpr double kPtPointsPer8 = double(kPointK) * kPointK / 64;
+    static constexpr double kPtGroupWork = 6e9 * kPtPointsPer8, kPtPageWork = 6e9 * kPtPointsPer8;
     static constexpr int kPtPassVisits = 1 << 20;  // forms looked at by pointThreshold at most
     static constexpr int kPtPlanVisits = 1 << 16;  // forms at their scales looked at by each walk of planBudget
 

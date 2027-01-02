@@ -640,6 +640,7 @@ struct PtTex {  // a group evaluated point by point at the centre of each texel,
 // (eighths of an octave), the key of its tile.
 struct InstancePlan {
     std::unordered_set<uint64_t> tiles;
+    std::vector<double> thin;  // per DL, Band::thinImages
 };
 struct PtShare {
     std::mutex mu;  // guards the maps; entries never move
@@ -5942,6 +5943,10 @@ private:
         q[1] = std::min({p0.y, p1.y, p2.y, p3.y}), q[3] = std::max({p0.y, p1.y, p2.y, p3.y});
         const float extent = std::max(q[2] - q[0], q[3] - q[1]);
         if (!(extent < kInstanceTileBelow * vpx)) return false;
+        // An upright image under a pixel is drawn a pixel across on a page that widens thin shapes: through a tile
+        // it would be averaged down to its true coverage, light where the page draws it dark. Such copies are
+        // drawn directly.
+        if (opt_.thinFull && thinOf()[dl] * (M2.scale() / vpx) < 1) return false;
         if (!(extent < kInstanceTextureBelow * vpx)) {
             // One shape alone is drawn exactly as it is; through a tile it would only be resampled.
             if (!paintsSeveral(dl)) return false;
@@ -5953,6 +5958,43 @@ private:
         }
         return instanceBlend(dl, gi) >= 0;
     }
+    // Per DL, the thinnest upright image it draws, in its units (the shorter side), directly or through the forms it
+    // places upright (scaled by the shorter side of their placement); infinity when none. Worked out for all the
+    // DLs in their order, so that every band and the page's plan see the same values.
+    std::vector<double> thinImages() const {
+        const double inf = std::numeric_limits<double>::infinity();
+        std::vector<double> t(pd_.dls.size(), inf);
+        std::vector<uint8_t> state(pd_.dls.size(), 0);  // 0 not yet, 1 in progress (a form inside itself), 2 done
+        std::function<double(uint32_t, int)> thin = [&](uint32_t dl, int depth) -> double {
+            if (state[dl] == 2) return t[dl];
+            if (state[dl] == 1 || depth > kListDepth) return inf;
+            state[dl] = 1;
+            double m = inf;
+            const DL& d = pd_.dls[dl];
+            for (const Cmd& c : d.cmds) {
+                if ((c.op != Op::Image && c.op != Op::Instance) || c.a >= d.mats.size() || pd_.hidden(c, opt_.ocgHidden)) continue;
+                const Mat& x = d.mats[c.a];
+                double side;
+                if (x.b == 0 && x.c == 0) side = std::min(std::fabs(x.a), std::fabs(x.d));
+                else if (x.a == 0 && x.d == 0) side = std::min(std::fabs(x.b), std::fabs(x.c));
+                else continue;
+                if (c.op == Op::Image) m = std::min(m, side);
+                else if (c.b < pd_.dls.size()) m = std::min(m, side * thin(c.b, depth + 1));
+            }
+            state[dl] = 2;
+            return t[dl] = m;
+        };
+        for (uint32_t dl = 0; dl < pd_.dls.size(); ++dl) thin(dl, 0);
+        return t;
+    }
+    const std::vector<double>& thinOf() {
+        Band& owner = cacheOwner();
+        if (owner.instPlan_) return owner.instPlan_->thin;
+        if (owner.instThin_.size() != pd_.dls.size()) owner.instThin_ = thinImages();
+        return owner.instThin_;
+    }
+    std::vector<double> instThin_;  // thinImages, with no plan from rasterize
+
     // What a tile of side n takes, with its reductions (tinyInstance).
     static size_t instanceTileBytes(int n) {
         size_t bytes = size_t(n) * n * 6;
@@ -9356,7 +9398,12 @@ public:
     ThinDenShare* thinDen_ = nullptr;  // the page's thin-stroke density (markThinDensity)
     PtShare* ptShare_ = nullptr;    // set by rasterize: textures of point-sampled groups shared across its bands
     const InstancePlan* instPlan_ = nullptr;  // set by rasterize: the page's tiles of small forms (tinyInstance)
-    void planTiles(const Mat& M, InstancePlan& plan) { planInstanceTiles(M, plan); }  // rasterize, before the bands
+    void planTiles(const Mat& M, InstancePlan& plan) {  // rasterize, before the bands
+        plan.thin = thinImages();
+        instPlan_ = &plan;
+        planInstanceTiles(M, plan);
+        instPlan_ = nullptr;
+    }
     double pagePointLimit(const Mat& M) { return pointThreshold(M); }  // rasterize, before the bands
     int pageH_ = INT_MAX;           // rows of the page (tiles: of the tile), for the blocks of decisions
     // Set by rasterize: a local where the thread's work starts. Tiles drawn inside tiles recurse, and the

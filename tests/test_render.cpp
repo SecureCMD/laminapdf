@@ -1989,6 +1989,31 @@ TEST_CASE("render: forms nested sixty deep, one copy each, are all drawn") {
     CHECK(near(r.at(50, 50), 0, 0, 255));
 }
 
+TEST_CASE("render: sub-pixel images in small repeated forms come out as the forms drawn once") {
+    // A form 10 px across holding an image 6 px wide and 0.4 px high (a hyphen, as pages that set text as bitmaps
+    // in forms draw it) and a square, placed twice: a page that widens thin shapes draws the image a pixel high
+    // and dark, as it does for the form drawn once. Through a tile it would be averaged to its 40 % coverage.
+    const std::vector<std::string> objs = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /Im 6 0 R >> >>",
+                  "q 6 0 0 0.4 2 5.3 cm /Im Do Q 0 0 1 rg 1 1 2 2 re f"),
+        streamObj("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                  std::string(1, '\0')),
+    };
+    const Rendered twice = render(onePage("q 1 0 0 1 10 10 cm /F Do Q q 1 0 0 1 50 50 cm /F Do Q", "/XObject << /F 5 0 R >>", "", objs));
+    const Rendered once = render(onePage("q 1 0 0 1 10 10 cm /F Do Q", "/XObject << /F 5 0 R >>", "", objs));
+    const Rendered moved = render(onePage("q 1 0 0 1 50 50 cm /F Do Q", "/XObject << /F 5 0 R >>", "", objs));
+    CHECK((twice.ok && once.ok && moved.ok));
+    int darkest = 255;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            const bool first = x < 30 && y > 70, second = x >= 50 && y <= 50;
+            if (first) CHECK_MSG(twice.at(x, y) == once.at(x, y), std::to_string(x) + "," + std::to_string(y));
+            if (second) CHECK_MSG(twice.at(x, y) == moved.at(x, y), std::to_string(x) + "," + std::to_string(y));
+            if (first && x >= 12 && x < 18) darkest = std::min(darkest, R(twice.at(x, y)));
+        }
+    CHECK(darkest < 60);
+}
+
 TEST_CASE("render: form XObject drawn twice") {
     const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", "0 0 1 rg 0 0 10 10 re f");
     Rendered r = render(onePage("/F0 Do 1 0 0 1 50 50 cm /F0 Do", "/XObject << /F0 5 0 R >>", "", {form}));

@@ -32,6 +32,7 @@ enum FastPath : uint32_t {
     kFastCoverRows = 1u << 19,     // opaque outlines (a rectangle, one wide stroke segment with its caps) that cover the clip's rows
                                    // whole: those rows drawn as the sweep draws them, without their edges
     kFastMeshSplit = 1u << 20,     // triangles of large meshes (types 4 to 7) made on several threads
+    kFastRepeatedEdges = 1u << 21, // paths of very many edges that go over the same few: each counted once, weighted
     kFastAll = 0xffffffffu,
 };
 

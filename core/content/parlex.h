@@ -76,9 +76,14 @@ public:
         std::atomic<bool> lexed{false};
     };
 
-    // Whether page contents of this compressed size are worth it on this machine (mode: 0 automatic, 1 always,
+    // Whether contents (a page's or a form's) of this compressed size are worth it on this machine (mode: 0 automatic, 1 always,
     // 2 never).
     static bool wanted(uint64_t compressedSize, int mode);
+    // Contents of fewer compressed bytes are read in smaller chunks (kMidChunk), so that there are some for
+    // every thread.
+    static constexpr uint64_t kLarge = uint64_t(4) << 20;
+    static constexpr uint64_t kMid = uint64_t(256) << 10;  // from here on they are read on several threads
+    static constexpr size_t kMidChunk = size_t(128) << 10;
 
     // 'progress', when given, records decoded positions against stored ones as the contents are decoded.
     // 'byteMode' as flateParallel's 'bytes', for the streams inflated on several threads.

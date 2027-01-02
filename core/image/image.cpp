@@ -3,6 +3,8 @@
 // Image decoding (raw/Flate/LZW, DCT via libjpeg-turbo, JPX via OpenJPEG), colour conversion, masks, mips.
 #include "image/box_sums.h"
 #include "image/image.h"
+#include "image/for_rows.h"
+#include "cpu/fork_join.h"
 #include "cpu/thread_limit.h"
 #include "image/for_rows.h"
 #include "image/jpx.h"
@@ -184,7 +186,9 @@ bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* ds
     // Segment j: entropy bytes [start[j], end[j]); after the last, the end of image.
     std::vector<size_t> start{sos}, end;
     for (size_t j = sos; j + 1 < n; ++j) {
-        if (d[j] != 0xFF) continue;
+        const void* ff = std::memchr(d + j, 0xFF, n - 1 - j);  // markers and stuffed bytes start with one
+        if (!ff) break;
+        j = size_t(static_cast<const uint8_t*>(ff) - d);
         const uint8_t m = d[j + 1];
         if (m == 0x00 || m == 0xFF) { if (m == 0x00) ++j; continue; }
         if (m >= 0xD0 && m <= 0xD7) {
@@ -198,13 +202,16 @@ bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* ds
     }
     if (int(end.size()) != nseg || int(start.size()) != nseg) return false;
     const int threads = int(std::min<unsigned>({hw, 8u, unsigned(nseg)}));
+    // Without subsampling a piece decodes only its own rows, so the image is cut finer than the threads and the
+    // pieces taken in turn: on cores of unequal speed the fast ones take more.
+    const int pieces = sub ? threads : std::min(nseg, 3 * threads);
     if (denom != 1 && denom != 2 && denom != 4 && denom != 8) return false;
     const tjscalingfactor sf{1, denom};
     const int ps = tjPixelSize[pf];
     const size_t rowBytes = size_t(TJSCALED(w, sf)) * size_t(ps);
     std::atomic<bool> good{true};
     auto piece = [&](int t) {
-        const int s0 = int(int64_t(nseg) * t / threads), s1 = int(int64_t(nseg) * (t + 1) / threads);
+        const int s0 = int(int64_t(nseg) * t / pieces), s1 = int(int64_t(nseg) * (t + 1) / pieces);
         if (s0 >= s1) return;
         const int a = sub && s0 > 0 ? s0 - 1 : s0, b = sub && s1 < nseg ? s1 + 1 : s1;  // segments decoded
         const int y0 = a * k * mcuH, y1 = std::min(h, b * k * mcuH);  // their rows
@@ -218,18 +225,21 @@ bool decodeJpegPieces(const uint8_t* d, size_t n, int pf, int denom, uint8_t* ds
         j.push_back(0xFF), j.push_back(0xD9);
         tjhandle tj = tj3Init(TJINIT_DECOMPRESS);
         const int sy0 = y0 / denom, sk0 = keep0 / denom, sk1 = TJSCALED(keep1, sf);  // scaled rows (y0, keep0: x 8)
-        std::vector<uint8_t> buf(rowBytes * size_t(TJSCALED(y1 - y0, sf)));
+        // Only its own rows (no subsampling): decoded in place.
+        const bool direct = sy0 == sk0 && TJSCALED(y1 - y0, sf) == sk1 - sk0;
+        std::vector<uint8_t> buf(direct ? 0 : rowBytes * size_t(TJSCALED(y1 - y0, sf)));
+        uint8_t* to = direct ? dst + rowBytes * size_t(sk0) : buf.data();
         const bool ok = tj && tj3DecompressHeader(tj, j.data(), j.size()) == 0 &&
                         tj3Get(tj, TJPARAM_JPEGWIDTH) == w && tj3Get(tj, TJPARAM_JPEGHEIGHT) == y1 - y0 &&
-                        tj3SetScalingFactor(tj, sf) == 0 && tj3Decompress8(tj, j.data(), j.size(), buf.data(), 0, pf) == 0;
+                        tj3SetScalingFactor(tj, sf) == 0 && tj3Decompress8(tj, j.data(), j.size(), to, int(rowBytes), pf) == 0;
         if (tj) tj3Destroy(tj);
         if (!ok) { good = false; return; }
-        memcpy(dst + rowBytes * size_t(sk0), buf.data() + rowBytes * size_t(sk0 - sy0), rowBytes * size_t(sk1 - sk0));
+        if (!direct) memcpy(dst + rowBytes * size_t(sk0), buf.data() + rowBytes * size_t(sk0 - sy0), rowBytes * size_t(sk1 - sk0));
     };
-    std::vector<std::thread> ts;
-    for (int t = 1; t < threads; ++t) ts.emplace_back(piece, t);
-    piece(0);
-    for (auto& t : ts) t.join();
+    std::atomic<int> next{0};
+    forkJoin(threads, [&](int) {
+        for (int t; (t = next.fetch_add(1)) < pieces;) piece(t);
+    });
     return good;
 }
 
@@ -373,16 +383,19 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             // inverted data comes with /Decode [1 0 1 0 1 0 1 0].
             if (!cs || cs->kind == CSKind::CMYK || (cs->kind == CSKind::ICC && cs->comps == 4) || cs->comps != 4) {
                 const CmykGrid& g = color_->cmykFor(cs);
-                uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
-                uint32_t lastOut = 0;  // flat areas repeat one colour
-                for (size_t i = 0; ok && i < out.px.size(); ++i) {
-                    uint32_t key;
-                    memcpy(&key, &buf[i * 4], 4);
-                    if (key != lastIn)
-                        lastIn = key, lastOut = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]], map[2][buf[i * 4 + 2]],
-                                                         map[3][buf[i * 4 + 3]]);
-                    out.px[i] = keyed(&buf[i * 4], 4) ? lastOut & 0x00ffffffu : lastOut;
-                }
+                if (ok)
+                    forRows(oh, int64_t(ow) * oh, [&](int y0, int y1) {
+                        uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+                        uint32_t lastOut = 0;  // flat areas repeat one colour
+                        for (size_t i = size_t(y0) * size_t(ow), e = size_t(y1) * size_t(ow); i < e; ++i) {
+                            uint32_t key;
+                            memcpy(&key, &buf[i * 4], 4);
+                            if (key != lastIn)
+                                lastIn = key, lastOut = g.toRGBA(map[0][buf[i * 4]], map[1][buf[i * 4 + 1]],
+                                                                 map[2][buf[i * 4 + 2]], map[3][buf[i * 4 + 3]]);
+                            out.px[i] = keyed(&buf[i * 4], 4) ? lastOut & 0x00ffffffu : lastOut;
+                        }
+                    });
             } else {  // DeviceN / other 4-component spaces: per pixel, memoized
                 uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
                 uint32_t lastOut = 0;
@@ -404,7 +417,11 @@ bool ImageEntry::decodeJpeg(const std::vector<uint8_t>& whole, int denom, int cx
             uint32_t lut[256];
             const float unit = cs->kind == CSKind::Indexed ? 1.f : 1.f / 255.f;  // an index, else a fraction
             for (int v = 0; v < 256; ++v) { float f = float(map[0][size_t(v)]) * unit; lut[v] = color_->toRGBA(cs, &f); }
-            for (size_t i = 0; ok && i < out.px.size(); ++i) out.px[i] = keyed(&buf[i], 1) ? lut[buf[i]] & 0x00ffffffu : lut[buf[i]];
+            if (ok)
+                forRows(oh, int64_t(ow) * oh, [&](int y0, int y1) {
+                    for (size_t i = size_t(y0) * size_t(ow), e = size_t(y1) * size_t(ow); i < e; ++i)
+                        out.px[i] = keyed(&buf[i], 1) ? lut[buf[i]] & 0x00ffffffu : lut[buf[i]];
+                });
         } else if (jcs != TJCS_GRAY && cs && cs->comps == 3 && cs->kind == CSKind::N) {
             // Three colourants (DeviceN): the decoded samples through the tint function, per pixel, memoized.
             std::vector<uint8_t> buf(size_t(ow) * oh * 3);
@@ -1577,26 +1594,28 @@ bool ImageEntry::decodeUpscaled(int denom, ImageLevel& out) {
         fx[size_t(x)] = uint32_t((sx - float(int(sx))) * 256.f);
     }
     out.px.assign(size_t(out.w) * size_t(out.h), 0);
-    for (int y = 0; y < out.h; ++y) {
-        const float sy = std::clamp((float(y) + 0.5f) * float(cl.h) / float(out.h) - 0.5f, 0.f, float(cl.h - 1));
-        const int y0 = int(sy), y1 = std::min(y0 + 1, cl.h - 1);
-        const uint32_t fy = uint32_t((sy - float(y0)) * 256.f);
-        const uint32_t* r0 = &cl.px[size_t(y0) * cl.w];
-        const uint32_t* r1 = &cl.px[size_t(y1) * cl.w];
-        uint32_t* o = &out.px[size_t(y) * out.w];
-        for (int x = 0; x < out.w; ++x) {
-            const uint32_t a = fx[size_t(x)];
-            const uint32_t w4[4] = {(256 - a) * (256 - fy), a * (256 - fy), (256 - a) * fy, a * fy};
-            const uint32_t q[4] = {r0[x0[size_t(x)]], r0[x1[size_t(x)]], r1[x0[size_t(x)]], r1[x1[size_t(x)]]};
-            uint32_t p = 0;
-            for (int k = 0; k < 32; k += 8) {
-                uint32_t s = 0;
-                for (int i = 0; i < 4; ++i) s += (q[i] >> k & 0xff) * w4[i];
-                p |= ((s + 32768) >> 16) << k;
+    forRows(out.h, int64_t(out.w) * out.h, [&](int ya, int yb) {
+        for (int y = ya; y < yb; ++y) {
+            const float sy = std::clamp((float(y) + 0.5f) * float(cl.h) / float(out.h) - 0.5f, 0.f, float(cl.h - 1));
+            const int y0 = int(sy), y1 = std::min(y0 + 1, cl.h - 1);
+            const uint32_t fy = uint32_t((sy - float(y0)) * 256.f);
+            const uint32_t* r0 = &cl.px[size_t(y0) * cl.w];
+            const uint32_t* r1 = &cl.px[size_t(y1) * cl.w];
+            uint32_t* o = &out.px[size_t(y) * out.w];
+            for (int x = 0; x < out.w; ++x) {
+                const uint32_t a = fx[size_t(x)];
+                const uint32_t w4[4] = {(256 - a) * (256 - fy), a * (256 - fy), (256 - a) * fy, a * fy};
+                const uint32_t q[4] = {r0[x0[size_t(x)]], r0[x1[size_t(x)]], r1[x0[size_t(x)]], r1[x1[size_t(x)]]};
+                uint32_t p = 0;
+                for (int k = 0; k < 32; k += 8) {
+                    uint32_t s = 0;
+                    for (int i = 0; i < 4; ++i) s += (q[i] >> k & 0xff) * w4[i];
+                    p |= ((s + 32768) >> 16) << k;
+                }
+                o[x] = p;
             }
-            o[x] = p;
         }
-    }
+    });
     return true;
 }
 

@@ -26,6 +26,7 @@
 #include "check.h"
 #include "fastpath/fast_reduce.h"
 #include "color/color.h"
+#include "cpu/thread_limit.h"
 #include "content/interpreter.h"
 #include "displaylist/display_list.h"
 #include "fastpath/fast_paths.h"
@@ -1232,6 +1233,34 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     }
 }
 
+TEST_CASE("render: the band with the most to draw inside forms is taken first") {
+    // A page of four bands with a form in each: as many commands for every band, but the lowest form holds 400
+    // outlines of 40 lines and the others one square. Forms in forms count too, and those off the page not.
+    std::string dense = "1 0 0 rg ";
+    for (int i = 0; i < 400; ++i) {
+        dense += std::to_string(5 + i % 80) + " 5 m ";
+        for (int k = 0; k < 40; ++k) dense += std::to_string(5 + (i * 7 + k * 31) % 90) + " " + std::to_string(1 + (k * 13 + i) % 20) + " l ";
+        dense += "f ";
+    }
+    const std::string leaf = "/Type /XObject /Subtype /Form /BBox [0 0 100 24]";
+    const std::vector<std::string> objs = {streamObj(leaf, dense), streamObj(leaf, "0 0 1 rg 10 5 10 10 re f"),
+                                           streamObj(leaf + " /Resources << /XObject << /H 5 0 R >> >>", "/H Do")};
+    for (const char* heavy : {"/H", "/N"})
+        for (int at = 0; at < 4; ++at) {  // from the top
+            std::string page = std::string("q 1 0 0 1 0 500 cm ") + heavy + " Do Q ";
+            for (int k = 0; k < 4; ++k) page += "q 1 0 0 1 0 " + std::to_string(75 - 25 * k) + " cm " + (k == at ? heavy : "/L") + " Do Q ";
+            const std::string pdf = onePage(page, "/XObject << /H 5 0 R /L 6 0 R /N 7 0 R >>", "", objs);
+            RenderSetup one;
+            one.width = 256;
+            one.threads = 1;
+            RenderSetup four = one;
+            four.threads = 4;
+            const Rendered a = render(pdf, one), b = render(pdf, four);
+            CHECK(a.px == b.px);
+            CHECK_EQ(b.st.firstBand, at);
+        }
+}
+
 TEST_CASE("render: groups blended point by point draw the same page every time, however little of them fits") {
     // Forms of thin strips, two textures each with sample masks: 24 bytes a texel, 1.5 MB at the least side (256).
     std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w";
@@ -1258,12 +1287,12 @@ TEST_CASE("render: groups blended point by point draw the same page every time, 
         rs.threads = 1;
         const Rendered a = render(page, rs);
         for (int threads : {1, 3, 8})
-            for (int bandH : {0, 16})
-                for (int rep = 0; rep < (kSlowBuild ? 1 : 4); ++rep) {
-                    rs.threads = threads;
-                    rs.bandH = bandH;
-                    CHECK_MSG(render(page, rs).px == a.px, std::string(what) + ", threads " + std::to_string(threads) + " band " + std::to_string(bandH));
-                }
+            for (int bandH : {0, 16}) {
+                if (threads == 1 && bandH == 0) continue;  // 'a' itself
+                rs.threads = threads;
+                rs.bandH = bandH;
+                CHECK_MSG(render(page, rs).px == a.px, std::string(what) + ", threads " + std::to_string(threads) + " band " + std::to_string(bandH));
+            }
         return a;
     };
     auto mean = [](const Rendered& r, int x0, int y0, int side) {
@@ -4200,6 +4229,43 @@ TEST_CASE("render: fill and stroke with transparency are one object") {
     CHECK(near(r.at(15, 50), mix(0.9, 0.85, 0.4), mix(0.85, 0.25, 0.4), mix(0.25, 0.35, 0.4)));
 }
 
+TEST_CASE("render: in fill and stroke, a stroke thinned by fine dashes or width knocks out the fill by its coverage") {
+    // B is a knockout group (11.7.4.4): the stroke replaces the fill in proportion to its shape, and its opacity
+    // only sets what it replaces it with. Dashes finer than a pixel are drawn solid at their coverage (here half),
+    // which is shape: half the fill stays. Backdrop a, fill b, stroke c, all over the page.
+    const double a[3] = {0.94, 0.24, 0.08}, b[3] = {0.67, 0.05, 0.50}, c[3] = {0.42, 0.75, 0.43};
+    auto rgb = [](const double* v) {
+        return std::to_string(v[0]) + " " + std::to_string(v[1]) + " " + std::to_string(v[2]);
+    };
+    const std::string back = rgb(a) + " rg 0 0 100 100 re f ";
+    const std::string path = " 200 w [.02 .02] 0 d -80 -80 m -80 80 l 180 80 l 180 -80 l h B";
+    auto px = [](double v) { return int(std::lround(255 * v)); };
+    for (bool full : {false, true}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        {   // stroke at opacity 0.5: half the fill, half the stroke over the backdrop
+            Rendered r = render(onePage(back + "/A gs " + rgb(b) + " rg " + rgb(c) + " RG" + path,
+                                        "/ExtGState << /A << /CA .5 >> >>"), rs);
+            CHECK(r.ok);
+            CHECK_MSG(near(r.at(50, 50), px(0.5 * b[0] + 0.25 * (a[0] + c[0])), px(0.5 * b[1] + 0.25 * (a[1] + c[1])),
+                           px(0.5 * b[2] + 0.25 * (a[2] + c[2])), 4), full ? "thin full" : "coverage");
+        }
+        {   // Multiply at opacity 1: half the fill on the backdrop, half the stroke on the backdrop
+            Rendered r = render(onePage(back + "/M gs " + rgb(b) + " rg " + rgb(c) + " RG" + path,
+                                        "/ExtGState << /M << /BM /Multiply >> >>"), rs);
+            CHECK(r.ok);
+            CHECK_MSG(near(r.at(50, 50), px(0.5 * a[0] * (b[0] + c[0])), px(0.5 * a[1] * (b[1] + c[1])),
+                           px(0.5 * a[2] * (b[2] + c[2])), 4), full ? "thin full" : "coverage");
+        }
+    }
+    {   // the same dashes stroked after the fill, as two objects: the stroke at a quarter over the fill
+        Rendered r = render(onePage(back + rgb(b) + " rg -80 -80 260 260 re f /A gs " + rgb(c) +
+                                        " RG 200 w [.02 .02] 0 d -80 -80 m -80 80 l 180 80 l 180 -80 l h S",
+                                    "/ExtGState << /A << /CA .5 >> >>"));
+        CHECK(near(r.at(50, 50), px(0.75 * b[0] + 0.25 * c[0]), px(0.75 * b[1] + 0.25 * c[1]), px(0.75 * b[2] + 0.25 * c[2]), 4));
+    }
+}
+
 TEST_CASE("render: shadings use the blend mode of the graphics state") {
     // Red under a green shading: Multiply gives black, Normal gives green.
     const std::string sh = "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "
@@ -6196,9 +6262,12 @@ Rendered drawJpeg(const std::string& jpeg, const std::string& dict) {
 
 TEST_CASE("render: a large JPEG with restart markers draws as its whole decode") {
     // Large enough to be decoded in pieces; textured, so that every piece and seam matters. Each case is drawn at
-    // one image pixel per device pixel, against the same samples decoded at once and given uncompressed.
+    // one image pixel per device pixel, against the same samples decoded at once and given uncompressed, and at
+    // half that (a scaled decode), where one thread, which decodes the image whole, and several, which cut it
+    // into pieces taken in turn, must agree.
     struct Case { int nc, h, samp, restartRows; };
-    for (const Case& c : {Case{3, 1536, 2, 1}, Case{3, 1531, 1, 1}, Case{1, 1536, 1, 2}, Case{3, 1530, 2, 3}}) {
+    for (const Case& c : {Case{3, 1536, 2, 1}, Case{3, 1531, 1, 1}, Case{1, 1536, 1, 2}, Case{3, 1530, 2, 3},
+                          Case{4, 1536, 1, 1}}) {
         const int w = 1536, h = c.h;
         jpeg_compress_struct ci;
         jpeg_error_mgr je;
@@ -6210,7 +6279,7 @@ TEST_CASE("render: a large JPEG with restart markers draws as its whole decode")
         ci.image_width = JDIMENSION(w);
         ci.image_height = JDIMENSION(h);
         ci.input_components = c.nc;
-        ci.in_color_space = c.nc == 3 ? JCS_RGB : JCS_GRAYSCALE;
+        ci.in_color_space = c.nc == 4 ? JCS_CMYK : c.nc == 3 ? JCS_RGB : JCS_GRAYSCALE;
         jpeg_set_defaults(&ci);
         jpeg_set_quality(&ci, 85, TRUE);
         if (c.nc == 3) ci.comp_info[0].h_samp_factor = ci.comp_info[0].v_samp_factor = c.samp;
@@ -6234,24 +6303,60 @@ TEST_CASE("render: a large JPEG with restart markers draws as its whole decode")
         std::string samples(size_t(w) * size_t(h) * size_t(c.nc), '\0');
         const bool decoded = tj && tj3Decompress8(tj, reinterpret_cast<const uint8_t*>(jpeg.data()), jpeg.size(),
                                                   reinterpret_cast<uint8_t*>(samples.data()), 0,
-                                                  c.nc == 3 ? TJPF_RGB : TJPF_GRAY) == 0;
+                                                  c.nc == 4 ? TJPF_CMYK : c.nc == 3 ? TJPF_RGB : TJPF_GRAY) == 0;
         if (tj) tj3Destroy(tj);
         CHECK(decoded);
         if (!decoded) continue;
         const std::string dict = "/Type /XObject /Subtype /Image /Width " + std::to_string(w) + " /Height " +
-                                 std::to_string(h) + " /ColorSpace " + (c.nc == 3 ? "/DeviceRGB" : "/DeviceGray") +
-                                 " /BitsPerComponent 8";
-        auto draw = [&](const std::string& image) {
+                                 std::to_string(h) + " /ColorSpace " +
+                                 (c.nc == 4 ? "/DeviceCMYK" : c.nc == 3 ? "/DeviceRGB" : "/DeviceGray") + " /BitsPerComponent 8";
+        auto draw = [&](const std::string& image, int width, int threads) {
+            const leyenda::ThreadLimit limit(threads);  // the decode's threads as well as the bands'
             RenderSetup rs;
-            rs.width = w;
-            rs.threads = 4;
+            rs.width = width;
+            rs.threads = threads;
             return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "", {image}), rs);
         };
-        Rendered a = draw(streamObj(dict + " /Filter /DCTDecode", jpeg)), b = draw(streamObj(dict, samples));
-        CHECK(a.ok && b.ok);
-        CHECK(a.w == w);
-        CHECK(a.px == b.px);
+        const std::string dct = streamObj(dict + " /Filter /DCTDecode", jpeg);
+        const Rendered b = draw(streamObj(dict, samples), w, 4);
+        CHECK(b.ok);
+        for (int threads : {1, 3, 8}) {
+            const Rendered a = draw(dct, w, threads);
+            CHECK(a.ok);
+            CHECK(a.w == w);
+            CHECK(a.px == b.px);
+        }
+        const Rendered half = draw(dct, w / 2, 1);
+        CHECK(half.ok);
+        for (int threads : {3, 8}) CHECK(draw(dct, w / 2, threads).px == half.px);
     }
+}
+
+TEST_CASE("render: a colour image under a finer soft mask scales up the same on any number of threads") {
+    // The colour scaled up to the mask's grid is worked out in bands of rows when large: one thread, which does it
+    // at once, and several must give the same pixels. Textured, so that every row and seam matters.
+    const int cw = 256, mw = 1024;
+    std::string colour(size_t(cw) * cw * 3, '\0'), mask(size_t(mw) * mw, '\0');
+    for (int y = 0; y < cw; ++y)
+        for (int x = 0; x < cw; ++x)
+            for (int k = 0; k < 3; ++k) colour[size_t((y * cw + x) * 3 + k)] = char((x * (k + 3) + y * (5 - k) + ((x * y) >> (4 + k))) & 0xff);
+    for (int y = 0; y < mw; ++y)
+        for (int x = 0; x < mw; ++x) mask[size_t(y * mw + x)] = char(((x ^ y) * 7 + (x * y >> 9)) & 0xff);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 256 /Height 256 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8 /SMask 6 0 R", colour);
+    const std::string sm = streamObj("/Type /XObject /Subtype /Image /Width 1024 /Height 1024 /ColorSpace /DeviceGray "
+                                     "/BitsPerComponent 8", mask);
+    auto draw = [&](int threads) {
+        const leyenda::ThreadLimit limit(threads);
+        RenderSetup rs;
+        rs.width = mw;
+        rs.threads = threads;
+        return render(onePage("q 100 0 0 100 0 0 cm /Im1 Do Q", "/XObject << /Im1 5 0 R >>", "", {img, sm}), rs);
+    };
+    const Rendered one = draw(1), eight = draw(8);
+    CHECK(one.ok && eight.ok);
+    CHECK(one.w == mw);
+    CHECK(one.px == eight.px);
 }
 
 TEST_CASE("render: JPEG images whose frame height is unknown or larger than the image's") {

@@ -100,6 +100,8 @@ DevBox xfBox(const Mat& m, const float* b) {
 }
 
 inline bool validBox(const float* b) { return b[0] <= b[2] && b[1] <= b[3]; }
+// Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
+constexpr int kRasterListDepth = 64;
 
 // Tile range [tx0, tx1] x [ty0, ty1] of image 'ie' at 'denom' covering device rect r, for unit->device IM.
 // Samples per device pixel along an image's columns and its rows, each extent at least a pixel (one sample is all
@@ -2107,7 +2109,7 @@ private:
             }
             if (!dash && wdev >= 1.f && !pen_ && !p.strokeShade && coverStroke(d, c, M, hw, p.cap)) {
                 // fast path kFastCoverRows: one segment whose outline covers the clip's rows whole
-                composite(false, p.stroke, alpha);
+                composite(false, p.stroke, 1.f, alpha);
                 dotScale_ = 1.f;
                 sampling_ = combining_ = false;
                 return;
@@ -2243,7 +2245,7 @@ private:
             }
             if (p.strokeShade) { shade_ = prepShade(p.strokeShade, M); if (!shade_) { discard(); return; } }
             wideOp_ = wdev < 1.f && hw >= 0.5f * vpx_ - 1e-6f;  // drawn wider than it is: its samples are not its shape
-            composite(false, p.stroke, alpha);
+            composite(false, p.stroke, 1.f, alpha);
             wideOp_ = false;
             sampling_ = combining_ = false;
             shade_ = nullptr;
@@ -2526,7 +2528,7 @@ private:
             }
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
-            composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
+            composite(false, isStroke ? p.stroke : p.fill, 1.f, thinAlpha);
             sampling_ = combining_ = false;
             shade_ = nullptr;
         };
@@ -4820,14 +4822,17 @@ private:
         rmax_ = -1;
     }
 
-    void composite(bool eo, uint32_t color, float alpha) {
+    // alpha: the element's opacity besides its colour's; cov: coverage that thins it without being opacity (a line
+    // narrower than a pixel, fine dashes drawn solid at their mean). In a knockout group coverage is shape: the
+    // element replaces what is below in proportion to it, where opacity only changes what it replaces it with.
+    void composite(bool eo, uint32_t color, float alpha, float cov = 1.f) {
         const Clip& cl = clips_.back();
         alpha *= (color >> 24) / 255.f;
         const uint8_t* mk = cl.mask >= 0 ? pool_[size_t(cl.mask)].data() : nullptr;
         int cx0 = cl.x0, cx1 = cl.x1, cy0 = cl.y0 - Y0_, cy1 = cl.y1 - Y0_;
         auto rowPtr = [&](int r) { return rowAt(Y0_ + r); };
         const bool plain = mode_ == kBlendNormal && !grp_;
-        alpha = elementAlpha(alpha);
+        alpha = elementAlpha(alpha) * cov;
         const bool sink = sinking();
         // A fill of a clip chain (fast path): where it covers pixels whole and the clip is whole, it writes its
         // colour whatever was there (as Normal at alpha 1 does, on the page or in the page's own layer), so they
@@ -6832,8 +6837,7 @@ private:
         std::vector<MaskBuf> pool;
         int pendingFrom;
     };
-    // Forms drawn inside forms: as deep as the interpreter nests them (its stack guard cuts runaway nesting first).
-    static constexpr int kListDepth = 64;
+    static constexpr int kListDepth = kRasterListDepth;
     // Layers: as deep as the lists nest groups. A layer is one band of pixels, allocated on first use. While a soft
     // mask is drawn, no deeper than 32: a mask whose group draws the masked content again draws it twice at each
     // such level, and its cost doubles with every level the limit allows.
@@ -9862,7 +9866,8 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         });
     }
     BoxPlan boxPlan;
-    {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.
+    {   // Decode the visible images at the needed resolution, in parallel, before the bands: those of the page and
+        // those of the forms and groups it draws, at the matrices the bands draw them at.
         struct LevelJob {
             ImageEntry* first;
             float second, u, v;  // need, and along the columns and the rows
@@ -9929,10 +9934,72 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             if (!boxPlan.images.at(ie).page) boxPlan.images.at(ie).page = true, bjobs.push_back(ie);
         }
         boxPlan.share(opt.imageBoxBytes ? opt.imageBoxBytes : BoxPlan::kPageBytes, std::min(T, nb));
+        // The images of the forms and groups the page draws, but for those reduced by the box fast path (above).
+        auto image = [&](const DL& l, const Cmd& c, const Mat& M) {
+            if (c.b >= pd.images.size() || !pd.images[c.b]) return;
+            ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
+            Mat IM = l.mats[c.a].mul(M);
+            if (BoxGrid g; boxed(ie, IM, g)) return;
+            float need = float(std::max(std::hypot(IM.a, IM.b) / std::max(1, ie->w), std::hypot(IM.c, IM.d) / std::max(1, ie->h)));
+            int denom = ie->denomFor(need);
+            if (ie->tiledAt(denom)) {
+                float vr[4] = {0, 0, float(vp.w), float(vp.h)};
+                int tr[4];
+                if (visibleTiles(*ie, denom, IM, vr, tr)) tjobs.push_back({ie, denom, tr[0], tr[1], tr[2], tr[3]});
+            } else {
+                float needU, needV;
+                axisNeeds(IM, *ie, needU, needV);
+                jobs.push_back({ie, need, needU, needV});
+            }
+        };
+        // Which lists draw an image, themselves or in a list they draw (memo: -1 unknown, 0 no, 1 yes).
+        std::vector<int8_t> drawsImage(pd.dls.size(), -1);
+        std::function<bool(uint32_t, int)> hasImage = [&](uint32_t k, int depth) -> bool {
+            if (drawsImage[k] >= 0) return drawsImage[k] != 0;
+            drawsImage[k] = 0;  // a list that draws itself draws nothing more
+            bool yes = false;
+            for (const Cmd& c : pd.dls[k].cmds)
+                if ((c.op == Op::Image && c.b < pd.images.size() && pd.images[c.b]) ||
+                    (c.op == Op::Instance && c.b < pd.dls.size() && depth < kRasterListDepth && hasImage(c.b, depth + 1))) {
+                    yes = true;
+                    break;
+                }
+            drawsImage[k] = int8_t(yes);
+            return yes;
+        };
+        int budget = 1 << 14;  // lists walked: a form drawn thousands of times is left to the bands
+        std::function<void(const DL&, const Cmd&, const Mat&, int)> list = [&](const DL& l, const Cmd& c, const Mat& M, int depth) {
+            if (c.b >= pd.dls.size() || depth > kRasterListDepth || pd.hidden(c, opt.ocgHidden) || --budget < 0) return;
+            if (validBox(l.box(c))) {
+                const DevBox b = xfBox(M, l.box(c));
+                if (b.y1 <= 0 || b.y0 >= float(vp.h) || b.x1 <= 0 || b.x0 >= float(vp.w)) return;
+            }
+            if (!hasImage(c.b, depth + 1)) return;
+            const Mat M2 = l.mats[c.a].mul(M);
+            const DL& sub = pd.dls[c.b];
+            for (const Cmd& s : sub.cmds) {
+                if (s.op == Op::Image && !pd.hidden(s, opt.ocgHidden)) image(sub, s, M2);
+                else if (s.op == Op::Instance) list(sub, s, M2, depth + 1);
+            }
+        };
+        std::vector<uint32_t> forms;  // each top-level form once, though several bands draw it
+        for (auto& bin : bins)
+            for (uint32_t i : bin)
+                if (d.cmds[i].op == Op::Instance) forms.push_back(i);
+        std::sort(forms.begin(), forms.end());
+        forms.erase(std::unique(forms.begin(), forms.end()), forms.end());
+        for (uint32_t i : forms) list(d, d.cmds[i], vp.m, 0);
         std::sort(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return std::tie(a.ie, a.denom) < std::tie(b.ie, b.denom); });
         tjobs.erase(std::unique(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return a.ie == b.ie && a.denom == b.denom; }), tjobs.end());
-        std::sort(jobs.begin(), jobs.end());
-        jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) { return a.first == b.first; }), jobs.end());
+        // One job per decode: an image drawn at two sizes may need two. Of those asking for the same one, the
+        // finest, which adds the halvings only when every band drawing it would.
+        std::sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
+            const int da = a.first->denomFor(a.second), db = b.first->denomFor(b.second);
+            return a.first != b.first ? a.first < b.first : da != db ? da < db : b < a;
+        });
+        jobs.erase(std::unique(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
+            return a.first == b.first && a.first->denomFor(a.second) == b.first->denomFor(b.second);
+        }), jobs.end());
         // Largest first: the longest decode starts at once and the small ones fill the other threads.
         std::stable_sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
             return int64_t(a.first->w) * a.first->h > int64_t(b.first->w) * b.first->h;
@@ -9963,11 +10030,50 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     std::thread gpuThread;
     if (!planes.empty()) gpuThread = std::thread([&] { Band::fillPlanes(planes, shadings, gpuStop); });
     auto t1 = clk::now();
-    // Bands are taken largest list first, so that the long ones start at once and the short ones fill the
-    // threads at the end. Each band's pixels are its own: the order changes no pixel.
+    // Bands are taken largest first, so that the long ones start at once and the short ones fill the threads at
+    // the end. Each band's pixels are its own: the order changes no pixel. A band is as large as its list or, on
+    // pages of up to kWeighed commands with those of the forms placed in them, as what these draw in it: a form
+    // is one command however much it holds.
+    static constexpr size_t kWeighed = size_t(1) << 15;
+    std::vector<double> weight(static_cast<size_t>(nb));
+    for (int b = 0; b < nb; ++b) weight[size_t(b)] = double(bins[size_t(b)].size());
+    if (T > 1 && nb > 2 && ncand <= kWeighed && pd.dls.size() > 1) {
+        std::vector<double> sum(static_cast<size_t>(nb), 0.0);
+        size_t left = kWeighed;
+        auto weigh = [&](auto& self, const DL& l, const Mat& m, int depth, const uint32_t* some, size_t n, int top, int end) -> bool {
+            if (n > left || depth > 16) return false;
+            left -= n;
+            for (size_t k = 0; k < n; ++k) {
+                const Cmd& c = l.cmds[some ? some[k] : k];
+                if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
+                if (pd.hidden(c, opt.ocgHidden)) continue;
+                int b0 = top, b1 = end;
+                if (validBox(l.box(c))) {
+                    const DevBox bx = xfBox(m, l.box(c));
+                    if (bx.x1 <= 0 || bx.x0 >= float(vp.w) || bx.y1 <= 0 || bx.y0 >= float(vp.h)) continue;
+                    b0 = std::max(b0, bandOf(bx.y0));
+                    b1 = bx.y1 < float(vp.h) ? std::min(b1, bandOf(bx.y1)) : b1;
+                    if (b0 > b1) continue;
+                }
+                double w = 8;
+                if (c.op == Op::Instance) {
+                    if (c.b >= pd.dls.size() || c.a >= l.mats.size()) continue;
+                    const DL& sub = pd.dls[c.b];
+                    if (!self(self, sub, l.mats[c.a].mul(m), depth + 1, nullptr, sub.cmds.size(), b0, b1)) return false;
+                } else if (c.op == Op::Path) {
+                    w += double(c.b) / double(b1 - b0 + 1);  // its pieces, spread over the bands it crosses
+                } else if (c.op == Op::Glyphs) {
+                    w += double(c.b & 0xffff);
+                }
+                for (int b = b0; b <= b1; ++b) sum[size_t(b)] += w;
+            }
+            return true;
+        };
+        if (weigh(weigh, d, vp.m, 0, useIx ? visible.data() : nullptr, ncand, 0, nb - 1)) weight = std::move(sum);
+    }
     std::vector<int> order(static_cast<size_t>(nb));
     for (int b = 0; b < nb; ++b) order[size_t(b)] = b;
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bins[size_t(a)].size() > bins[size_t(b)].size(); });
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return weight[size_t(a)] > weight[size_t(b)]; });
     std::atomic<int> next{0};
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
@@ -10042,6 +10148,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     if (st) {
         *st = {};
         st->imagePasses = boxPlan.passes;
+        st->firstBand = nb > 0 ? order[0] : 0;
         for (auto& s : sts) {
             st->imagePasses += s.imagePasses;
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->fastPointGroups += s.fastPointGroups;

@@ -2608,6 +2608,61 @@ std::string nestedPage(Nest kind, int n) {
 
 }  // namespace
 
+TEST_CASE("c api: groups are blended point by point by default, from the mean colour under the compat bit") {
+    // A group composited with Difference over strips a fifth of a pixel wide.
+    std::string strips = "0 0 0 RG 0.1 w", over = "1 1 1 RG 0.12 w";
+    for (int i = 0; i < 200; ++i) {
+        char seg[80];
+        snprintf(seg, sizeof seg, " %.3f 0 m %.3f 40 l", 0.2 * i + 0.05, 0.2 * i + 0.05);
+        strips += seg;
+        snprintf(seg, sizeof seg, " %.3f 0 m %.3f 40 l", 0.2 * i + 0.11, 0.2 * i + 0.11);
+        over += seg;
+    }
+    PdfBuilder pb;
+    pb.add("<< /Type /Catalog /Pages 2 0 R >>");
+    pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /XObject << /F0 5 0 R >> >> >>");
+    pb.add(streamObj("", "1 g 0 0 40 40 re f /F0 Do"));
+    pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency /I true >> "
+                     "/Resources << /XObject << /F1 6 0 R /F2 7 0 R >> /ExtGState << /D << /BM /Difference >> >> >>",
+                     "/F2 Do /D gs /F1 Do"));
+    pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency /I true >>", over + " S"));
+    pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 40]", "1 g 0 0 40 40 re f " + strips + " S"));
+    const std::string pdf = pb.build();
+    lp_context* ctx = nullptr;
+    CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
+    const double m[6] = {1, 0, 0, -1, 0, 40};
+    auto draw = [&](lp_document* doc) {
+        lp_page* page = nullptr;
+        CHECK(lp_page_load(doc, 0, nullptr, &page) == LP_OK);
+        std::vector<uint32_t> px = page ? render(page, 40, 40, m, 2) : std::vector<uint32_t>{};
+        lp_page_close(page);
+        return px;
+    };
+    auto open = [&](const lp_open_options* o) -> lp_document* {
+        lp_document* doc = nullptr;
+        CHECK(lp_document_open_memory(ctx, pdf.data(), pdf.size(), o, nullptr, nullptr, &doc) == LP_OK);
+        CHECK(doc != nullptr);
+        if (doc) CHECK(lp_document_set_strict(doc, LP_STRICT_POINT_BLEND) == LP_OK);
+        return doc;
+    };
+    lp_document* doc = open(nullptr);
+    REQUIRE(doc);
+    const std::vector<uint32_t> full = draw(doc);
+    REQUIRE(!full.empty());
+    CHECK(lp_document_strict(doc) == LP_STRICT_POINT_BLEND);
+    // On by default; LP_COMPAT_POINT_BLEND_MEAN blends from each pixel's mean colour unless the strict bit is set.
+    CHECK(lp_document_set_strict(doc, 0) == LP_OK);
+    CHECK(draw(doc) == full);
+    CHECK(lp_document_set_compat(doc, LP_COMPAT_POINT_BLEND_MEAN) == LP_OK);
+    const std::vector<uint32_t> mean = draw(doc);
+    CHECK(mean != full);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_POINT_BLEND) == LP_OK);
+    CHECK(draw(doc) == full);
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+}
+
 TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a small stack") {
     // 512 KB: what a secondary thread has on macOS. Larger frames get a larger stack.
     const size_t stack = RELEASE_FRAMES ? size_t(512) << 10 : size_t(16) << 20;
@@ -2709,7 +2764,7 @@ TEST_CASE("c api: compatibility switches are set at open, by size, and on the do
     lp_page_close(after);
     CHECK(lp_document_set_strict(doc, 0) == LP_OK);
     // Unknown bits are refused and change nothing.
-    CHECK(lp_document_set_compat(doc, 2) == LP_ERR_ARGUMENT);
+    CHECK(lp_document_set_compat(doc, 4) == LP_ERR_ARGUMENT);
     CHECK(lp_document_set_compat(doc, LP_COMPAT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
     CHECK(lp_document_compat(doc) == LP_COMPAT_IGNORE_DEFAULT_COLORSPACES);
     CHECK(lp_document_set_compat(nullptr, 0) == LP_ERR_ARGUMENT);
@@ -2728,7 +2783,7 @@ TEST_CASE("c api: compatibility switches are set at open, by size, and on the do
     CHECK(!green(after));
     lp_page_close(after);
     lp_document_close(doc);
-    CHECK(LP_COMPAT_ALL == 1);
+    CHECK(LP_COMPAT_ALL == 3);
     // Options from before 'compat' (the size up to 'strict') open with none, whatever the field holds.
     o.size = uint32_t(offsetof(lp_open_options, compat));
     CHECK(open(&o, &doc) == LP_OK);
@@ -2741,7 +2796,7 @@ TEST_CASE("c api: compatibility switches are set at open, by size, and on the do
     lp_document_close(doc);
     // Unknown bits at open are refused.
     lp_open_options_init(&o);
-    o.compat = 2;
+    o.compat = 4;
     CHECK(open(&o, &doc) == LP_ERR_ARGUMENT);
     CHECK(doc == nullptr);
     lp_context_destroy(ctx);

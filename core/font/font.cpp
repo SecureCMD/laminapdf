@@ -543,6 +543,22 @@ const BuiltinEncoding* builtinFor(const std::string& name) {
     if (low.find("symbol") != std::string::npos) return &kSymbol;
     return nullptr;
 }
+
+// What to ask the installed fonts for a name that stands for Symbol or ZapfDingbats; nothing for a font that only has
+// the word in its name ("ITC Symbol", "Segoe UI Symbol"). They come in one style.
+FontQuery builtinQuery(const BuiltinEncoding* b, const std::string& name) {
+    FontQuery q = parseFontName(name, false, false);
+    const std::string key = b == &kSymbol ? "symbol" : "zapfdingbats";
+    if (q.familyKey != key && (b == &kSymbol || q.familyKey != "itc" + key)) return {};
+    q.familyKey = key;
+    q.psKey = b == &kSymbol ? key : "zapfdingbatsitc";  // as the face itself gives it: settled by its file alone
+    return q;
+}
+
+// Whether a face is that font: it has the standard glyph names.
+bool isBuiltin(const BuiltinEncoding* b, FT_Face f) {
+    return FT_HAS_GLYPH_NAMES(f) && FT_Get_Name_Index(f, b == &kSymbol ? "universal" : "a1") != 0;
+}
 }  // namespace
 
 // ---------------------------------------------------------------- FontProgram
@@ -672,7 +688,7 @@ uint32_t FontProgram::gidFor(uint32_t code) {
         }
         uint32_t u = 0;
         if (builtin_) {
-            if (nm.empty() || nm == "apple") return 0;  // unused codes; a glyph no free font has
+            if (nm.empty() || (nm == "apple" && installed_.empty())) return 0;  // unused codes; a glyph no free font has
             // a substitute with the standard glyph names (a1, a2...): the glyph of that name
             if (FT_HAS_GLYPH_NAMES(f))
                 if (FT_UInt g = FT_Get_Name_Index(f, nm.c_str())) return g;
@@ -945,7 +961,7 @@ uint16_t FontProgram::slotFor(uint32_t code, float pdfWidth) {
     }
     float fit[2];
     uint32_t piece = 0;  // a piece of a standard font fitted to its extent (the code, in the key)
-    if (builtin_ && substituted_ && code < 256)
+    if (builtin_ && substituted_ && code < 256 && (installed_.empty() || (gid & kFallbackGid)))
         if (const uint32_t c = builtin_->code(names_[code]))
             if (const int16_t* pc = builtin_->piece(c)) {
                 piece = c;
@@ -1048,15 +1064,24 @@ void* FontStore::openInstalled(const SystemFace& f) {
 }
 
 std::string FontStore::installedFor(const std::string& baseName, int flags) {
-    if (!system_ || baseName.empty() || builtinFor(baseName)) return {};
+    if (!system_ || baseName.empty()) return {};
     std::string low = baseName;
     std::transform(low.begin(), low.end(), low.begin(), ::tolower);
     auto has = [&](const char* w) { return low.find(w) != std::string::npos; };
     const bool bold = (flags & (1 << 18)) || has("bold") || has("black") || has("heavy") || has("demi") || has("impact");
     const bool italic = (flags & 64) || has("italic") || has("oblique");
-    const FontQuery q = parseFontName(baseName, bold, italic);
+    const BuiltinEncoding* b = builtinFor(baseName);
+    const FontQuery q = b ? builtinQuery(b, baseName) : parseFontName(baseName, bold, italic);
+    if (q.psKey.empty() && q.familyKey.empty()) return {};
     const std::vector<SystemFace> faces = system_->candidates(q);
     const SystemFace* sf = pickFace(faces, q);
+    if (sf && b) {
+        std::lock_guard<std::mutex> lk(mu_);
+        FT_Face f = FT_Face(openInstalled(*sf));
+        const bool is = f && isBuiltin(b, f);
+        if (f) FT_Done_Face(f);
+        if (!is) return {};
+    }
     return sf ? sf->psName : std::string();
 }
 
@@ -1265,18 +1290,24 @@ std::shared_ptr<FontProgram> FontStore::get(Document& doc, const Dict* fd) {
         }
     }
     P.embeddedDamaged_ = namesProgram && !face;
-    // The font itself, installed on the device, when the store may use installed fonts. Not Symbol or
-    // ZapfDingbats drawn from their own encodings (their codes are no text).
-    if (!face && system_ && !P.builtin_ && !P.name_.empty()) {
-        const FontQuery q = parseFontName(P.name_, (P.style_ & FontProgram::kBold) != 0,
-                                          (P.style_ & FontProgram::kItalic) != 0);
-        const std::vector<SystemFace> faces = system_->candidates(q);
-        if (const SystemFace* sf = pickFace(faces, q))
-            if ((face = FT_Face(openInstalled(*sf))) != nullptr) {
-                P.substituted_ = true;
-                P.truetype_ = true;
-                P.installed_ = sf->psName;
-            }
+    // The font itself, installed on the device, when the store may use installed fonts.
+    if (!face && system_ && !P.name_.empty()) {
+        const FontQuery q = P.builtin_ ? builtinQuery(P.builtin_, P.name_)
+                                       : parseFontName(P.name_, (P.style_ & FontProgram::kBold) != 0,
+                                                       (P.style_ & FontProgram::kItalic) != 0);
+        const bool ask = !q.psKey.empty() || !q.familyKey.empty();
+        const std::vector<SystemFace> faces = ask ? system_->candidates(q) : std::vector<SystemFace>();
+        const SystemFace* sf = pickFace(faces, q);
+        if (sf) face = FT_Face(openInstalled(*sf));
+        if (face && P.builtin_ && !isBuiltin(P.builtin_, face)) {
+            FT_Done_Face(face);
+            face = nullptr;
+        }
+        if (face) {
+            P.substituted_ = true;
+            P.truetype_ = true;
+            P.installed_ = sf->psName;
+        }
     }
     // A standard Adobe CJK font named without a collection to go by: the one it is made for.
     if (!face && P.cid_ && !P.coll_) P.coll_ = uint8_t(collectionOfFontName(P.name_));

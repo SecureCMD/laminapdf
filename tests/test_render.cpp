@@ -1733,6 +1733,7 @@ TEST_CASE("render: contents past the page's budget of decoded bytes are left out
     b.add(streamObj("", "1 0 0 rg 60 60 30 30 re f"));
     b.add("[4 0 R " + refs + "6 0 R]");
     const std::string pdf = b.build();
+    leyenda::g_maxPageSaves = ~uint64_t(0);  // 10 million saves: past their own budget
     const Rendered whole = render(pdf);
     CHECK(whole.pd.dropped == 0);
     CHECK(near(whole.at(75, 25), 255, 0, 0));
@@ -1748,8 +1749,51 @@ TEST_CASE("render: contents past the page's budget of decoded bytes are left out
         CHECK_MSG(r.pd.st.contentBytes <= (uint64_t(17) << 20), how);
     }
     leyenda::g_maxPageContent = kMaxPageContent;
+    leyenda::g_maxPageSaves = kMaxPageSaves;
     leyenda::g_parLexMode = 0;
     CHECK(droppedNames(kDropContentSize) == "content-size");
+}
+
+TEST_CASE("render: a page past its budgets of operators and saves stops at the same operator in parallel") {
+    // 400 squares in four colours, a form of ten squares placed 31 times (read once: about 1 350 operators in
+    // all), and 33 saves. With the budgets lowered, the page stops part way, and read in segments it stops at the
+    // same operator as read at once.
+    std::string s;
+    for (int i = 0; i < 400; ++i) {
+        const std::string x = std::to_string(i % 20 * 5), y = std::to_string(i / 20 * 5);
+        s += std::string(i % 4 == 0 ? "1 0 0 rg " : i % 4 == 1 ? "0 0 1 rg " : i % 4 == 2 ? "0 1 0 rg " : "0 g ");
+        s += x + " " + y + " 4 4 re f\n";
+        if (i % 13 == 0) s += "q 1 0 0 1 " + x + " " + y + " cm /F Do Q\n";
+    }
+    std::string form;
+    for (int k = 0; k < 10; ++k) form += std::to_string(k) + " 0 1 1 re f ";
+    const std::string pdf = onePage(s + "q Q q Q 1 1 0 rg 0 0 100 100 re f", "/XObject << /F 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Form /BBox [0 0 10 1]", form)});
+    const Rendered whole = render(pdf);
+    CHECK(whole.pd.dropped == 0);
+    struct Budget { uint64_t ops, saves; };
+    for (const Budget b : {Budget{777, ~uint64_t(0)}, Budget{~uint64_t(0), 20}, Budget{1200, ~uint64_t(0)}}) {
+        leyenda::g_maxPageOps = b.ops;
+        leyenda::g_maxPageSaves = b.saves;
+        leyenda::g_parLexMode = 2;
+        leyenda::g_parInterpMode = 2;
+        const Rendered one = render(pdf);
+        const std::string what = "budget " + std::to_string(b.ops) + " / " + std::to_string(b.saves);
+        CHECK_MSG(one.ok && (one.pd.dropped & kDropContentSize) != 0, what);
+        CHECK_MSG(one.px != whole.px, what);
+        leyenda::g_parLexMode = 1;
+        leyenda::g_parInterpMode = 1;
+        for (const uint32_t ops : {3u, 17u, 200u}) {
+            leyenda::g_parInterpOps = ops;
+            const Rendered par = render(pdf);
+            CHECK_MSG(par.ok && par.px == one.px && par.pd.dropped == one.pd.dropped,
+                      what + ", " + std::to_string(ops) + " operators a segment");
+        }
+        leyenda::g_parInterpOps = 0;
+    }
+    leyenda::g_maxPageOps = kMaxPageOps;
+    leyenda::g_maxPageSaves = kMaxPageSaves;
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
 }
 
 TEST_CASE("render: form XObject drawn twice") {

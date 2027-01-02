@@ -264,6 +264,27 @@ TEST_CASE("document: repair of broken cross-reference data") {
     if (d2) CHECK_EQ(d2->pageCount(), 2u);
 }
 
+TEST_CASE("document: blanks between the stream keyword and its end of line are not data") {
+    const std::string z = zlibCompress("0 0 m 10 10 l S");
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>");
+    const std::string flate = "<< /Filter /FlateDecode /Length " + std::to_string(z.size()) + " >> stream";
+    for (const char* eol : {" \r\n", "\t\n", "  \t \r", "\r\n", "\n", "\r"}) b.add(flate + eol + z + "\r\nendstream");  // 4 to 9
+    b.add("<< /Length 9999 /Filter /FlateDecode >> stream \r\n" + z + "\r\nendstream");  // 10
+    // /Length holds: the data may have the closing keyword in it, and start with blanks or an end of line of its own.
+    b.add("<< /Length 18 >> stream \r\n(a endstream b) Tj\nendstream");  // 11
+    b.add("<< /Length 5 >> stream \n \n q \nendstream");                 // 12
+    std::string err;
+    auto d = openStr(b.build(), err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    for (uint32_t n = 4; n <= 10; ++n) CHECK_EQ(decodeStr(*d, refTo(n, 0)), std::string("0 0 m 10 10 l S"));
+    CHECK_EQ(decodeStr(*d, refTo(11, 0)), std::string("(a endstream b) Tj"));
+    CHECK_EQ(decodeStr(*d, refTo(12, 0)), std::string(" \n q "));
+}
+
 TEST_CASE("document: wrong stream length, filter chains, image filters") {
     PdfBuilder b;
     b.add("<< /Type /Catalog /Pages 2 0 R >>");

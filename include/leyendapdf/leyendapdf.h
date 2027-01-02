@@ -163,8 +163,9 @@ enum {
                                        /* there, up to 2^24 operators (with it, 2^27)                               */
     LP_STRICT_POINT_BLEND = 16,        /* groups with a blend mode that is not linear (Darken, Difference, the non- */
                                        /* separable modes...) over detail finer than a pixel are blended point by   */
-                                       /* point, at 8 x 8 points per pixel, rather than from each pixel's mean      */
-                                       /* colour: closer to the infinitely fine result, slower. Read at render time */
+                                       /* point, at up to 32 x 32 points per pixel, rather than from each pixel's   */
+                                       /* mean colour: closer to the infinitely fine result, slower. Read at render */
+                                       /* time                                                                       */
     LP_STRICT_ALL = 31
 };
 
@@ -186,6 +187,13 @@ typedef struct lp_open_options {
                            /* when 'size' reaches it.                                                          */
     uint32_t compat;       /* LP_COMPAT_* bits (default 0: none); unknown bits give LP_ERR_ARGUMENT. Read only   */
                            /* when 'size' reaches it.                                                          */
+    size_t point_texture_bytes; /* memory a page's point-sampled groups (LP_STRICT_POINT_BLEND) may take for their */
+                           /* textures, in bytes (default 0: 512 MB). A page that would need more draws them with */
+                           /* fewer points or coarser textures. Read only when 'size' reaches it.              */
+    double point_work;     /* work a page's point-sampled groups may take, in points evaluated (default 0: 4e11, */
+                           /* some 20 s of a desktop CPU). A page that would need more draws them with fewer     */
+                           /* points, or some of them from each pixel's mean colour. Read only when 'size'      */
+                           /* reaches it.                                                                       */
 } lp_open_options;
 
 LP_API void lp_open_options_init(lp_open_options* options);
@@ -209,6 +217,9 @@ LP_API void lp_document_close(lp_document* doc);
    new bits; pages already loaded keep theirs. Unknown bits give LP_ERR_ARGUMENT. */
 LP_API lp_status lp_document_set_strict(lp_document* doc, uint32_t bits);
 LP_API uint32_t lp_document_strict(const lp_document* doc);
+/* The limits of point-sampled groups (lp_open_options.point_texture_bytes and point_work; 0: the default) for the
+   renders that start after the call. */
+LP_API lp_status lp_document_set_point_limits(lp_document* doc, size_t texture_bytes, double work);
 /* The LP_COMPAT_* bits pages are loaded with, as for lp_document_set_strict. */
 LP_API lp_status lp_document_set_compat(lp_document* doc, uint32_t bits);
 LP_API uint32_t lp_document_compat(const lp_document* doc);

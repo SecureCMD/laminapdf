@@ -70,9 +70,13 @@ struct RasterOptions {
     // (strict profile, kStrictPointBlend). Off by default: they are blended from each pixel's mean colour, as
     // other readers do.
     bool pointGroups = false;
-    // Bytes the textures of a page's point-sampled groups may take (0: the default, 128 MB). When they would take
+    // Bytes the textures of a page's point-sampled groups may take (0: the default, 512 MB). When they would take
     // more, the page decides before its bands which of them are made (Band::pointThreshold).
     size_t pointBytes = 0;
+    // Work a page's point-sampled groups may take, in the units of their estimates (Band::pointThreshold; 0: the
+    // default, about 20 s of a desktop CPU). A page that would need more draws them with fewer points, or some of
+    // them as before.
+    double pointWork = 0;
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;

@@ -6739,6 +6739,26 @@ TEST_CASE("render: an inline image in ASCII base-85 ends at its end-of-data mark
     CHECK(near(r.at(87, 25), 0xd5, 0xd5, 0xd5, 8));
 }
 
+TEST_CASE("render: an LZW inline image ends at its end-of-data code") {
+    // A red LZW image over the page, then a comment holding a byte outside ASCII after its EI, then a blue
+    // square: the square is drawn. Both code-width changes, with abbreviated and full key names.
+    std::string red;
+    for (int k = 0; k < 64; ++k) red += std::string("\xff\0\0", 3);
+    const struct {
+        int early;
+        const char* keys;
+    } cases[] = {{1, "/F /LZW"}, {1, "/F [/LZW] /DP [<< /EarlyChange 1 >>]"},
+                 {0, "/F /LZW /DP << /EarlyChange 0 >>"}, {0, "/Filter /LZWDecode /DecodeParms << /EarlyChange 0 >>"}};
+    for (const auto& k : cases) {
+        const std::string ops = std::string("q 100 0 0 100 0 0 cm BI /W 8 /H 8 /BPC 8 /CS /RGB ") + k.keys + " ID " +
+                                leyenda::test::lzwEncode(red, k.early) + " EI %\xf1\n Q\n0 0 1 rg 20 20 60 60 re f";
+        Rendered r = render(onePage(ops));
+        CHECK_MSG(r.ok, k.keys);
+        CHECK_MSG(near(r.at(50, 50), 0, 0, 255, 3), k.keys);  // the square
+        CHECK_MSG(near(r.at(5, 5), 255, 0, 0, 3), k.keys);    // the image
+    }
+}
+
 TEST_CASE("render: small round dots cover the area of their discs") {
     // 400 zero-length round-capped strokes 1.6 units wide (1.6 px), 2 units apart: each a disc of 2.01 px, half
     // of the 40 x 40 px they sit in. A disc this small is drawn as a polygon of few vertices (a diamond covers

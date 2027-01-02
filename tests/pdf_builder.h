@@ -11,6 +11,69 @@
 
 namespace leyenda::test {
 
+// LZW as LZWDecode reads it: a clear-table code first, variable code width, an end-of-data code last unless
+// 'eod' is false. 'early': the /EarlyChange the data is for.
+inline std::string lzwEncode(const std::string& in, int early = 1, bool eod = true) {
+    std::string out;
+    uint32_t buf = 0;
+    int nb = 0, bits = 9, next = 258;
+    auto put = [&](int code) {
+        buf = (buf << bits) | uint32_t(code);
+        nb += bits;
+        while (nb >= 8) {
+            nb -= 8;
+            out.push_back(char((buf >> nb) & 0xff));
+        }
+        buf &= (1u << nb) - 1;
+    };
+    auto width = [&] {  // the decoder's table is one entry behind the encoder's
+        const int sz = next - 1 + early;
+        bits = sz >= 2048 ? 12 : sz >= 1024 ? 11 : sz >= 512 ? 10 : 9;
+    };
+    std::vector<std::pair<int, int>> keys;  // (prefix code, byte) of entries 258...
+    auto find = [&](int prefix, int byte) {
+        for (size_t k = 0; k < keys.size(); ++k)
+            if (keys[k].first == prefix && keys[k].second == byte) return int(258 + k);
+        return -1;
+    };
+    put(256);
+    int w = -1;
+    for (unsigned char c : in) {
+        if (w < 0) {
+            w = c;
+            continue;
+        }
+        const int f = find(w, c);
+        if (f >= 0) {
+            w = f;
+            continue;
+        }
+        put(w);
+        if (next < 4093) {
+            keys.push_back({w, c});
+            ++next;
+            width();
+        } else {  // full: start again
+            put(256);
+            keys.clear();
+            next = 258;
+            bits = 9;
+        }
+        w = c;
+    }
+    if (w >= 0) put(w);
+    if (eod) {
+        // The decoder has added an entry for the last code; the end code is written at the width that follows.
+        if (w >= 0 && next < 4093) {
+            ++next;
+            width();
+        }
+        put(257);
+    }
+    if (nb) out.push_back(char((buf << (8 - nb)) & 0xff));
+    return out;
+}
+
 inline std::string zlibCompress(const std::string& in) {
     uLongf n = compressBound(uLong(in.size()));
     std::string out(n, '\0');

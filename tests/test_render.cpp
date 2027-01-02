@@ -4605,6 +4605,22 @@ TEST_CASE("render: pattern cells below two pixels inside a turned pattern") {
     CHECK(sd < 3);
 }
 
+TEST_CASE("render: a tiny pattern cell half filled with another tiny pattern shows the part of it that it holds") {
+    // Cells far smaller than a pixel. The inner pattern is blue on its left half and green on its right one; the outer
+    // cell, as large, fills only its left half with it: red and blue, no green. Then with the inner cell moved by half.
+    for (const bool moved : {false, true}) {
+        const Rendered r = render(onePage(
+            "1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f", "/Pattern << /P 5 0 R >>", "",
+            {streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 "
+                       "/Resources << /Pattern << /Q 6 0 R >> >> /Matrix [.04 0 0 .04 0 0]", "/Pattern cs /Q scn 0 0 .5 1 re f"),
+             streamObj("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >>" +
+                           std::string(moved ? " /Matrix [1 0 0 1 .5 0]" : ""),
+                       "0 0 1 rg 0 0 .5 1 re f 0 1 0 rg .5 0 .5 1 re f")}));
+        CHECK(r.ok);
+        CHECK(near(r.at(50, 50), 128, moved ? 128 : 0, moved ? 0 : 128, 3) && near(r.at(7, 81), 128, moved ? 128 : 0, moved ? 0 : 128, 3));
+    }
+}
+
 TEST_CASE("render: a turned pattern nested in a turned pattern is filtered once") {
     // Cells of 8 units turned 30 degrees, each a red square on stripes from a pattern turned 30 degrees more: drawn at
     // 200 px, the picture stays near the same page drawn 4 times finer and box-reduced (a nested tile filtered on

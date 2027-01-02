@@ -5019,7 +5019,15 @@ private:
             }
             return &t;
         }
-        if (avgMode_ || cellSamples < kAverageBelow) {
+        // In a cell drawn to average it, a pattern whose own cells are not small there is drawn as it is: the parts of
+        // it that the cell shows need not average as the whole does. One with patterns of its own goes by its average.
+        bool meanOnly = avgMode_;
+        if (avgMode_ && cellSamples >= kAverageBelow) {
+            std::vector<uint16_t> kids;
+            tilingKids(S, kids);
+            meanOnly = !kids.empty();
+        }
+        if (meanOnly || cellSamples < kAverageBelow) {
             t.tw = t.th = 1;
             t.spanX = float(ax); t.spanY = float(ay);
             t.px.assign(1, averageOf(S, ref));
@@ -5051,8 +5059,12 @@ private:
             t.th *= f;
         }
         if (!nestedRoom(int64_t(t.tw) * t.th)) {
-            t.tw = t.th = 0;
-            return nullptr;
+            t.tw = t.th = avgMode_ ? 1 : 0;
+            if (!avgMode_) return nullptr;
+            t.spanX = float(ax); t.spanY = float(ay);
+            t.smooth = false;
+            t.px.assign(1, averageOf(S, ref));
+            return &t;
         }
         // Cells this small make a texture: thin lines in them keep their true coverage instead of being
         // drawn a pixel wide in every copy, which would darken the whole fill.

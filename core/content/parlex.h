@@ -109,6 +109,7 @@ public:
     double ms = 0;            // decoding time
     uint64_t bytes = 0;
     bool missing = false, damaged = false;
+    bool cut = false;  // the rest of the contents was left out: past g_maxPageContent decoded bytes
 
     static constexpr size_t kChunk = size_t(1) << 20;
     static constexpr size_t kOverlap = size_t(64) << 10;  // of the next chunk's bytes, read to finish a group

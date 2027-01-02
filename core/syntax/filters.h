@@ -14,6 +14,18 @@ namespace leyenda {
 
 // The most bytes one filter produces from one stream; output beyond it is dropped and counted as damage.
 constexpr size_t kMaxDecoded = size_t(1) << 30;
+// The most bytes of a page's contents decoded in all (its streams, however often the contents name them): the
+// rest of the contents is left out (kDropContentSize). About 8 times the largest seen in real documents.
+constexpr uint64_t kMaxPageContent = uint64_t(3) << 29;
+// kMaxPageContent, lowered in tests.
+extern uint64_t g_maxPageContent;
+// The most operators a page runs, and the most of them that save the graphics state (q), its forms, patterns and
+// glyphs included: the rest is left out (kDropContentSize). Over 8 times the most seen on a real page (16.2
+// million and 725 000).
+constexpr uint64_t kMaxPageOps = uint64_t(1) << 27;
+constexpr uint64_t kMaxPageSaves = uint64_t(1) << 23;
+// kMaxPageOps and kMaxPageSaves, lowered in tests.
+extern uint64_t g_maxPageOps, g_maxPageSaves;
 // The most bytes of an object stream, from one object's start, inflated to read that object (other than a
 // stream); an object longer than that is kept as far as it was read, and counted as damage.
 constexpr size_t kMaxStreamObject = size_t(1) << 24;

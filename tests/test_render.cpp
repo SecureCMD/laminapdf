@@ -3565,7 +3565,9 @@ TEST_CASE("render: content left out at a limit is reported") {
         forms.push_back(streamObj(head, k == 199 ? "0 0 1 1 re f" : "/F Do"));
         groups.push_back(streamObj(head + " /Group << /S /Transparency /I true >>", k == 199 ? "0 0 1 1 re f" : "0 0 50 50 re f /G gs /F Do"));
     }
-    CHECK(render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", forms)).pd.dropped == 0);
+    const Rendered whole = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", forms));
+    CHECK(whole.pd.dropped == 0);
+    CHECK(whole.st.dropped == 0);
     Rendered r = render(onePage("/F Do", "/XObject << /F 5 0 R >>", "", groups));
     CHECK(r.ok);
     CHECK(r.pd.dropped == 0);

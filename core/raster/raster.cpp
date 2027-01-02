@@ -826,7 +826,11 @@ private:
                 pendingFrom_ = std::min(pendingFrom_, int(clips_.size()));
                 break;
             case Op::Instance: {
-                if (depth > kListDepth || c.b >= pd_.dls.size()) return;
+                if (c.b >= pd_.dls.size()) return;
+                if (depth > kListDepth) {  // lists nested past what is drawn: reported, as the interpreter's limits are
+                    st.dropped |= groupOf(c) ? kDropGroupDepth : kDropFormDepth;
+                    return;
+                }
                 if (test && validBox(d.box(c))) {
                     DevBox b = xfBox(M, d.box(c));
                     if (b.y1 + 2 <= Y0_ || b.y0 - 2 >= Y1_ || b.x1 + 2 <= 0 || b.x0 - 2 >= W_) return;

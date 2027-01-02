@@ -2825,6 +2825,85 @@ private:
         return color_->resolve(*o);
     }
 
+    // Q: back to the state last saved, and to its clips.
+    void restoreState(Ctx& c) {
+        if (c.stack.empty()) return;
+        if (const auto rb = c.stack.back().rebuild) {  // the clips it had, below which a mask was replaced
+            popClips(c, rb->from);
+            DL& dl = out_.dls[c.dl];
+            dl.cmds.push_back(rb->smask);
+            out_.st.clips++;
+            c.gs.clipDepth = rb->from + 1;
+            for (const ClipCopy& cp : rb->clips) pushCopy(c, cp);
+            c.stack.back().rebuild = nullptr;
+        }
+        popClips(c, c.stack.back().clipDepth);
+        c.gs = c.stack.back();
+        c.stack.pop_back();
+    }
+
+    // Whether content with these resources may set a soft mask or end the one it inherits: an ExtGState with /SMask,
+    // here or in a form without a group drawn from here (a group's own is its own affair).
+    bool setsMask(const Dict* res, int depth = 0) {
+        if (!res || depth > 64) return false;
+        if (auto it = setsMask_.find(res); it != setsMask_.end()) return it->second;
+        if (setsMask_.size() >= 4096) return false;
+        setsMask_.emplace(res, false);  // also what a cycle finds
+        bool sets = false;
+        const Obj* eg = res->get("ExtGState");
+        if (const Dict* egd = eg ? doc_.resourceDictOf(*eg) : nullptr)
+            for (const auto& [name, v] : egd->v) {
+                const Dict* d = doc_.resourceDictOf(v);
+                if ((sets = d && d->get("SMask"))) break;
+            }
+        const Obj* xo = sets ? nullptr : res->get("XObject");
+        if (const Dict* xod = xo ? doc_.resourceDictOf(*xo) : nullptr)
+            for (const auto& [name, v] : xod->v) {
+                const Obj f = doc_.resolve(v);
+                const Obj* sub = f.t == ObjType::Strm ? f.s->dict->get("Subtype") : nullptr;
+                if (!sub || !doc_.resolve(*sub).isName("Form") || f.s->dict->get("Group")) continue;
+                const Obj* fr = f.s->dict->get("Resources");
+                if ((sets = fr && setsMask(doc_.dictOf(*fr), depth + 1))) break;
+            }
+        setsMask_[res] = sets;
+        return sets;
+    }
+    std::unordered_map<const Dict*, bool> setsMask_;
+
+    // A form without a group that may end or replace the soft mask in effect where it is placed (it inherits the
+    // graphics state): drawn in place, with the mask taken from under the clips and pushed again inside the form's
+    // own, where its content can end it. False, having done nothing, when the mask cannot be taken out, or once such
+    // forms have run kMaskFormOps operators (drawn in place, forms that each draw the next many times multiply).
+    static constexpr uint64_t kMaskFormOps = uint64_t(1) << 18;
+    uint64_t maskFormOps_ = 0, maskFormStart_ = 0;
+    int maskForms_ = 0;                  // such forms being drawn
+    const Cmd* formMask_ = nullptr;      // for run(): the mask to push first
+    LEYENDA_NOINLINE bool formUnderMask(Ctx& c, const Stream* s, const Dict* fres, const double* bb, const Mat& fm, uint16_t xocg) {
+        if (maskFormOps_ + (maskForms_ ? out_.st.ops - maskFormStart_ : 0) > kMaskFormOps) return false;
+        const Cmd mask = c.gs.smaskCmd;
+        c.stack.push_back(c.gs);
+        replaceBuriedMask(c);
+        if (c.gs.smaskDepth > 0) {
+            c.stack.pop_back();
+            return false;
+        }
+        if (!maskForms_++) maskFormStart_ = out_.st.ops;
+        {
+            auto g0 = std::make_unique<GState>(c.gs);  // not on the stack: a level of nesting
+            g0->ctm = fm.mul(c.gs.ctm);
+            g0->clipLevel = g0->clipDepth;
+            g0->ocgBase = xocg;
+            coverRun_ = coveredFlag(c) != 0;
+            formMask_ = &mask;
+            runForm(s, fres, c.dl, *g0, c.depth + 1, bb, g0->ctm);
+            formMask_ = nullptr;
+            coverRun_ = false;
+        }
+        if (!--maskForms_) maskFormOps_ += out_.st.ops - maskFormStart_;
+        restoreState(c);
+        return true;
+    }
+
     void formXObject(Ctx& c, uint64_t key, const Obj& so, const Dict* sd, uint16_t xocg) {
         if (c.depth > maxDepth_ || deepSpent(c)) {
             out_.dropped |= kDropFormDepth;
@@ -2870,6 +2949,12 @@ private:
                 if (const Obj* i = gd->get("I")) gi.isolated = doc_.resolve(*i).t == ObjType::Bool && doc_.resolve(*i).b;
                 if (const Obj* k = gd->get("K")) gi.knockout = doc_.resolve(*k).t == ObjType::Bool && doc_.resolve(*k).b;
             }
+        }
+        if (!group && c.gs.smaskDepth > 0 && mode_ == Mode::Normal && setsMask(fres)) {
+            activeForms_.push_back(key);
+            const bool drawn = formUnderMask(c, so.s, fres, hasBB ? bb : nullptr, fm, xocg);
+            activeForms_.pop_back();
+            if (drawn) return;
         }
         // A group composites as a whole with the alpha and blend mode in effect at the Do; inside it they
         // start at 1 / Normal (11.6.6). Inlined forms keep the per-object approximation.
@@ -4676,6 +4761,14 @@ private:
         c.ocg = g0.ocgBase;
         c.depth = depth;
         c.baseClip = baseClip;
+        if (formMask_) {
+            c.gs.smaskCmd = *formMask_;
+            formMask_ = nullptr;
+            out_.dls[dl].cmds.push_back(c.gs.smaskCmd);
+            out_.st.clips++;
+            c.gs.smaskGen = ++clipGen_;
+            c.gs.smaskDepth = ++c.gs.clipDepth;
+        }
         const uint8_t* end = p + n;
         // Nested runs (forms, patterns, soft masks) may start while the caller is still reading its
         // operands, e.g. a TJ array whose glyphs are filled with a tiling pattern: keep them intact.
@@ -4876,20 +4969,7 @@ private:
                 }
                 break;
             case K("Q"):
-                if (!c.stack.empty()) {
-                    if (const auto rb = c.stack.back().rebuild) {  // the clips it had, below which a mask was replaced
-                        popClips(c, rb->from);
-                        DL& dl = out_.dls[c.dl];
-                        dl.cmds.push_back(rb->smask);
-                        out_.st.clips++;
-                        c.gs.clipDepth = rb->from + 1;
-                        for (const ClipCopy& cp : rb->clips) pushCopy(c, cp);
-                        c.stack.back().rebuild = nullptr;
-                    }
-                    popClips(c, c.stack.back().clipDepth);
-                    c.gs = c.stack.back();
-                    c.stack.pop_back();
-                }
+                restoreState(c);
                 break;
             case K("cm"): {
                 Mat m{num(0), num(1), num(2), num(3), num(4), num(5)};

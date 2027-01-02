@@ -1012,11 +1012,10 @@ private:
     uint16_t internDash(std::vector<float> key) {
         auto it = dashIdx_.find(key);
         if (it != dashIdx_.end()) return it->second;
-        if (out_.dashes.size() >= 65535 || dashLengths_ + key.size() > kMaxDashTotal) {
+        if (out_.dashes.size() >= 65535) {
             out_.dropped |= kDropDashCount;
             return 0;
         }
-        dashLengths_ += key.size();
         DashPattern dp;
         dp.phase = key[0];
         dp.len.assign(key.begin() + 1, key.end());
@@ -1025,10 +1024,6 @@ private:
         dashIdx_.emplace(std::move(key), idx);
         return idx;
     }
-    // Lengths read from one dash array, and kept for all the page's patterns together: beyond them a pattern is drawn solid.
-    static constexpr uint32_t kMaxDashLengths = 1u << 16;
-    static constexpr size_t kMaxDashTotal = size_t(1) << 24;
-    size_t dashLengths_ = 0;
     // PDF 8.4.3.6: an empty array means solid; odd counts repeat; all zero is invalid (treated as solid).
     static void setDash(GState& g, const std::vector<float>& arr, float phase) {
         g.dashUser.clear();
@@ -5404,7 +5399,7 @@ private:
             case K("d"): {
                 std::vector<float> arr;
                 if (nops_ > 0 && ops_[0].k == 4)
-                    for (uint32_t i = 0; i < ops_[0].an && i < kMaxDashLengths; ++i)
+                    for (uint32_t i = 0; i < ops_[0].an && i < 64; ++i)
                         if (arr_[ops_[0].a0 + i].k == 0) arr.push_back(float(arr_[ops_[0].a0 + i].n));
                 setDash(g, arr, float(num(1)));
                 break;
@@ -6009,7 +6004,7 @@ private:
                 Obj da = doc_.resolve(v.a->v[0]);
                 std::vector<float> arr;
                 if (da.t == ObjType::Arr)
-                    for (size_t i = 0; i < da.a->v.size() && i < kMaxDashLengths; ++i) arr.push_back(float(doc_.resolve(da.a->v[i]).num()));
+                    for (size_t i = 0; i < da.a->v.size() && i < 64; ++i) arr.push_back(float(doc_.resolve(da.a->v[i]).num()));
                 setDash(g, arr, float(doc_.resolve(v.a->v[1]).num()));
             }
         }

@@ -11147,6 +11147,63 @@ constexpr const char* kTenth = "0.1 0 0 0.1 0 0 cm 1 J 1 j 3 w 0.2 0.4 0.7 rg 0.
 
 }  // namespace
 
+TEST_CASE("render: contents of a few hundred KB read on several threads make the same page") {
+    // From 256 KB as stored: paths, curves, text, clips and state saved and restored, in every order. The list and
+    // the pixels are those of one thread; a little under that size, and with fewer than four threads, one thread
+    // reads it.
+    uint32_t seed = 5;
+    auto rnd = [&](uint32_t k) { seed = seed * 1664525u + 1013904223u; return std::to_string(int((seed >> 12) % k)); };
+    auto contents = [&](size_t bytes) {
+        std::string c;
+        int open = 0;
+        while (c.size() < bytes) {
+            switch ((seed >> 20) % 7) {
+                case 0: c += rnd(100) + " " + rnd(100) + " m " + rnd(100) + " " + rnd(100) + " l " + rnd(100) + " " + rnd(100) + " l f\n"; break;
+                case 1: c += rnd(100) + " " + rnd(100) + " m " + rnd(100) + " " + rnd(100) + " " + rnd(100) + " " + rnd(100) + " " + rnd(100) + " " + rnd(100) + " c S\n"; break;
+                case 2: c += "0." + rnd(10) + " 0." + rnd(10) + " 0." + rnd(10) + " rg " + rnd(3) + " w\n"; break;
+                case 3: c += "BT /F1 " + rnd(9) + " Tf " + rnd(90) + " " + rnd(90) + " Td (a\\)b" + rnd(99) + ") Tj ET\n"; break;
+                case 4: if (open < 6) { c += "q 1 0 0 1 " + rnd(3) + " 0 cm\n"; ++open; } else rnd(2); break;
+                case 5: if (open > 0) { c += "Q\n"; --open; } else rnd(2); break;
+                default: c += rnd(100) + " " + rnd(100) + " 9 5 re f*\n"; if (open) c += "0 0 90 9" + rnd(9) + " re W n\n"; break;
+            }
+        }
+        for (; open > 0; --open) c += "Q ";
+        return c;
+    };
+    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    // The same list but for the numbers of the paints: a segment brings its own, equal ones among them.
+    auto sameBut = [](const PageDL& x, PageDL y) {
+        if (x.dls[0].cmds.size() != y.dls[0].cmds.size()) return false;
+        for (size_t i = 0; i < x.dls[0].cmds.size(); ++i) {
+            const Cmd& c = x.dls[0].cmds[i];
+            Cmd& d = y.dls[0].cmds[i];
+            if (c.op == Op::Path || c.op == Op::Glyphs) {
+                const Paint &p = x.paints[c.paint], &q = y.paints[d.paint];
+                if (p.fill != q.fill || p.stroke != q.stroke || p.width != q.width || p.cap != q.cap || p.join != q.join || p.dash != q.dash || p.pen != q.pen) return false;
+                d.paint = c.paint;
+            }
+        }
+        y.paints.resize(x.paints.size());  // compared above
+        return sameList(x, y);
+    };
+    const bool four = ThreadLimit::threads(4) >= 4;
+    struct Case { size_t bytes; bool split; };
+    for (const Case& k : {Case{200 << 10, false}, Case{400 << 10, true}, Case{(kSlowBuild ? 600 : 1500) << 10, true}}) {
+        const std::string pdf = onePage(contents(k.bytes), res);
+        g_parLexMode = 2;
+        const Rendered one = render(pdf);
+        g_parLexMode = 0;
+        const Rendered a = render(pdf);
+        const std::string what = std::to_string(k.bytes >> 10) + " KB, segments " + std::to_string(a.pd.st.contentSegs);
+        CHECK_EQ(one.pd.st.contentSegs, uint64_t(0));
+        CHECK_MSG((a.pd.st.contentSegs > 0) == (k.split && four), what);
+        CHECK_MSG(a.px == one.px, what);
+        CHECK_MSG(sameBut(a.pd, one.pd), what);
+        const ThreadLimit few(3);
+        CHECK_EQ(render(pdf).pd.st.contentSegs, uint64_t(0));
+    }
+}
+
 TEST_CASE("render: clouds of tiny shapes draw the same with and without their fast path") {
     const auto dot = [](int x, int y, int) { return at(x, y) + " m " + at(x, y) + " l S\n"; };
     const auto rect = [](int x, int y, int i) { return at(x, y) + " " + at(3 + i % 9, 2 + i % 7) + " re f\n"; };

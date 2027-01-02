@@ -62,7 +62,7 @@ constexpr size_t kSplitVertices = size_t(1) << 12;  // lattice vertices from whi
 constexpr size_t kMaxLatticeVertices = size_t(1) << 25;  // lattice vertices (type 5): 400 MB with its levels
 
 bool g_lexOnly = false;
-int g_parLexMode = 0;       // parallel lexing of very large page contents: 0 automatic, 1 always, 2 never
+int g_parLexMode = 0;       // parallel lexing of large page contents: 0 automatic, 1 always, 2 never
 size_t g_parLexChunk = 0;   // its chunk size (0: the default; small in tests)
 uint64_t g_maxPageContent = kMaxPageContent;
 uint64_t g_maxPageOps = kMaxPageOps;
@@ -607,7 +607,7 @@ private:
                 g.ctm = ctm;
                 g.fillCS = g.strokeCS = &g_gray;
                 defaultColour(g);
-                runParallel(std::move(streams), pg.resources, g);
+                runParallel(std::move(streams), compressed < ParallelLexer::kLarge, pg.resources, g);
                 inContents_ = false;
                 return;
             }
@@ -4822,6 +4822,9 @@ private:
     bool parInterp_ = false;  // segments may be cut
     uint32_t segOps_ = 32768;  // operators per segment
     uint32_t serialRun_ = 0;   // operators run here since the last segment
+    // Contents that need this thread every few hundred operators (optional content, pattern colours) would wait
+    // for a tiny segment each time: after one that ends early the next takes twice the operators to begin.
+    uint32_t serialWait_ = 1;
     MaskClipCopies maskClips_;  // left by the segments in place, until the page's thread takes them
     int aborts_ = 0;           // segments in a row that had to be run here
     size_t maxSegs_ = 4;
@@ -4881,6 +4884,7 @@ private:
         }
         Segment* sp = s.get();
         s->seq = segSeq_++;
+        ++out_.st.contentSegs;
         {
             std::lock_guard<std::mutex> lk(pool_->mu);
             if (opt_.compact) {
@@ -5352,6 +5356,7 @@ private:
                 seg_->add(&ch, uint32_t(i));
                 if ((++cancelTick_ & 1023) == 0 && poll(ch.endOf(g))) cancelled_ = true;
                 if (seg_->ops >= segOps_) {
+                    serialWait_ = 1;
                     const bool clean = canCut(c);
                     if (clean || canCutPath(c)) {
                         resolvePoints(c);
@@ -5370,17 +5375,22 @@ private:
                 return;
             }
         }
-        if (seg_) settleSegments(c);
+        if (seg_) {
+            if (seg_->ops < segOps_ / 8) serialWait_ = std::min(serialWait_ * 2, 32u);
+            settleSegments(c);
+        }
         if (g.op == K("BT")) c.knockAhead = knockBT;
         replay(c, ch, g);
-        if (parInterp_ && ++serialRun_ >= std::max(1u, segOps_ / 32) && canCut(c) && !cancelled_) {
+        if (parInterp_ && ++serialRun_ >= std::max(1u, segOps_ / 32) * serialWait_ && canCut(c) && !cancelled_) {
             serialRun_ = 0;
             openSegment(c);
         }
     }
 
-    void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
-        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress ? &contentProgress_ : nullptr,
+    // mid: contents under ParallelLexer::kLarge, cut smaller.
+    void runParallel(std::vector<const Stream*> streams, bool mid, const Dict* res, const GState& g0) {
+        const size_t chunk = g_parLexChunk ? g_parLexChunk : mid ? ParallelLexer::kMidChunk : 0;
+        ParallelLexer pl(doc_, std::move(streams), chunk, opt_.progress ? &contentProgress_ : nullptr,
                          (opt_.fastPaths & kFastNumbers) != 0, (opt_.fastPaths & kFastFlateBytes) != 0);
         ParWindow win(pl);
         parLex_ = &pl;
@@ -5400,6 +5410,7 @@ private:
         parInterp_ = !serial_ && g_parInterpMode != 2 && plane_ < 0 && !g_lexOnly;
         if (parInterp_) {
             pool_ = &pool;
+            if (mid) segOps_ = 16384;
             if (g_parInterpOps) segOps_ = g_parInterpOps;
             const unsigned hw = unsigned(ThreadLimit::threads(1024));
             const unsigned n = g_parInterpMode == 1 ? std::max(2u, std::min(4u, hw / 2)) : std::min(4u, hw / 2);

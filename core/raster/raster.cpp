@@ -1315,7 +1315,7 @@ private:
                 size_t live = 0;
                 auto scan = [&](auto& edges, auto&& start, auto&& put) {
                     auto* E = edges.data();
-                    while (next < edges.size() && E[next].s0 <= sl) E[nlive++] = E[next++];
+                    while (next < edges.size() && int(E[next].s0) <= sl) E[nlive++] = E[next++];
                     start();
                     for (size_t i = 0; i < nlive; ++i) {
                         const auto e = E[i];

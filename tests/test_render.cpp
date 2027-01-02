@@ -5158,7 +5158,7 @@ TEST_CASE("render: thin fills along a pixel axis") {
 
 // A TrueType program of 'n' glyphs, glyph 'square' a square over the em and the others empty, with the given
 // 'cmap' and 'post' tables.
-static std::string squareTrueType(int n, int square, const std::string& cmap, const std::string& post) {
+static std::string squareTrueType(int n, int square, const std::string& cmap, const std::string& post, const std::string& name = {}) {
     auto u16 = [](std::string& o, uint32_t v) { o += char(v >> 8); o += char(v & 0xff); };
     auto u32 = [&](std::string& o, uint32_t v) { u16(o, v >> 16); u16(o, v & 0xffff); };
     std::string head, hhea, maxp, hmtx, loca, glyf;
@@ -5184,6 +5184,7 @@ static std::string squareTrueType(int n, int square, const std::string& cmap, co
     }
     std::vector<std::pair<std::string, std::string>> t = {{"cmap", cmap}, {"glyf", glyf}, {"head", head}, {"hhea", hhea},
                                                           {"hmtx", hmtx}, {"loca", loca}, {"maxp", maxp}, {"post", post}};
+    if (!name.empty()) t.insert(t.end() - 1, {"name", name});
     std::string out;
     u32(out, 0x10000); u16(out, uint16_t(t.size())); u16(out, 128); u16(out, 3); u16(out, 0);
     const uint32_t off = 12 + 16 * uint32_t(t.size());
@@ -5922,6 +5923,56 @@ TEST_CASE("fonts: installed fonts by PostScript name, then family and style") {
     CHECK_EQ(installed("LiberationMono", 1, true), std::string("LiberationMono"));
     CHECK_EQ(installed("FooSans", 32, true), std::string());               // not installed: the substitute
     CHECK_EQ(installed("LiberationSerif-Bold", 2, false), std::string());  // installed fonts off
+}
+
+// A file of a folder of installed fonts: one glyph, the square, by this name and for this character.
+static void writeSquareFont(const std::filesystem::path& to, const std::string& family, const std::string& psName,
+                            const std::string& glyph, uint16_t ch) {
+    std::string cmap, post, name, text;
+    be16(cmap, 0); be16(cmap, 1); be16(cmap, 3); be16(cmap, 1); be32(cmap, 12);
+    cmap += cmapFormat4({{ch, 1}});
+    be32(post, 0x20000); be32(post, 0); be16(post, 0); be16(post, 0); be32(post, 0);
+    for (int i = 0; i < 4; ++i) be32(post, 0);
+    be16(post, 2); be16(post, 0); be16(post, 258);  // .notdef, and a name of its own
+    post += char(glyph.size()); post += glyph;
+    be16(name, 0); be16(name, 3); be16(name, 6 + 3 * 12);
+    for (const auto& [id, v] : {std::pair{1, family}, {2, std::string("Regular")}, {6, psName}}) {
+        be16(name, 1); be16(name, 0); be16(name, 0); be16(name, uint32_t(id));
+        be16(name, uint32_t(v.size())); be16(name, uint32_t(text.size()));
+        text += v;
+    }
+    const std::string ttf = squareTrueType(2, 1, cmap, post, name + text);
+    std::ofstream(to, std::ios::binary).write(ttf.data(), std::streamsize(ttf.size()));
+}
+
+TEST_CASE("fonts: Symbol and ZapfDingbats installed are drawn with their own files") {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "leyenda-installed-symbol-fonts";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "own");
+    std::filesystem::create_directories(dir / "other");
+    writeSquareFont(dir / "own" / "Symbol.ttf", "Symbol", "Symbol", "universal", 0x2200);
+    writeSquareFont(dir / "own" / "ZapfDingbats.ttf", "Zapf Dingbats", "ZapfDingbatsITC", "a1", 0x2701);
+    writeSquareFont(dir / "other" / "Symbol.ttf", "Symbol", "Symbol", "percent", 0x25);  // another font of that name
+    const auto drawn = [&](const std::string& font, const std::string& code, const char* folder) {
+        RenderSetup rs;
+        if (*folder) rs.systemFonts = folderFontSource((dir / folder).string());
+        Rendered r = render(onePage("BT /F1 50 Tf 10 20 Td <" + code + "> Tj ET", "/Font << /F1 5 0 R >>", "",
+                                    {"<< /Type /Font /Subtype /Type1 /BaseFont /" + font + " >>"}), rs);
+        CHECK(r.ok);
+        CHECK(r.pd.fonts.size() == 1 && r.pd.fonts[0]);
+        if (r.pd.fonts.size() != 1 || !r.pd.fonts[0]) return std::string("?");
+        int ink = 0;  // in the square, which the file's glyph fills
+        for (int y = 40; y < 78; ++y)
+            for (int x = 12; x < 32; ++x) ink += R(r.at(x, y)) < 128;
+        CHECK((ink == 38 * 20) == !r.pd.fonts[0]->installed().empty());
+        return r.pd.fonts[0]->installed();
+    };
+    for (const char* name : {"Symbol", "SymbolMT", "Symbol,Bold"}) CHECK_EQ(drawn(name, "22", "own"), std::string("Symbol"));
+    for (const char* name : {"ZapfDingbats", "ITCZapfDingbats"}) CHECK_EQ(drawn(name, "21", "own"), std::string("ZapfDingbatsITC"));
+    CHECK_EQ(drawn("Symbol", "22", ""), std::string());            // installed fonts off
+    CHECK_EQ(drawn("Symbol", "22", "other"), std::string());       // not that font, for all its name
+    CHECK_EQ(drawn("ItcSymbol-Book", "22", "own"), std::string());  // another family
+    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("fonts: this platform's installed fonts answer by name") {

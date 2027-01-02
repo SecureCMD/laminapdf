@@ -6377,6 +6377,43 @@ TEST_CASE("render: a colour image under a finer soft mask scales up the same on 
     CHECK(one.px == eight.px);
 }
 
+TEST_CASE("render: bands drawn beside a large image's decode give the same page on any number of threads") {
+    // A large image is decoded on a thread of its own while the bands that do not draw it go on: the page must not
+    // depend on which gets there first, and a decode that fails or is refused must not leave a band waiting.
+    const int w = 1024, h = 768;  // over the size that gets a thread of its own
+    std::string px(size_t(w) * h * 3, '\0');
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int k = 0; k < 3; ++k) px[size_t((y * w + x) * 3 + k)] = char((x * (k + 1) + y * (3 - k) + ((x ^ y) >> k)) & 0xff);
+    const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /Im1 6 0 R >> >>",
+                                       "/Im1 Do");
+    const std::string good = streamObj("/Type /XObject /Subtype /Image /Width 1024 /Height 768 /ColorSpace /DeviceRGB "
+                                       "/BitsPerComponent 8", px);
+    const std::string broken = streamObj("/Type /XObject /Subtype /Image /Width 1024 /Height 768 /ColorSpace /DeviceRGB "
+                                         "/BitsPerComponent 8 /Filter /FlateDecode", std::string(4096, '\x5a'));
+    const std::string refused = streamObj("/Type /XObject /Subtype /Image /Width 90000 /Height 90000 /ColorSpace /DeviceRGB "
+                                          "/BitsPerComponent 8", px);
+    // The image in a form over the top half, stripes over the whole page: every band has work of its own.
+    std::string content = "q 100 0 0 50 0 50 cm /Fm1 Do Q";
+    for (int i = 0; i < 20; ++i)
+        content += " " + std::to_string(0.05 * i) + " " + std::to_string(1 - 0.05 * i) + " 0.5 rg 0 " + std::to_string(5 * i) +
+                   " 100 2.5 re f";
+    for (const std::string* image : {&good, &broken, &refused}) {
+        auto draw = [&](int threads) {
+            const leyenda::ThreadLimit limit(threads);
+            RenderSetup rs;
+            rs.width = 1000;
+            rs.threads = threads;
+            return render(onePage(content, "/XObject << /Fm1 5 0 R >>", "", {form, *image}), rs);
+        };
+        const Rendered one = draw(1), three = draw(3), eight = draw(8);
+        CHECK(one.ok);
+        CHECK(one.w == 1000);
+        CHECK(one.px == three.px);
+        CHECK(one.px == eight.px);
+    }
+}
+
 TEST_CASE("render: JPEG images whose frame height is unknown or larger than the image's") {
     std::string j = jpegOf(16, 16, 1, {60}, JCS_GRAYSCALE, JCS_GRAYSCALE);
     size_t sof = j.find("\xff\xc0");

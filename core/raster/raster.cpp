@@ -9627,6 +9627,42 @@ private:
     bool stop_ = false;
 };
 
+// Decodes of at least this many pixels are worth a thread of their own beside the pool (SideJob).
+constexpr int64_t kSideDecodePx = int64_t(1) << 19;
+
+// One job on a thread of its own, beside the pool, joined by finish() or when it goes out of scope. finish()
+// throws again what the job threw (out of memory). A thread that cannot be started leaves the job to the caller.
+// The job must not use WorkerPool: its workers may be waiting on what the job holds.
+class SideJob {
+public:
+    template <class F>
+    void start(const F& f) {
+        try {
+            t_ = std::thread([this, f, limit = ThreadLimit::current()] {
+                const ThreadLimit keep(limit);
+                try {
+                    f();
+                } catch (...) {
+                    err_ = std::current_exception();
+                }
+            });
+        } catch (const std::system_error&) {
+            f();
+        }
+    }
+    void finish() {
+        if (t_.joinable()) t_.join();
+        if (err_) std::rethrow_exception(std::exchange(err_, nullptr));
+    }
+    ~SideJob() {
+        if (t_.joinable()) t_.join();
+    }
+
+private:
+    std::thread t_;
+    std::exception_ptr err_;
+};
+
 // The density of the page's thin strokes (Band::markThinDensity): their length per ThinDenShare::kCell-px cell,
 // smoothed over 3 x 3 cells, as a share of the cell. Only strokes thinner than a pixel and wider than zero,
 // in one piece and not of thousands of segments (those are judged on their own); curves by their control
@@ -9867,6 +9903,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             for (int b; (b = nextBin.fetch_add(1)) < nb;) withClips(bins[size_t(b)]);
         });
     }
+    SideJob side;  // the page's largest decode, when large: beside the rest (joined after the bands)
     BoxPlan boxPlan;
     {   // Decode the visible images at the needed resolution, in parallel, before the bands: those of the page and
         // those of the forms and groups it draws, at the matrices the bands draw them at.
@@ -10006,6 +10043,25 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         std::stable_sort(jobs.begin(), jobs.end(), [](auto& a, auto& b) {
             return int64_t(a.first->w) * a.first->h > int64_t(b.first->w) * b.first->h;
         });
+        // The largest, when large, on a thread of its own: the other images and then the bands go on beside it,
+        // and a band that draws it waits for it on the image's lock. A level holds the same pixels whoever makes
+        // it and whenever; a decode that fails or is refused leaves the image unsupported for every band alike.
+        // Its other sizes go with it: on the pool they would only wait for it. The tiles and the box levels stay
+        // before the bands: those are made by region, and their pixels could depend on the region asked first.
+        if (T > 1 && !jobs.empty() && int64_t(jobs[0].first->w) * jobs[0].first->h >= kSideDecodePx) {
+            ImageEntry* const ie = jobs[0].first;
+            const auto mine = std::stable_partition(jobs.begin(), jobs.end(), [&](const LevelJob& j) { return j.first == ie; });
+            std::vector<LevelJob> own(jobs.begin(), mine);
+            jobs.erase(jobs.begin(), mine);
+            const uint32_t fast = opt.fastPaths;
+            const std::atomic<bool>* const cancel = opt.cancel;
+            side.start([own = std::move(own), fast, cancel] {
+                for (const LevelJob& j : own) {
+                    if (cancel && cancel->load(std::memory_order_relaxed)) break;
+                    j.first->level(j.second, j.u, j.v, fast);
+                }
+            });
+        }
         std::atomic<size_t> nj{0};
         size_t total = bjobs.size() + jobs.size() + tjobs.size();
         auto dec = [&] {
@@ -10142,6 +10198,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         sts[size_t(t)] = band.st;
     };
     WorkerPool::get().run(T, work);
+    side.finish();
     if (gpuThread.joinable()) {
         gpuStop.store(true, std::memory_order_relaxed);
         gpuThread.join();

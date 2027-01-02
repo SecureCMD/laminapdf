@@ -8414,7 +8414,9 @@ private:
     static constexpr int kTileSSLarge = 2;           // the same for cells of kTextureBelow px or more
     static constexpr double kTileSSMaxPx = 1 << 22;  // and at most this many tile px
     static constexpr double kAverageBelow = 2;  // samples: smaller pattern cells are drawn in their average colour
-    static constexpr int kAverageSide = 32;     // px per side when drawing a cell to average it
+    // px per side when drawing a cell to average it: at 32, a disc a few px across already loses area to its
+    // flattening, and nested levels add the loss of each to the colour of the next
+    static constexpr int kAverageSide = 64;
     static constexpr double kTextureBelow = 16;  // px: thin lines in smaller cells keep their true coverage
     static constexpr double kDirectAbove = 512;  // px: larger cells are drawn over the view, not per period
     std::map<std::tuple<uint32_t, double, double, double, double, double, double, int, int, int, int>, Tile> direct_;

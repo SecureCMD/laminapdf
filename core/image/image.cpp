@@ -4,6 +4,7 @@
 #include "image/box_sums.h"
 #include "image/image.h"
 #include "cpu/thread_limit.h"
+#include "image/for_rows.h"
 #include "image/jpx.h"
 #include "cpu/whole.h"
 #include "color/cmyk.h"
@@ -958,40 +959,47 @@ bool ImageEntry::decodeJpx(const std::vector<uint8_t>& raw, int denom, const int
             lut[k] = color_->toRGBA(cs, &v);
         }
     const CmykGrid* grid = cmyk8 ? &color_->cmykFor(cs) : nullptr;
+    const bool general = !one && !rgb8 && !cmyk8;
     std::vector<float> fl;
-    if (!one && !rgb8 && !cmyk8) fl.resize(size_t(ji.w) * size_t(comps));
-    for (int y = 0; y < ji.h; ++y) {
-        const uint8_t* row = &ji.px[size_t(y) * size_t(ji.w) * size_t(sc)];
-        uint32_t* o = &out.px[size_t(y) * size_t(ji.w)];
-        if (one) {
-            for (int x = 0; x < ji.w; ++x) o[x] = lut[sample(row + size_t(x) * size_t(sc), 0)];
-        } else if (rgb8) {
-            for (int x = 0; x < ji.w; ++x) {
-                const uint8_t* sp = row + size_t(x) * size_t(sc);
-                o[x] = uint32_t(sample(sp, 0)) | uint32_t(sample(sp, 1)) << 8 | uint32_t(sample(sp, 2)) << 16 | 0xff000000u;
-            }
-        } else if (cmyk8) {
-            uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
-            uint32_t lastOut = 0;
-            for (int x = 0; x < ji.w; ++x) {
-                const uint8_t* sp = row + size_t(x) * size_t(sc);
-                const uint32_t c = sample(sp, 0), m = sample(sp, 1), yy = sample(sp, 2), k = sample(sp, 3);
-                const uint32_t key = c | m << 8 | yy << 16 | k << 24;
-                if (key != lastIn) lastIn = key, lastOut = grid->toRGBA(c, m, yy, k);
-                o[x] = lastOut;
-            }
-        } else {
-            for (int x = 0; x < ji.w; ++x)
-                for (int c = 0; c < comps; ++c) {
-                    const int sv = sample(row + size_t(x) * size_t(sc), c);
-                    fl[size_t(x) * size_t(comps) + size_t(c)] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+    if (general) fl.resize(size_t(ji.w) * size_t(comps));
+    auto rows = [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* row = &ji.px[size_t(y) * size_t(ji.w) * size_t(sc)];
+            uint32_t* o = &out.px[size_t(y) * size_t(ji.w)];
+            if (one) {
+                for (int x = 0; x < ji.w; ++x) o[x] = lut[sample(row + size_t(x) * size_t(sc), 0)];
+            } else if (rgb8) {
+                for (int x = 0; x < ji.w; ++x) {
+                    const uint8_t* sp = row + size_t(x) * size_t(sc);
+                    o[x] = uint32_t(sample(sp, 0)) | uint32_t(sample(sp, 1)) << 8 | uint32_t(sample(sp, 2)) << 16 | 0xff000000u;
                 }
-            color_->row(cs, fl.data(), ji.w, o);
+            } else if (cmyk8) {
+                uint64_t lastIn = ~uint64_t(0);  // matches no 32-bit key
+                uint32_t lastOut = 0;
+                for (int x = 0; x < ji.w; ++x) {
+                    const uint8_t* sp = row + size_t(x) * size_t(sc);
+                    const uint32_t c = sample(sp, 0), m = sample(sp, 1), yy = sample(sp, 2), k = sample(sp, 3);
+                    const uint32_t key = c | m << 8 | yy << 16 | k << 24;
+                    if (key != lastIn) lastIn = key, lastOut = grid->toRGBA(c, m, yy, k);
+                    o[x] = lastOut;
+                }
+            } else {
+                for (int x = 0; x < ji.w; ++x)
+                    for (int c = 0; c < comps; ++c) {
+                        const int sv = sample(row + size_t(x) * size_t(sc), c);
+                        fl[size_t(x) * size_t(comps) + size_t(c)] = indexed ? float(sv) : float(sv) * (1.f / 255.f);
+                    }
+                color_->row(cs, fl.data(), ji.w, o);
+            }
+            if (alpha)
+                for (int x = 0; x < ji.w; ++x)
+                    o[x] = (o[x] & 0x00ffffffu) | uint32_t(row[size_t(x) * size_t(sc) + size_t(ji.info.alpha)]) << 24;
         }
-        if (alpha)
-            for (int x = 0; x < ji.w; ++x)
-                o[x] = (o[x] & 0x00ffffffu) | uint32_t(row[size_t(x) * size_t(sc) + size_t(ji.info.alpha)]) << 24;
-    }
+    };
+    // Each row depends on its own samples only: tables, RGB and CMYK rows are converted in bands of rows on several
+    // threads, with the same result. Other spaces go through the colour store, one row after another.
+    if (general) rows(0, ji.h);
+    else forRows(ji.h, int64_t(ji.w) * ji.h, rows);
     return true;
 }
 

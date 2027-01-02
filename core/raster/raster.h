@@ -73,6 +73,10 @@ struct RasterOptions {
     // Bytes the textures of a page's point-sampled groups may take (0: the default, 128 MB). When they would take
     // more, the page decides before its bands which of them are made (Band::pointThreshold).
     size_t pointBytes = 0;
+    // The most the levels of images reduced straight to the page's pixels (kFastImageBox) may take when made for the
+    // whole page; the images past it are reduced again by each band, for its own rows. 0: the default (the same
+    // pixels either way).
+    size_t imageBoxBytes = 0;
     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
     // reference; the output is identical either way).
     bool simd = true;
@@ -96,6 +100,7 @@ struct RasterStats {
     uint64_t decDirect = 0, decHit = 0, decMiss = 0;  // compact path points decoded (diagnostic)
     double binMs = 0, rasterMs = 0;
     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, clipsReplayed = 0, glyphsDrawn = 0, imagesDrawn = 0;
+    uint64_t imagePasses = 0;  // times the samples of an image were decoded to reduce it straight to the page's pixels
     uint64_t glyphHits = 0, glyphMisses = 0;  // glyphs found in / added to the glyph cache
     uint64_t tinyShapes = 0;  // paths drawn by the fast path for clouds of tiny shapes (per band)
     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)

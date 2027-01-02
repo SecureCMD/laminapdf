@@ -108,6 +108,7 @@ struct RenderSetup {
     bool index = true;             // through a page index
     bool instanceForms = true;
     int bandH = 0;                 // 0: the default
+    size_t imageBoxBytes = 0;      // budget of images reduced for the whole page (0: the default)
     size_t pointBytes = 0;         // budget of point-sampled group textures (0: the default)
     bool strictJpx = false;
     std::shared_ptr<SystemFontSource> systemFonts;  // installed fonts, null none
@@ -170,6 +171,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
     ro.glyphCache = rs.glyphCache;
     if (rs.bandH > 0) ro.bandH = rs.bandH;
     ro.pointBytes = rs.pointBytes;
+    ro.imageBoxBytes = rs.imageBoxBytes;
     PageIndex ix;
     buildIndex(r.pd, ix);
     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
@@ -1916,6 +1918,89 @@ TEST_CASE("render: an image's exact reduction stays whole while other places pus
     const auto again = ie.boxLevel(grid(3, 37));  // made again: the same pixels
     CHECK(again);
     if (again) CHECK(again->px == was);
+}
+
+TEST_CASE("render: an image drawn many times far smaller than its samples is the same as each copy drawn alone") {
+    // 25 copies of an 800 x 800 image of noise, 44 px across, each at its own fraction of a pixel. One ends where a
+    // band of the page does (64 rows down), and has nothing to draw in the next.
+    std::string noise(800 * 800 * 3, '\0');
+    uint32_t seed = 11;
+    for (char& b : noise) seed = seed * 1664525u + 1013904223u, b = char(seed >> 24);
+    const std::string img = streamObj("/Type /XObject /Subtype /Image /Width 800 /Height 800 /ColorSpace /DeviceRGB "
+                                      "/BitsPerComponent 8", noise);
+    std::vector<std::string> copies;
+    for (int i = 0; i < 25; ++i)
+        copies.push_back("q 11.03 0 0 11.03 " + std::to_string(i % 5 * 20 + 4 + i * 0.0137) + " " +
+                         std::to_string(i / 5 * 20 + 4 + i % 5 * 0.0291) + " cm /I Do Q ");
+    std::string all;
+    for (int i = 0; i < 25; ++i) all += copies[size_t(i * 7 % 25)];  // not from one end of the page to the other
+    RenderSetup rs;
+    rs.width = 400;
+    rs.threads = 4;
+    const Rendered whole = render(onePage(all, "/XObject << /I 5 0 R >>", "", {img}), rs);
+    CHECK(whole.ok);
+    if (!whole.ok) return;
+    for (int i = 0; i < 25; ++i) {
+        const Rendered one = render(onePage(copies[size_t(i)], "/XObject << /I 5 0 R >>", "", {img}), rs);
+        int off = 0;
+        const int x0 = i % 5 * 80, y0 = 320 - i / 5 * 80;
+        for (int y = y0; y < y0 + 80; ++y)
+            for (int x = x0; x < x0 + 80; ++x) off += whole.at(x, y) != one.at(x, y);
+        CHECK_MSG(one.ok && off == 0, "copy " + std::to_string(i) + ": " + std::to_string(off) + " pixels");
+    }
+    // Its samples decoded once for all the copies, and once a band at most where their levels would take too much:
+    // the same pixels. In a form and in a group too.
+    CHECK_MSG(whole.st.imagePasses == 1, std::to_string(whole.st.imagePasses) + " passes");
+    RenderSetup tight = rs;
+    tight.threads = 2;
+    tight.imageBoxBytes = 550000;  // under what the 25 take, and over what those of two bands do
+    const Rendered cut = render(onePage(all, "/XObject << /I 5 0 R >>", "", {img}), tight);
+    CHECK_MSG(cut.ok && cut.px == whole.px, "a band at a time");
+    CHECK_MSG(cut.st.imagePasses > 1 && cut.st.imagePasses <= 7, std::to_string(cut.st.imagePasses) + " passes a band at a time");
+    // Only a few of a band's at a time: made for the draws that come next in it.
+    RenderSetup few = rs;
+    few.threads = 2;
+    few.imageBoxBytes = 320000;
+    const Rendered bits = render(onePage(all, "/XObject << /I 5 0 R >>", "", {img}), few);
+    CHECK_MSG(bits.ok && bits.px == whole.px, "a few at a time");
+    CHECK_MSG(bits.st.imagePasses > 7 && bits.st.imagePasses <= 14, std::to_string(bits.st.imagePasses) + " passes a few at a time");
+    // Samples that cannot be read a row at a time.
+    std::string hex;
+    for (char b : noise) hex += "0123456789abcdef"[uint8_t(b) >> 4], hex += "0123456789abcdef"[uint8_t(b) & 15];
+    const std::string coded = streamObj("/Type /XObject /Subtype /Image /Width 800 /Height 800 /ColorSpace /DeviceRGB "
+                                        "/BitsPerComponent 8 /Filter /ASCIIHexDecode", hex + ">");
+    for (const RenderSetup& how : {rs, few}) {
+        const Rendered r = render(onePage(all, "/XObject << /I 5 0 R >>", "", {coded}), how);
+        CHECK_MSG(r.ok && r.px == whole.px, "read whole, budget " + std::to_string(how.imageBoxBytes));
+    }
+    for (const char* group : {"", " /Group << /S /Transparency /I true /K true >>"}) {
+        const std::string form = streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << "
+                                           "/I 5 0 R >> >>" + std::string(group), all);
+        const std::string pdf = onePage("/F Do", "/XObject << /F 6 0 R >>", "", {img, form});
+        const Rendered in = render(pdf, rs);
+        // (a group's own layer may round the edges of the copies otherwise than the page does)
+        const Rendered as = *group ? render(pdf, tight) : whole;
+        CHECK_MSG(in.ok && as.ok && in.px == as.px, std::string("in a form") + group);
+        CHECK_MSG(in.st.imagePasses == 1, std::to_string(in.st.imagePasses) + " passes in a form" + group);
+    }
+}
+
+TEST_CASE("render: many images drawn once, far smaller than their samples, are decoded once each") {
+    // However little the budget of the page: each is no more than the image keeps anyway.
+    std::string content, names;
+    std::vector<std::string> images;
+    for (int i = 0; i < 12; ++i) {
+        content += "q 100 0 0 100 " + std::to_string(i * 0.1) + " 0 cm /I" + std::to_string(i) + " Do Q ";
+        names += " /I" + std::to_string(i) + " " + std::to_string(5 + i) + " 0 R";
+        images.push_back(streamObj("/Type /XObject /Subtype /Image /Width 2000 /Height 2000 /ColorSpace /DeviceGray "
+                                   "/BitsPerComponent 8", std::string(2000 * 2000, char(20 + 5 * i))));
+    }
+    RenderSetup rs;
+    rs.width = 200;
+    rs.imageBoxBytes = 1000;
+    const Rendered r = render(onePage(content, "/XObject <<" + names + " >>", "", images), rs);
+    CHECK(r.ok && G(r.at(100, 100)) == 75);
+    CHECK_MSG(r.st.imagePasses == 12, std::to_string(r.st.imagePasses) + " passes");
 }
 
 TEST_CASE("render: images reduced exactly that abut leave no seam between them") {

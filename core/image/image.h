@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +36,9 @@ struct BoxGrid {
     double ua = 0, ue = 0, va = 0, ve = 0;
     bool operator==(const BoxGrid&) const = default;
 };
+struct BoxGridHash {
+    size_t operator()(const BoxGrid& g) const;
+};
 
 // JPX samples as decoded (before colour conversion), shared by stores that draw the same page in different
 // colours (the separation planes): each image is decoded once and converted by each store. An entry goes when
@@ -60,11 +64,17 @@ public:
     // Whether boxLevel can reduce this image: its samples streamed and converted one by one, opaque (no mask, soft
     // mask or colour key), not a stencil.
     bool boxable() const;
+    static constexpr size_t kBoxKeep = 2;  // the reductions boxLevel keeps
     // The image reduced to the device pixels of 'g', each the exact mean of the samples it covers (the part of
-    // them inside it): the level's pixel (i, j) is device pixel (g.x0 + i, g.y0 + j). Thread-safe, kept like a
-    // level (the last two grids); null if it cannot be made. Held, it stays valid while other bands ask for more
-    // grids of the same image and push it out of those two.
+    // them inside it): the level's pixel (i, j) is device pixel (g.x0 + i, g.y0 + j). Thread-safe; the last two are
+    // kept for later calls, and the one returned lives as long as it is held. Null if it cannot be made.
     std::shared_ptr<const ImageLevel> boxLevel(const BoxGrid& g, uint32_t fast = kFastAll);
+    // The same for several grids, out[k] that of grids[k], with the samples decoded once for all of them: the same
+    // pixels as one by one. 'keep': the last two are kept as boxLevel's are. 'rowBytes': the most the sums of the rows
+    // waiting to be added may take. Thread-safe; passes over samples that cannot be read in place a row at a time are
+    // made one after another. The passes made (0: all were kept, or the image cannot be reduced so).
+    int boxLevels(std::span<const BoxGrid> grids, std::vector<std::shared_ptr<const ImageLevel>>& out,
+                  uint32_t fast = kFastAll, bool keep = true, size_t rowBytes = size_t(2) << 20);
     size_t bytes() const;
     // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
     // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
@@ -88,8 +98,14 @@ public:
 private:
     friend class ImageStore;
     size_t evict(const ImageLevel* l);  // drops a level or tile; returns the bytes freed
-    // denom: DCT/JPX scaling, or the box factor of other images; grid: reduced to it instead (boxLevel)
-    bool decodeAt(int denom, ImageLevel& out, int denomY = 0, uint32_t fast = kFastAll, const BoxGrid* grid = nullptr);
+    struct BoxJob {  // boxLevels: grids, and the level of each
+        std::span<const BoxGrid> grids;
+        std::span<ImageLevel* const> out;
+        size_t rowBytes;  // for BoxSums
+    };
+    // denom: DCT/JPX scaling, or the box factor of other images; box: reduced to its grids instead, 'out' left as it
+    // is (this reads the entry and changes nothing in it)
+    bool decodeAt(int denom, ImageLevel& out, int denomY = 0, uint32_t fast = kFastAll, const BoxJob* box = nullptr);
     bool decodeJpeg(const std::vector<uint8_t>& raw, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpegLib(const uint8_t* data, size_t size, int denom, int cx, int cy, int cw, int ch, ImageLevel& out);
     bool decodeJpx(const std::vector<uint8_t>& raw, int denom, const int* area, ImageLevel& out);
@@ -114,9 +130,11 @@ private:
     // An image with a mask finer than itself: its colour, scaled up to the mask's grid (w x h).
     std::unique_ptr<ImageEntry> colour_;
     bool decodeUpscaled(int denom, ImageLevel& out);
+    bool readInPlace() const;  // whether the samples come a row at a time from the file's own bytes
+    std::mutex passMu_;        // held by a pass over samples that do not
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<ImageLevel>> levels_;  // sorted by scale, descending
-    std::vector<std::pair<BoxGrid, std::shared_ptr<ImageLevel>>> boxes_;  // boxLevel's, the latest last
+    std::vector<std::pair<BoxGrid, std::shared_ptr<const ImageLevel>>> boxes_;  // boxLevel's, the latest last
 };
 
 class ImageStore {

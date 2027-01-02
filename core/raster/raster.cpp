@@ -480,6 +480,66 @@ inline bool imageBoxGrid(const Mat& IM, int w, int h, int pw, int ph, BoxGrid& g
     return true;
 }
 
+// The images a page draws that way and every grid it draws each on, listed before its bands: the samples of an image
+// are decoded once for all its grids, however many times it is drawn.
+struct BoxPlan {
+    struct Image {
+        std::vector<BoxGrid> grids;  // in the order they are first drawn
+        std::unordered_map<BoxGrid, size_t, BoxGridHash> at;
+        bool page = false;  // the page draws it itself, not only the lists on it
+        bool whole = true;  // all its levels fit in the page's budget: made together, by the first that needs one
+        std::once_flag once;
+        std::vector<std::shared_ptr<const ImageLevel>> levels;
+    };
+    static constexpr size_t kPageBytes = size_t(64) << 20;
+    static constexpr size_t kRowBytes = size_t(2) << 20;
+    size_t bandBytes = 0;  // the levels a band makes at a time of the other images
+    size_t pageRows = kRowBytes;  // the sums of rows a pass for the page holds
+    size_t bandRows = 0;   // and the sums of rows it holds meanwhile
+    static size_t cost(const BoxGrid& g) {  // a level's pixels, and what it takes to make them
+        return size_t(g.nx) * size_t(g.ny) * 4 + size_t(g.nx) * 160 + size_t(g.ny) * 24 + 256;
+    }
+    std::unordered_map<ImageEntry*, Image> images;
+    std::vector<ImageEntry*> order;  // as first drawn
+    std::atomic<uint64_t> passes{0};
+
+    void add(ImageEntry* ie, const BoxGrid& g) {
+        auto [it, fresh] = images.try_emplace(ie);
+        if (fresh) order.push_back(ie);
+        if (it->second.at.emplace(g, it->second.grids.size()).second) it->second.grids.push_back(g);
+    }
+    // Once all are in: what is made for the page, and what each of the 'threads' drawing bands may hold at a time, so
+    // that together they stay within 'budget' bytes.
+    void share(size_t budget, int threads) {
+        const size_t n = size_t(std::max(1, threads));
+        std::vector<size_t> need;
+        size_t all = 0;
+        for (ImageEntry* ie : order) {
+            size_t k = 0;
+            for (const BoxGrid& g : images.at(ie).grids) k += cost(g);
+            if (images.at(ie).grids.size() <= ImageEntry::kBoxKeep) k = 0;  // the image keeps as many itself
+            need.push_back(k);
+            all += k;
+        }
+        size_t rows = std::min(budget / 4, std::min(n, order.size()) * kRowBytes);
+        size_t left = budget - rows;
+        pageRows = rows / std::max<size_t>(1, std::min(n, order.size()));
+        if (all > left) left /= 2;  // some are left to the bands: the other half is theirs
+        size_t used = 0;
+        for (size_t i = 0; i < order.size(); ++i) {
+            const bool whole = need[i] <= left - used;
+            images.at(order[i]).whole = whole;
+            if (whole) used += need[i];
+        }
+        const size_t each = (budget - used) / n;
+        bandBytes = each * 3 / 8;
+        bandRows = each / 8;  // (the other half: the decoder each has open, and what the allocator keeps)
+    }
+    void make(ImageEntry* ie, Image& im, uint32_t fast) {
+        std::call_once(im.once, [&] { passes += uint64_t(ie->boxLevels(im.grids, im.levels, fast, true, pageRows)); });
+    }
+};
+
 struct LatData {
     std::vector<float> dev, rowY;
     StripRuns strips;  // fast path kFastLatticeMesh: cells (or free triangles) by strip of device rows
@@ -2697,12 +2757,13 @@ private:
         };
         // Fast path kFastImageBox: reduced to the device pixels at once, each the exact mean of its samples, and drawn
         // one sample a pixel.
-        std::shared_ptr<const ImageLevel> boxHeld;  // kept while this band draws from it
+        std::shared_ptr<const ImageLevel> box;
         BoxGrid bg;
         if ((opt_.fastPaths & kFastImageBox) && tileDepth_ == 0 && vpx_ == 1.f && pageH_ > 0 && pageH_ != INT_MAX &&
-            ie.boxable() && imageBoxGrid(IM, ie.w, ie.h, W_, pageH_, bg))
-            boxHeld = ie.boxLevel(bg, opt_.fastPaths);
-        const ImageLevel* const box = boxHeld.get();
+            ie.boxable() && imageBoxGrid(IM, ie.w, ie.h, W_, pageH_, bg)) {
+            if (std::max({bg.y0, Y0_, cl.y0}) >= std::min({bg.y0 + bg.ny, Y1_, cl.y1})) return;  // none of its rows here
+            box = boxLevel(ie, bg);
+        }
         if (!box && IM.b == 0 && IM.c == 0) widen(IM.a, IM.e), widen(IM.d, IM.f);
         else if (!box && IM.a == 0 && IM.d == 0) widen(IM.c, IM.e), widen(IM.b, IM.f);
         float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));
@@ -2710,7 +2771,7 @@ private:
         bool tiled = !box && ie.tiledAt(denom);
         float needU, needV;
         axisNeeds(IM, ie, needU, needV);
-        const ImageLevel* L = box ? box : tiled ? nullptr : ie.level(need, needU, needV, opt_.fastPaths);
+        const ImageLevel* L = box ? box.get() : tiled ? nullptr : ie.level(need, needU, needV, opt_.fastPaths);
         if (!tiled && (!L || L->w <= 0 || L->h <= 0)) {
             if (!L) st.problems |= kProblemImage;
             return;
@@ -2809,6 +2870,52 @@ private:
 
     // sharpenFraction, for the image code below.
     static double sharpen(double f, double mag) { return sharpenFraction(f, mag); }
+
+    // Fast path kFastImageBox: image ie reduced to grid g, from the page's plan. Where the plan leaves it to the bands,
+    // the rows of this one only, and then g is cut to them: made together with those of the draws that follow.
+    std::shared_ptr<const ImageLevel> boxLevel(ImageEntry& ie, BoxGrid& g) {
+        const auto im = boxPlan_ ? boxPlan_->images.find(&ie) : decltype(boxPlan_->images.find(&ie)){};
+        if (!boxPlan_ || im == boxPlan_->images.end()) return ie.boxLevel(g, opt_.fastPaths);
+        BoxPlan::Image& pi = im->second;
+        const auto at = pi.at.find(g);
+        if (at == pi.at.end()) return ie.boxLevel(g, opt_.fastPaths);
+        if (pi.whole) {
+            boxPlan_->make(&ie, pi, opt_.fastPaths);
+            return at->second < pi.levels.size() ? pi.levels[at->second] : nullptr;
+        }
+        auto cut = [&](const BoxGrid& q) {  // its rows in this band
+            BoxGrid r = q;
+            r.y0 = std::max(q.y0, Y0_), r.ny = std::min(q.y0 + q.ny, Y1_) - r.y0;
+            return r;
+        };
+        if (boxOf_ != &ie || boxY0_ != Y0_ || boxY1_ != Y1_ || !boxAt_.contains(at->second)) {
+            boxAt_.clear();
+            boxGrids_.clear();
+            boxLevels_.clear();
+            size_t bytes = 0;
+            for (size_t k = at->second; k < pi.grids.size(); ++k) {
+                const BoxGrid r = cut(pi.grids[k]);
+                if (r.ny <= 0) continue;
+                bytes += BoxPlan::cost(r);
+                if (!boxGrids_.empty() && bytes > boxPlan_->bandBytes) break;
+                boxAt_.emplace(k, boxGrids_.size());
+                boxGrids_.push_back(r);
+            }
+            if (boxGrids_.empty()) return nullptr;
+            const ThreadLimit alone(1);  // the other bands do as much
+            st.imagePasses += uint64_t(ie.boxLevels(boxGrids_, boxLevels_, opt_.fastPaths, false, boxPlan_->bandRows));
+            boxOf_ = &ie, boxY0_ = Y0_, boxY1_ = Y1_;
+        }
+        const auto k = boxAt_.find(at->second);
+        if (k == boxAt_.end()) return nullptr;
+        g = boxGrids_[k->second];
+        return boxLevels_[k->second];
+    }
+    const ImageEntry* boxOf_ = nullptr;  // what boxLevel made last for a band of an image left to them
+    int boxY0_ = 0, boxY1_ = 0;
+    std::unordered_map<size_t, size_t> boxAt_;  // a grid of the plan's image -> its place in the next two
+    std::vector<BoxGrid> boxGrids_;
+    std::vector<std::shared_ptr<const ImageLevel>> boxLevels_;
 
     // Fast path kFastImageBox: level L of grid g (one sample a device pixel) drawn for the image whose unit square
     // goes to device rect IM. A pixel inside the image takes its sample whole; one on its edge, the share of it
@@ -8992,6 +9099,7 @@ private:
 
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
+    BoxPlan* boxPlan_ = nullptr;
     NeedleShare* needleShare_ = nullptr;  // set by rasterize: needles of crossing-path fills (needleFill)
     DenseShare* denseShare_ = nullptr;  // set by rasterize: thin strokes' density, decided once for its bands
     StrokeLatShare* strokeLatShare_ = nullptr;  // set by rasterize: stroke lattices shared across its bands
@@ -9511,6 +9619,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             for (int b; (b = nextBin.fetch_add(1)) < nb;) withClips(bins[size_t(b)]);
         });
     }
+    BoxPlan boxPlan;
     {   // Decode the visible top-level images at the needed resolution, in parallel, before the bands.
         struct LevelJob {
             ImageEntry* first;
@@ -9520,20 +9629,20 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         std::vector<LevelJob> jobs;
         struct TileJob { ImageEntry* ie; int denom, tx0, ty0, tx1, ty1; };
         std::vector<TileJob> tjobs;
-        std::vector<std::pair<ImageEntry*, BoxGrid>> bjobs;  // kFastImageBox: as Band::image makes them
+        auto boxed = [&](const ImageEntry* ie, const Mat& IM, BoxGrid& g) {  // kFastImageBox: as Band::image has it
+            return (opt.fastPaths & kFastImageBox) && ie->boxable() && imageBoxGrid(IM, ie->w, ie->h, vp.w, vp.h, g);
+        };
+        std::vector<uint32_t> boxCmds;  // the images reduced so, and the lists that may hold some
         for (auto& bin : bins)
             for (uint32_t i : bin) {
                 const Cmd& c = d.cmds[i];
+                if (c.op == Op::Instance && (opt.fastPaths & kFastImageBox)) boxCmds.push_back(i);
                 if (c.op != Op::Image || c.b >= pd.images.size() || !pd.images[c.b]) continue;
                 ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
                 Mat IM = d.mats[c.a].mul(vp.m);
-                if ((opt.fastPaths & kFastImageBox) && ie->boxable()) {
-                    BoxGrid g;
-                    if (imageBoxGrid(IM, ie->w, ie->h, vp.w, vp.h, g)) {
-                        if (std::find_if(bjobs.begin(), bjobs.end(), [&](auto& j) { return j.first == ie && j.second == g; }) == bjobs.end())
-                            bjobs.push_back({ie, g});
-                        continue;
-                    }
+                if (BoxGrid g; boxed(ie, IM, g)) {
+                    boxCmds.push_back(i);
+                    continue;
                 }
                 float need = float(std::max(std::hypot(IM.a, IM.b) / std::max(1, ie->w), std::hypot(IM.c, IM.d) / std::max(1, ie->h)));
                 int denom = ie->denomFor(need);
@@ -9547,6 +9656,37 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
                     jobs.push_back({ie, need, needU, needV});
                 }
             }
+        // In the page's order, whatever bands they are in: it is the order each band draws them in.
+        std::sort(boxCmds.begin(), boxCmds.end());
+        boxCmds.erase(std::unique(boxCmds.begin(), boxCmds.end()), boxCmds.end());
+        std::vector<ImageEntry*> bjobs;  // made before the bands: those the page draws itself
+        size_t left = size_t(1) << 16;   // commands looked at inside lists; the images past them are reduced one by one
+        auto inside = [&](auto& self, const Cmd& at, const Mat& M, int depth) -> void {
+            if (at.b >= pd.dls.size() || depth > 8 || pd.hidden(at, opt.ocgHidden)) return;
+            const DL& l = pd.dls[at.b];
+            for (const Cmd& c : l.cmds) {
+                if (left == 0) return;
+                --left;
+                if (c.op == Op::Instance) self(self, c, l.mats[c.a].mul(M), depth + 1);
+                if (c.op != Op::Image || c.b >= pd.images.size() || !pd.images[c.b]) continue;
+                ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
+                if (BoxGrid g; boxed(ie, l.mats[c.a].mul(M), g)) boxPlan.add(ie, g);
+            }
+        };
+        for (uint32_t i : boxCmds) {
+            const Cmd& c = d.cmds[i];
+            const Mat M = d.mats[c.a].mul(vp.m);
+            if (c.op == Op::Instance) {  // made when a band first needs one: not all in lists are drawn
+                inside(inside, c, M, 0);
+                continue;
+            }
+            ImageEntry* ie = opt.strictJpx ? pd.images[c.b]->strictJpx() : pd.images[c.b];
+            BoxGrid g;
+            if (!boxed(ie, M, g)) continue;
+            boxPlan.add(ie, g);
+            if (!boxPlan.images.at(ie).page) boxPlan.images.at(ie).page = true, bjobs.push_back(ie);
+        }
+        boxPlan.share(opt.imageBoxBytes ? opt.imageBoxBytes : BoxPlan::kPageBytes, std::min(T, nb));
         std::sort(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return std::tie(a.ie, a.denom) < std::tie(b.ie, b.denom); });
         tjobs.erase(std::unique(tjobs.begin(), tjobs.end(), [](auto& a, auto& b) { return a.ie == b.ie && a.denom == b.denom; }), tjobs.end());
         std::sort(jobs.begin(), jobs.end());
@@ -9561,7 +9701,8 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             for (size_t k; (k = nj.fetch_add(1)) < total;) {
                 if (opt.cancel && opt.cancel->load(std::memory_order_relaxed)) break;
                 if (k < bjobs.size()) {
-                    bjobs[k].first->boxLevel(bjobs[k].second, opt.fastPaths);
+                    BoxPlan::Image& im = boxPlan.images.at(bjobs[k]);
+                    if (im.whole) boxPlan.make(bjobs[k], im, opt.fastPaths);
                     continue;
                 }
                 k -= bjobs.size();
@@ -9616,6 +9757,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         Band band(pd, vp.w, opt.stride > 0 ? opt.stride : vp.w, pixels, opt);
         band.rings_ = ringsOn ? &rings : nullptr;
         band.latShare_ = &latShare;
+        band.boxPlan_ = &boxPlan;
         band.needleShare_ = &needleShare;
         band.denseShare_ = &denseShare;
         band.strokeLatShare_ = &strokeLatShare;
@@ -9650,7 +9792,9 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     auto t2 = clk::now();
     if (st) {
         *st = {};
+        st->imagePasses = boxPlan.passes;
         for (auto& s : sts) {
+            st->imagePasses += s.imagePasses;
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->fastPointGroups += s.fastPointGroups;
             st->needleFills += s.needleFills;
             st->dropped |= s.dropped;

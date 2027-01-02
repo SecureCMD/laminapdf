@@ -1522,21 +1522,52 @@ private:
         }
     }
 
+    // A dash pattern at a scale: its lengths in device space, and where every subpath starts in it. The last few are
+    // kept, since many strokes in a row share one and it may have thousands of lengths.
+    struct DashDev {
+        uint32_t dash = 0;
+        float sc = 0;
+        std::vector<float> len;
+        float period = 0;  // the sum of len
+        int first = 0;     // the dash or gap the phase falls in, and what is left of it
+        float rem = 0;
+    };
+    std::array<DashDev, 4> dashDevs_;
+    size_t dashNext_ = 0;
+    const DashDev& dashDev(uint32_t dash, float sc) {
+        for (const DashDev& e : dashDevs_)
+            if (e.dash == dash && e.sc == sc) return e;
+        DashDev& e = dashDevs_[dashNext_++ % dashDevs_.size()];
+        const DashPattern& dp = pd_.dashes[dash - 1];
+        const int n = int(dp.len.size());
+        e.dash = dash;
+        e.sc = sc;
+        e.len.resize(dp.len.size());
+        e.period = 0;
+        for (size_t k = 0; k < dp.len.size(); ++k) e.period += e.len[k] = dp.len[k] * sc;
+        e.first = 0;
+        e.rem = 0;
+        if (n == 0 || !(e.period > 0)) return e;
+        float phase = std::fmod(dp.phase * sc, e.period);
+        if (phase < 0) phase += e.period;
+        int i = 0;
+        float rem = e.len[0];
+        // '>' keeps a zero-length first dash (a dot at the start of dotted lines)
+        for (int g = 0; phase > rem && g < 4 * n; ++g) { phase -= rem; i = (i + 1) % n; rem = e.len[size_t(i)]; }
+        e.first = i;
+        e.rem = rem - phase;
+        return e;
+    }
+
     // Dashes along one polyline (device space; lengths already scaled). The pattern runs on across
     // vertices and restarts with each subpath; segments outside the band only advance the pattern.
-    LEYENDA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const std::vector<float>& len,
-                  float phase) {
+    LEYENDA_NOINLINE void dashPoly(const std::vector<Pt>& v, bool closed, float hw, const StrokeStyle& ss, const DashDev& dd) {
+        const std::vector<float>& len = dd.len;
+        const float period = dd.period;
         const int n = int(len.size());
-        float period = 0;
-        for (float x : len) period += x;
         if (v.size() < 2 || n == 0 || !(period > 0)) return;
-        phase = std::fmod(phase, period);
-        if (phase < 0) phase += period;
-        int i = 0;
-        float rem = len[0];
-        // '>' keeps a zero-length first dash (a dot at the start of dotted lines)
-        for (int g = 0; phase > rem && g < 4 * n; ++g) { phase -= rem; i = (i + 1) % n; rem = len[i]; }
-        rem -= phase;
+        int i = dd.first;
+        float rem = dd.rem;
         bool on = (i & 1) == 0;
         dash_.clear();
         if (on) dash_.push_back(v[0]);
@@ -1554,7 +1585,11 @@ private:
         // segment.
         dashPre_.resize(size_t(n));
         float* const pre = dashPre_.data();
-        auto at = [&](int q, int j) { return rem + float(q) * period + pre[j]; };
+        int known = 0;  // pre[0 .. known] are set: a segment shorter than the pattern needs few of them
+        auto at = [&](int q, int j) {
+            for (; known < j; ++known) pre[known + 1] = pre[known] + len[size_t((i + known + 1) % n)];
+            return rem + float(q) * period + pre[j];
+        };
         auto first = [&](float x, int& q, int& j) {  // the first change at or after x
             q = 0;
             if (x > rem) q = int(std::clamp(std::floor((x - rem) / period) - 1.f, 0.f, 1e9f));
@@ -1571,7 +1606,7 @@ private:
                 return;
             }
             pre[0] = 0;
-            for (int j = 1; j < n; ++j) pre[j] = pre[j - 1] + len[size_t((i + j) % n)];
+            known = 0;
             const bool on0 = on;
             auto onAfter = [&](int j) { return on0 != ((j & 1) == 0); };  // n is even: q does not matter
             auto pt = [&](float e) { return Pt{a.x + dx * (e / L), a.y + dy * (e / L)}; };
@@ -1675,7 +1710,7 @@ private:
     }
 
     void emitStroke(const DL& d, const Cmd& c, const Mat& M, float hw, const StrokeStyle& ss = StrokeStyle{},
-                    const std::vector<float>* dash = nullptr, float phase = 0) {
+                    const DashDev* dash = nullptr) {
         poly_.clear();
         strokeLen_ = 0;
         bool seg = false;  // the subpath has a segment (a lone moveto, or the point left by closepath, draws nothing)
@@ -1683,7 +1718,7 @@ private:
             if (seg) {
                 if (pen_)
                     for (Pt& q : poly_) q = penInv(q);
-                if (dash) dashPoly(poly_, closed, hw, ss, *dash, phase);
+                if (dash) dashPoly(poly_, closed, hw, ss, *dash);
                 else strokePoly(poly_, closed, hw, ss);
                 if (perSub_ && capture_ != kMeasure) composite(false, subColor_, subAlpha_);
             }
@@ -1899,21 +1934,16 @@ private:
                 return;
             }
             if (wdev >= 1.f) setPen(p, M);  // thinner lines keep the round pen: their shape does not show
-            const std::vector<float>* dash = nullptr;
-            float phase = 0;
+            const DashDev* dash = nullptr;
             if (p.dash && p.dash <= pd_.dashes.size()) {
                 const DashPattern& dp = pd_.dashes[p.dash - 1];
-                float period = 0;
-                for (float l : dp.len) period += l;
+                const float period = dp.period;
                 // dashes visible: generate them in device space (a period of 2 px computed from units and the scale
                 // may come out a rounding error short of it)
                 if (period * sc >= 2.f * vpx_ * (1.f - 1e-4f)) {
-                    dashDev_.resize(dp.len.size());
-                    for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
-                    dash = &dashDev_;
-                    phase = dp.phase * sc;
+                    dash = &dashDev(p.dash, sc);
                 } else if (period > 0) {  // sub-2-px period: solid at the coverage of the dashes with their caps
-                    alpha *= fineDashCoverage(d, c, M, dp, sc, p.width, p.cap, dashCoverage(dp.len, period, p.width, p.cap));
+                    alpha *= fineDashCoverage(d, c, M, dp, sc, p.width, p.cap, meanCoverage(p));
                 }
             }
             if (!dash && wdev >= 1.f && !pen_ && !p.strokeShade && coverStroke(d, c, M, hw, p.cap)) {
@@ -1955,7 +1985,7 @@ private:
                                   W_ < (1 << (30 - kDenseShift)) && !forceDense_;
             bool strokeDense = false;
             if (thinMany) {
-                auto decide = [&] { return measureWhole(d, c, M, hw + 2.f, [&] { emitStroke(d, c, M, hw, ss, dash, phase); }); };
+                auto decide = [&] { return measureWhole(d, c, M, hw + 2.f, [&] { emitStroke(d, c, M, hw, ss, dash); }); };
                 if (denseShare_ && tileDepth_ == 0) {  // once for the page
                     const DenseShare::Key key{&c, {M.a, M.b, M.c, M.d, M.e, M.f}, hw};
                     std::promise<bool> mine;
@@ -1979,14 +2009,14 @@ private:
                                   (thinMany ? strokeDense
                                             : wdev > 0.f && wdev < 1.f && c.b >= kDenseMinVerbs &&
                                                   W_ < (1 << (30 - kDenseShift)) && !forceDense_ && likelyDense(d, c, M) &&
-                                                  measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash, phase); }));
+                                                  measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash); }));
             if (forceDense_) {  // known before drawing: drawn once, at its true width, and unioned
                 hw = wdev * 0.5f * vpx_;
                 sampling_ = (combining_ && !loneNow_) || maskOut_;
                 alpha /= wdev;
                 startCapture(c.b, kStore);
                 denseKnown_ = 1;
-                emitStroke(d, c, M, hw, ss, dash, phase);
+                emitStroke(d, c, M, hw, ss, dash);
             } else if (tryDense) {  // measured dense: the decision stands for the edges at the true width too
                 discard();
                 startCapture(c.b, kStore);
@@ -1994,10 +2024,10 @@ private:
                 hw = wdev * 0.5f * vpx_;
                 sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                 if (!thinFull_) alpha /= wdev;
-                emitStroke(d, c, M, hw, ss, dash, phase);
+                emitStroke(d, c, M, hw, ss, dash);
             } else if (wholeBlock()) {
                 startCapture(c.b);
-                emitStroke(d, c, M, hw, ss, dash, phase);
+                emitStroke(d, c, M, hw, ss, dash);
                 if (wdev > 0.f && wdev < 1.f && !thinMany && captureDense()) {
                     // Lines this packed are drawn at their true width and unioned: widened to a pixel, they would
                     // merge into a solid area. Unioned whatever the edges at that width measure: thinner, they
@@ -2008,10 +2038,10 @@ private:
                     hw = wdev * 0.5f * vpx_;
                     sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;  // the width is in the geometry now, not in the opacity
-                    emitStroke(d, c, M, hw, ss, dash, phase);
+                    emitStroke(d, c, M, hw, ss, dash);
                 } else if (!thinMany && captureDense()) {  // a thin one: decided above, for the whole stroke
                     startCapture(c.b, kStoreOnly);
-                    emitStroke(d, c, M, hw, ss, dash, phase);
+                    emitStroke(d, c, M, hw, ss, dash);
                 } else if (thin) {
                     const DevBox bb = xfBox(M, d.box(c));
                     alpha *= std::min(thinBoost(strokeLen_, bb, wdev), denBoost(bb, wdev));
@@ -2021,7 +2051,7 @@ private:
                 bool dense = false;
                 float len = 0;
                 if (many || (thin && thinArea(xfBox(M, d.box(c))) >= kThinMinArea)) {
-                    dense = measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash, phase); }) && many;
+                    dense = measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash); }) && many;
                     len = strokeLen_;
                 }
                 if (thinMany) dense = strokeDense;
@@ -2029,7 +2059,7 @@ private:
                     hw = wdev * 0.5f * vpx_;
                     sampling_ = ((combining_ && !loneNow_) || maskOut_) && c.b < kDenseMinVerbs;
                     if (!thinFull_) alpha /= wdev;
-                    if (!thinMany) dense = measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash, phase); });
+                    if (!thinMany) dense = measure(kDenseCrossings, [&] { emitStroke(d, c, M, hw, ss, dash); });
                     startCapture(c.b, kStore);
                 } else {
                     startCapture(c.b, dense ? kStore : kNoCapture);
@@ -2039,7 +2069,7 @@ private:
                     }
                 }
                 denseKnown_ = dense;
-                emitStroke(d, c, M, hw, ss, dash, phase);
+                emitStroke(d, c, M, hw, ss, dash);
             }
             pen_ = false;
             dotScale_ = 1.f;
@@ -2251,8 +2281,8 @@ private:
             // Not alone, its glyphs known: only the glyphs that need them are sampled (see sampledGlyphs).
             const bool perGlyph = sampling_ && !isStroke && !maskOut_ && glyphLateNow_ && capture_ == kNoCapture;
             if (perGlyph) sampledGlyphs(d, c, M, RM, fp, n, gp, oneBaseline);
-            float hw = 0.5f * vpx_, thinAlpha = 1.f, phase = 0;
-            bool dashed = false;
+            float hw = 0.5f * vpx_, thinAlpha = 1.f;
+            const DashDev* dashed = nullptr;
             // The text's own caps, joins and miter limit, as for paths (bevels by default would cut every corner).
             const StrokeStyle ss{p.cap, p.join, p.miter};
             if (isStroke) {
@@ -2266,15 +2296,11 @@ private:
                 if (p.dash && p.dash <= pd_.dashes.size()) {
                     const DashPattern& dp = pd_.dashes[p.dash - 1];
                     const float sc = float(M.scale());
-                    float period = 0;
-                    for (float l : dp.len) period += l;
+                    const float period = dp.period;
                     if (period * sc >= 2.f * vpx_ * (1.f - 1e-4f)) {
-                        dashDev_.resize(dp.len.size());
-                        for (size_t k = 0; k < dp.len.size(); ++k) dashDev_[k] = dp.len[k] * sc;
-                        dashed = true;
-                        phase = dp.phase * sc;
+                        dashed = &dashDev(p.dash, sc);
                     } else if (period > 0) {
-                        thinAlpha *= dashCoverage(dp.len, period, p.width, p.cap);
+                        thinAlpha *= meanCoverage(p);
                     }
                 }
                 if (thinAlpha <= 0.f) {
@@ -2310,7 +2336,7 @@ private:
                 } else {
                     poly_.clear();
                     auto flush = [&](bool closed) {
-                        if (dashed) dashPoly(poly_, closed, hw, ss, dashDev_, phase);
+                        if (dashed) dashPoly(poly_, closed, hw, ss, *dashed);
                         else strokePoly(poly_, closed, hw, ss);
                         poly_.clear();
                     };
@@ -2553,13 +2579,30 @@ private:
         return std::clamp(1.f - open / period, 0.f, 1.f);
     }
 
+    // dashCoverage for a paint's pattern; the last one is kept, as strokes in a row share it.
+    float meanCoverage(const Paint& p) {
+        if (meanDash_ != p.dash || meanWidth_ != p.width || meanCap_ != p.cap) {
+            const DashPattern& dp = pd_.dashes[p.dash - 1];
+            mean_ = dashCoverage(dp.len, dp.period, p.width, p.cap);
+            meanDash_ = p.dash;
+            meanWidth_ = p.width;
+            meanCap_ = p.cap;
+        }
+        return mean_;
+    }
+    uint32_t meanDash_ = 0;
+    int meanCap_ = 0;
+    float meanWidth_ = 0, mean_ = 1;
+
     // Dashes too fine to draw over a path: the pattern starts again at its phase in every subpath (8.4.3.6), so a
     // subpath shorter than a few periods covers what its own stretch of the pattern covers, not the mean. When every
     // subpath is short, the path gets their shares weighed by length; with one long subpath or more, 'whole'
-    // (dashCoverage, the share of a long one): one opacity for the path cannot serve both.
+    // (dashCoverage, the share of a long one): one opacity for the path cannot serve both. Patterns of many lengths
+    // take 'whole' too: reading them for each subpath, all under a few pixels long, would cost more than it shows.
     float fineDashCoverage(const DL& d, const Cmd& c, const Mat& M, const DashPattern& dp, float sc, float width, int cap,
                            float whole) {
         const size_t n = dp.len.size();
+        if (n > 128) return whole;
         const size_t m = n % 2 ? 2 * n : n;  // one cycle of dash and gap
         auto len = [&](size_t k) { return std::max(dp.len[k % n], 0.f) * sc; };
         float cyc = 0;
@@ -8979,7 +9022,6 @@ private:
     ClipLog clipLogs_[kClipLogs];  // see clipLog()
     uint64_t clipLogTick_ = 0;
     std::vector<Pt> poly_, dash_;
-    std::vector<float> dashDev_;
     int maxH_ = 32;
 };
 

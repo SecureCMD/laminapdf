@@ -7905,6 +7905,48 @@ TEST_CASE("render: an embedded CMap uses another embedded CMap named by /UseCMap
     CHECK(i.px == refI.px);
 }
 
+TEST_CASE("render: embedded CMaps that use one another, any number deep") {
+    const std::string ttf = fileBytes(std::string(LEYENDA_TEST_FONT_DIR) + "/LiberationSans-Regular.ttf");
+    CHECK(ttf.size() > 1000);
+    if (ttf.size() <= 1000) return;
+    const std::string info = "/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>";
+    // CMaps 9 .. 8 + n, each using the next; CMap i maps code 0x2000 + i, to glyph 43 ('H') in the last one only.
+    // 'loop': the last uses the first again.
+    auto page = [&](const std::string& encoding, int n, bool loop, const std::string& text) {
+        std::vector<std::string> objs = {
+            "<< /Type /Font /Subtype /Type0 /BaseFont /Sans /Encoding " + encoding + " /DescendantFonts [6 0 R] >>",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Sans " + info +
+                " /FontDescriptor 7 0 R /DW 1000 /CIDToGIDMap /Identity >>",
+            "<< /Type /FontDescriptor /FontName /Sans /Flags 32 /FontBBox [0 -200 1000 900] /ItalicAngle 0 "
+            "/Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>",
+            streamObj("/Length1 " + std::to_string(ttf.size()), ttf)};
+        for (int i = 0; i < n; ++i) {
+            const int up = i + 1 < n ? 10 + i : loop ? 9 : 0;
+            char code[16];
+            std::snprintf(code, sizeof code, "%04X", 0x2000 + i);
+            const std::string name = "/P" + std::to_string(i);
+            const std::string use = up ? "/P" + std::to_string(up - 9) + " usecmap " : "";
+            objs.push_back(streamObj(
+                "/Type /CMap /CMapName " + name + " " + info + (up ? " /UseCMap " + std::to_string(up) + " 0 R" : ""),
+                "/CIDInit /ProcSet findresource begin 12 dict begin begincmap " + use + "/CMapName " + name +
+                    " def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <" + code + "> <" +
+                    code + "> " + (i + 1 == n ? "43" : "0") + " endcidrange endcmap CMapName currentdict /CMap "
+                    "defineresource pop end end"));
+        }
+        return render(onePage("BT /F1 60 Tf 20 30 Td " + text + " Tj ET", "/Font << /F1 5 0 R >>", "", objs));
+    };
+    const Rendered ref = page("/Identity-H", 0, false, "<002B>"), none = page("/Identity-H", 0, false, "<0000>");
+    CHECK(ref.px != none.px);
+    for (int n : {5, 20, 300, 1024})
+        for (bool loop : {false, true}) {
+            char last[16];
+            std::snprintf(last, sizeof last, "<%04X>", 0x2000 + n - 1);
+            const Rendered r = page("9 0 R", n, loop, last);
+            CHECK_MSG(r.ok, std::to_string(n));
+            CHECK_MSG(r.px == ref.px, std::to_string(n) + (loop ? " looped" : ""));
+        }
+}
+
 TEST_CASE("render: a closed subpath that comes back to its start joins there as at its other corners") {
     // A square whose last lineto returns to the start before closepath, as glyph outlines do: the corner at the
     // start is a miter like the others, not a join with the zero-length closing segment.

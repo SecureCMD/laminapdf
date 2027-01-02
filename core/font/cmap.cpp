@@ -263,9 +263,20 @@ bool CMap::parse(const uint8_t* p, size_t n) {
     return hasCodespace() || hasCid() || hasUnicode() || !use_.empty();
 }
 
+CMap::~CMap() {
+    // A parent no one else holds is released here, not by the destructor of the one before it.
+    std::shared_ptr<const CMap> p = std::move(parent_);
+    while (p && p.use_count() == 1) {
+        std::shared_ptr<const CMap> up = std::move(p->parent_);
+        p = std::move(up);
+    }
+}
+
 size_t CMap::next(const uint8_t* p, size_t n, uint32_t& code) const {
     if (!n) return 0;
-    if (spaces_.empty() && parent_) return parent_->next(p, n, code);
+    const CMap* m = this;
+    while (m->spaces_.empty() && m->parent_) m = m->parent_.get();
+    if (m != this) return m->next(p, n, code);
     if (spaces_.empty()) {  // two bytes, as Identity
         if (n < 2) return 0;
         code = uint32_t(p[0]) << 8 | p[1];
@@ -296,29 +307,37 @@ size_t CMap::next(const uint8_t* p, size_t n, uint32_t& code) const {
     return k;
 }
 
-uint32_t CMap::cid(uint32_t code, bool* found) const {
-    if (found) *found = true;
+bool CMap::ownCid(uint32_t code, uint32_t& cid) const {
     auto it = cidSingle_.find(code);
-    if (it != cidSingle_.end()) return it->second;
+    if (it != cidSingle_.end()) return cid = it->second, true;
     auto r = std::upper_bound(cidRanges_.begin(), cidRanges_.end(), code,
                               [](uint32_t c, const CidRange& x) { return c < x.lo; });
     for (int k = 0; k < 16 && r != cidRanges_.begin(); ++k) {  // overlapping ranges: the nearest few
         --r;
-        if (code <= r->hi) return r->cid + (code - r->lo);
+        if (code <= r->hi) return cid = r->cid + (code - r->lo), true;
     }
-    if (parent_) {
-        bool inParent = false;
-        const uint32_t c = parent_->cid(code, &inParent);
-        if (inParent) return c;
-    }
-    if (found) *found = false;
+    return false;
+}
+
+// The CID mappings of this CMap and the ones it uses come first, then their notdef mappings.
+uint32_t CMap::cid(uint32_t code, bool* found) const {
+    if (found) *found = true;
     uint32_t c = 0;
+    for (const CMap* m = this; m; m = m->parent_.get())
+        if (m->ownCid(code, c)) return c;
+    if (found) *found = false;
     return notdefCid(code, c) ? c : 0;
 }
 
 // A code that no CID mapping covers takes the CID of its notdef mapping: a notdefchar, or the first CID of its
-// notdefrange (every code of the range maps to it). Searched here, then in the CMap this one uses.
+// notdefrange (every code of the range maps to it). Searched here, then in the CMaps this one uses.
 bool CMap::notdefCid(uint32_t code, uint32_t& cid) const {
+    for (const CMap* m = this; m; m = m->parent_.get())
+        if (m->ownNotdefCid(code, cid)) return true;
+    return false;
+}
+
+bool CMap::ownNotdefCid(uint32_t code, uint32_t& cid) const {
     auto it = notdefSingle_.find(code);
     if (it != notdefSingle_.end()) return cid = it->second, true;
     auto r = std::upper_bound(notdefRanges_.begin(), notdefRanges_.end(), code,
@@ -327,10 +346,16 @@ bool CMap::notdefCid(uint32_t code, uint32_t& cid) const {
         --r;
         if (code <= r->hi) return cid = r->cid, true;
     }
-    return parent_ && parent_->notdefCid(code, cid);
+    return false;
 }
 
 int CMap::unicode(uint32_t code, char32_t* out, int cap) const {
+    for (const CMap* m = this; m; m = m->parent_.get())
+        if (const int k = m->ownUnicode(code, out, cap); k >= 0) return k;
+    return 0;
+}
+
+int CMap::ownUnicode(uint32_t code, char32_t* out, int cap) const {
     auto put = [&](const std::u32string& s) {
         int k = 0;
         for (char32_t c : s)
@@ -349,7 +374,7 @@ int CMap::unicode(uint32_t code, char32_t* out, int cap) const {
             return put(s);
         }
     }
-    return parent_ ? parent_->unicode(code, out, cap) : 0;
+    return -1;  // not mapped here
 }
 
 }  // namespace leyenda

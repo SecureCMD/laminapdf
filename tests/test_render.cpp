@@ -9461,6 +9461,88 @@ TEST_CASE("render: text knockout keeps overlapping glyphs of one text object fro
     CHECK(render(onePage("0 g BT /F1 60 Tf 10 20 Td [(H) 722 (H)] TJ ET", font)).pd.groups.empty());
 }
 
+TEST_CASE("render: text knockout takes in the glyphs shown before the first translucent one") {
+    // An opaque square glyph, then a gs that makes the same glyph translucent over it, in one text object: the
+    // second knocks the first out and shows over the page, 50 % black (9.3.8). With an opaque gs, or in two text
+    // objects, no group starts early and the opaque square stays black.
+    const std::vector<std::string> objs = {
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+        "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>",
+        streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f")};
+    const std::string res = "/Font << /F1 5 0 R >> /ExtGState << /GS0 << /ca 0.5 >> /GS1 << /ca 1 >> "
+                            "/GS2 << /ca 0.5 /BM /Multiply >> >>";
+    auto centre = [&](const std::string& content) {
+        const Rendered r = render(onePage(content, res, "", objs));
+        CHECK(r.ok);
+        return int(R(r.at(50, 50)));
+    };
+    auto near128 = [](int v) { return std::abs(v - 128) <= 4; };
+    for (const char* g : {"/GS0", "/GS2"}) {
+        const int v = centre(std::string("0 g BT /F1 40 Tf 30 30 Td (a) Tj ") + g + " gs 0 0 Td (a) Tj ET");
+        CHECK_MSG(near128(v), std::string(g) + ": " + std::to_string(v));
+    }
+    // Operands with strings, arrays and names on the way, and a marked-content dictionary.
+    const int busy = centre("0 g BT /F1 40 Tf 30 30 Td [(a\\)\\() 0] TJ /P <</MCID 0>> BDC (\\(>) Tj EMC "
+                            "0 0 Td /GS0 gs (a) Tj ET");
+    CHECK_MSG(near128(busy), std::to_string(busy));
+    // The gs named with an escape: the same resource key (7.3.5).
+    const int escaped = centre("0 g BT /F1 40 Tf 30 30 Td (a) Tj /GS#30 gs 0 0 Td (a) Tj ET");
+    CHECK_MSG(near128(escaped), std::to_string(escaped));
+    CHECK(centre("0 g BT /F1 40 Tf 30 30 Td (a) Tj /GS1 gs 0 0 Td (a) Tj ET") < 10);
+    CHECK(centre("0 g BT /F1 40 Tf 30 30 Td (a) Tj ET /GS0 gs BT /F1 40 Tf 30 30 Td (a) Tj ET") < 10);
+}
+
+TEST_CASE("render: text knockout looks ahead across the pieces of large contents") {
+    // Contents read in pieces: 36 text objects of two Type 3 squares in one place, the first opaque, the second at
+    // half opacity after 150 KB of white space, between long runs of white space. Each square is 50 % black.
+    std::string block;
+    uint32_t x = 12345;
+    const char kWs[] = {'\t', '\n', '\f', '\r', ' ', '\0'};
+    for (size_t i = 0; i < (size_t(1) << 20); ++i) {
+        x = x * 1103515245u + 12345u;
+        block += kWs[(x >> 16) % 6];
+    }
+    std::string content;
+    content.reserve(size_t(32) << 20);
+    for (int k = 0; k < 36; ++k) {
+        const int px = 4 + 16 * (k % 6), py = 4 + 16 * (k / 6);
+        content += block.substr(0, size_t(700) * 1024 + size_t(k) * 7919);
+        content += "/GS1 gs 0 g BT /F1 8 Tf " + std::to_string(px) + " " + std::to_string(py) + " Td (a) Tj";
+        content += block.substr(size_t(k) * 1013, size_t(150) * 1024);
+        content += " /GS0 gs 0 0 Td (a) Tj ET\n";
+    }
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> "
+          "/ExtGState << /GS0 << /ca 0.5 >> /GS1 << /ca 1 >> >> >> >>");
+    b.add(streamObj("/Filter /FlateDecode", zlibCompress(content)));
+    b.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+          "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>");
+    b.add(streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    const std::string pdf = b.build();
+    CHECK(pdf.size() > (size_t(8) << 20));  // read in pieces on every system
+    // Read by this thread alone, lexed in parallel, and interpreted in segments on other threads.
+    const struct {
+        int lex, interp;
+        uint32_t ops;
+    } modes[] = {{0, 0, 0}, {2, 0, 0}, {1, 2, 0}, {1, 1, 8}, {1, 1, 64}};
+    for (const auto& m : modes) {
+        leyenda::g_parLexMode = m.lex;
+        leyenda::g_parInterpMode = m.interp;
+        leyenda::g_parInterpOps = m.ops;
+        const Rendered r = render(pdf);
+        const std::string mode = std::to_string(m.lex) + "/" + std::to_string(m.interp) + "/" + std::to_string(m.ops);
+        CHECK_MSG(r.ok, mode);
+        for (int k = 0; k < 36; ++k) {
+            const int cx = 8 + 16 * (k % 6), cy = 100 - (8 + 16 * (k / 6));
+            CHECK_MSG(near(r.at(cx, cy), 128, 128, 128, 4), mode + ", square " + std::to_string(k));
+        }
+    }
+    leyenda::g_parLexMode = leyenda::g_parInterpMode = 0;
+    leyenda::g_parInterpOps = 0;
+}
+
 TEST_CASE("render: text knockout with Type 3 glyphs and a blend mode") {
     // Two square glyphs 40 wide overlapping by 20 (character spacing -20), in one text object.
     const std::string glyph = "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f";

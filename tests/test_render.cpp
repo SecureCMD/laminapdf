@@ -1155,6 +1155,19 @@ TEST_CASE("render: a Multiply group over detail finer than a pixel blends the gr
     }
 }
 
+// Debug builds and builds with sanitizers, where one page of large textures takes seconds.
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__) || !defined(NDEBUG)
+static constexpr bool kSlowBuild = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer) || __has_feature(memory_sanitizer)
+static constexpr bool kSlowBuild = true;
+#else
+static constexpr bool kSlowBuild = false;
+#endif
+#else
+static constexpr bool kSlowBuild = false;
+#endif
+
 TEST_CASE("render: groups blended point by point past their texture budget are drawn the same by any threads and bands") {
     // The strips of the previous case twice, as two forms, in the upper and lower halves of a group composited with
     // Difference, turned a little, under a triangular clip, 300 px wide: each form's texture is 2048 texels a side,
@@ -1191,6 +1204,7 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
     big.pointBytes = size_t(1) << 30;
     for (size_t budget : {size_t(1) << 30, size_t(0), size_t(12) << 20}) {
         for (bool thinFull : {false, true}) {
+            if (kSlowBuild && thinFull) continue;
             RenderSetup rs;
             rs.width = 300;
             rs.thinFull = thinFull;
@@ -1200,6 +1214,8 @@ TEST_CASE("render: groups blended point by point past their texture budget are d
             CHECK_MSG(std::fabs(mean(a) - 128) < 12, what + ": " + std::to_string(mean(a)));
             for (int threads : {1, 2, 8})
                 for (int bandH : {0, 16, 32, 64}) {
+                    // the two ends in a slow build: low bands on one thread, tall ones on eight
+                    if (kSlowBuild && !(threads == 1 && bandH == 16) && !(threads == 8 && bandH == 64)) continue;
                     RenderSetup o = rs;
                     o.threads = threads;
                     o.bandH = bandH;

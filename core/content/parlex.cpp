@@ -30,8 +30,9 @@ constexpr uint32_t pack(const uint8_t* s, size_t len) {
 bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
     if (mode == 2) return false;
     if (mode == 1) return true;
-    // Contents of several MB (tens of MB decoded, millions of operators), on a machine with cores to spare.
-    return compressedSize >= (uint64_t(4) << 20) && ThreadLimit::threads(4) >= 4;
+    // From some 100,000 operators, on a machine with cores to spare. Below, starting the threads takes what
+    // they save.
+    return compressedSize >= kMid && ThreadLimit::threads(4) >= 4;
 }
 
 ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,

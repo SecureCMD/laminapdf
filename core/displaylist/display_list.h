@@ -448,6 +448,8 @@ struct Stats {
     uint64_t fillRuns = 0;   // polygons filled in runs by the segments' threads (kFastScanRuns)
     uint64_t instances = 0, forms = 0, shadings = 0, ops = 0, qOps = 0, annots = 0;
     uint64_t contentBytes = 0;
+    uint64_t splitForms = 0;    // forms whose contents were read on several threads (kFastFormThreads)
+    uint64_t contentSegs = 0;   // segments of the page's contents interpreted on other threads
     uint64_t splitMeshes = 0;   // meshes decoded on several threads (kFastMeshSplit)
     uint64_t tinyShapes = 0;    // paths read by the fast path for clouds of tiny shapes
     uint64_t dedupPaths = 0;    // paths sharing an identical compact encoding

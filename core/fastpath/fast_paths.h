@@ -33,6 +33,7 @@ enum FastPath : uint32_t {
                                    // whole: those rows drawn as the sweep draws them, without their edges
     kFastMeshSplit = 1u << 20,     // triangles of large meshes (types 4 to 7) made on several threads
     kFastRepeatedEdges = 1u << 21, // paths of very many edges that go over the same few: each counted once, weighted
+    kFastFormThreads = 1u << 22,   // contents of large forms read on several threads, as the page's are
     kFastAll = 0xffffffffu,
 };
 

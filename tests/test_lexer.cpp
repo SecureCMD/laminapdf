@@ -116,3 +116,20 @@ TEST_CASE("lexer: literal string escapes") {
     decodeLiteral("trailing\\", out);
     CHECK(out == "trailing");
 }
+
+TEST_CASE("lexer: containers nest as deep as the depth limit") {
+    // n arrays in each other around a number: at the limit the number is kept; one level more, it is not.
+    auto innermost = [](int n) {
+        Parsed p(std::string(size_t(n), '[') + "42" + std::string(size_t(n), ']'));
+        Obj o = p.obj;
+        for (int k = 0; k < n; ++k) {
+            if (o.t != ObjType::Arr || o.a->v.size() != 1) return Obj();
+            o = o.a->v[0];
+        }
+        return o;
+    };
+    CHECK(Parser::kMaxDepth >= 256);
+    CHECK_EQ(innermost(Parser::kMaxDepth).i, 42);
+    CHECK(innermost(Parser::kMaxDepth).t == ObjType::Int);
+    CHECK(innermost(Parser::kMaxDepth + 1).t != ObjType::Int);
+}

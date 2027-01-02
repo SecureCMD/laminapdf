@@ -33,6 +33,7 @@
 #include "image/image.h"
 #include "cmyk_profile.h"
 #include "pdf_builder.h"
+#include "cpu/big_stack.h"
 #include "cpu/cpu.h"
 #include "fastpath/fast_clip_rings.h"
 #include "raster/raster.h"
@@ -8396,8 +8397,119 @@ TEST_CASE("render: forty forms with groups nested in each other draw the innermo
         }
 }
 
+namespace {
+// n negations around a reference to object 'group': [/Not [/Not ... g 0 R]].
+std::string notChain(int n, int group) {
+    std::string s;
+    for (int k = 0; k < n; ++k) s += "[/Not ";
+    s += std::to_string(group) + " 0 R";
+    s += std::string(size_t(n), ']');
+    return s;
+}
+
+// A page with groups 5 (on) and 6 (off), and a membership dictionary (7) with the given visibility expression,
+// marking a blue square over red.
+std::string veOnePage(const std::string& ve) {
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R 6 0 R] /D << /OFF [6 0 R] >> >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+          "/Resources << /Properties << /M 7 0 R >> >> >>");
+    b.add(streamObj("", "1 0 0 rg 0 0 100 100 re f /OC /M BDC 0 0 1 rg 20 20 60 60 re f EMC"));
+    b.add("<< /Type /OCG /Name (On) >>");
+    b.add("<< /Type /OCG /Name (Off) >>");
+    b.add("<< /Type /OCMD /OCGs [6 0 R] /VE " + ve + " >>");
+    return b.build();
+}
+}  // namespace
+
+TEST_CASE("render: a visibility expression decides instead of the groups it lists") {
+    const struct {
+        const char* ve;
+        bool shown;
+    } cases[] = {
+        {"5 0 R", true},
+        {"[/Not 5 0 R]", false},
+        {"[/And 5 0 R 6 0 R]", false},
+        {"[/Or 5 0 R 6 0 R]", true},
+        {"[/And 5 0 R [/Not 6 0 R]]", true},
+        {"[/Or [/Not 5 0 R] 6 0 R]", false},
+        {"[/And [/Or 6 0 R 5 0 R] [/Not [/And 5 0 R 6 0 R]] 5 0 R]", true},
+    };
+    for (const auto& k : cases) {
+        Rendered r = render(veOnePage(k.ve));
+        CHECK_MSG(r.ok, k.ve);
+        CHECK_MSG(r.at(50, 50) == (k.shown ? 0xffff0000u : 0xff0000ffu), k.ve);  // blue or red
+    }
+}
+
+TEST_CASE("render: a visibility expression nested hundreds of levels deep") {
+    // No nesting limit in the expression: an even number of negations over a group that is on shows the
+    // content, an odd one hides it, and over the group that is off the other way round.
+    for (int n : {33, 64, 65, 66, 200, 253, 254}) {
+        const bool even = n % 2 == 0;
+        const std::string about = std::to_string(n) + " negations";
+        Rendered on = render(veOnePage(notChain(n, 5)));
+        CHECK_MSG(on.ok, about);
+        CHECK_MSG(on.at(50, 50) == (even ? 0xffff0000u : 0xff0000ffu), about + " over the group that is on");
+        Rendered off = render(veOnePage(notChain(n, 6)));
+        CHECK_MSG(off.ok, about);
+        CHECK_MSG(off.at(50, 50) == (even ? 0xff0000ffu : 0xffff0000u), about + " over the group that is off");
+    }
+}
+
 #if __has_include(<pthread.h>)
 #include <pthread.h>
+TEST_CASE("render: objects nested to the depth limit are read at the deepest form on a 512 KB thread") {
+    // 64 forms, each drawing the next; each marks a green fill with a membership dictionary of its own, read
+    // only when that form is drawn, whose expression is 255 negations deep over a group that is on: hidden.
+    // The innermost form draws a blue square. The objects are read with the stack the forms have taken.
+    constexpr int kForms = 64, kNots = 255;
+    PdfBuilder b;
+    b.add("<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [5 0 R] >> >>");
+    b.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R "
+          "/Resources << /XObject << /F 6 0 R >> >> >>");
+    b.add(streamObj("", "1 0 0 rg 0 0 100 100 re f /F Do"));
+    b.add("<< /Type /OCG /Name (On) >>");
+    for (int k = 0; k < kForms; ++k) {  // form k is object 6 + 2k, its membership dictionary 7 + 2k
+        const bool last = k == kForms - 1;
+        std::string res = "/Properties << /M " + std::to_string(7 + 2 * k) + " 0 R >>";
+        if (!last) res += " /XObject << /F " + std::to_string(8 + 2 * k) + " 0 R >>";
+        b.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << " + res + " >>",
+                        std::string("/OC /M BDC 0 1 0 rg 0 0 100 100 re f EMC ") +
+                            (last ? "0 0 1 rg 20 20 60 60 re f" : "/F Do")));
+        b.add("<< /Type /OCMD /VE " + notChain(kNots, 5) + " >>");
+    }
+    struct Job {
+        std::string pdf;
+        Rendered r;
+    } job{b.build(), {}};
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    CHECK(pthread_attr_setstacksize(&at, 512 * 1024) == 0);
+    pthread_t th;
+    auto body = [](void* p) -> void* {
+        Job& j = *static_cast<Job*>(p);
+        RenderSetup rs;
+        rs.threads = 1;
+        j.r = render(j.pdf, rs);
+        return nullptr;
+    };
+    const bool started = pthread_create(&th, &at, body, &job) == 0;
+    CHECK(started);
+    if (started) pthread_join(th, nullptr);
+    pthread_attr_destroy(&at);
+    if (!started) return;
+    CHECK(job.r.ok);
+    // Instrumented or unoptimised builds take several times the stack per level: there the forms or the
+    // objects may be cut sooner, and only surviving is checked.
+    if (kFrameGrowth > 1) return;
+    CHECK(job.r.pd.dropped == 0);
+    CHECK(job.r.at(5, 5) == 0xff0000ffu);    // red: no green anywhere
+    CHECK(job.r.at(50, 50) == 0xffff0000u);  // the innermost form's blue
+}
+
 TEST_CASE("render: three hundred nested forms are drawn from a 512 KB thread without running out of stack") {
     // The interpreter's stack guard stops the first reading before a small thread's stack ends; the page is then
     // read again on a large one.

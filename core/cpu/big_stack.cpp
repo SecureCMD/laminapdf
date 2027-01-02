@@ -10,6 +10,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <intrin.h>
 #include <process.h>
 #include <windows.h>
 #else
@@ -67,23 +68,42 @@ bool runOnLargeStack(size_t bytes, void (*fn)(void*), void* arg) {
 #endif
 }
 
-size_t stackLeft() {
-#if defined(__APPLE__) || defined(__linux__)
-    const uintptr_t here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
-#ifdef __APPLE__
+namespace {
+
+// The lowest address of this thread's stack, 0 where the system does not tell. It does not change while the
+// thread lives, and finding it may be slow (on Linux, for the main thread, it reads the process's memory map).
+uintptr_t stackLow() {
+#if defined(__APPLE__)
     const pthread_t self = pthread_self();
-    const uintptr_t low = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(self)) - pthread_get_stacksize_np(self);
-#else
+    return reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(self)) - pthread_get_stacksize_np(self);
+#elif defined(__linux__)
     pthread_attr_t at;
     if (pthread_getattr_np(pthread_self(), &at) != 0) return 0;
     void* base = nullptr;
     size_t size = 0;
     const bool ok = pthread_attr_getstack(&at, &base, &size) == 0;
     pthread_attr_destroy(&at);
-    if (!ok) return 0;
-    const uintptr_t low = reinterpret_cast<uintptr_t>(base);
+    return ok ? reinterpret_cast<uintptr_t>(base) : 0;
+#elif defined(_WIN32)
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return uintptr_t(low);
+#else
+    return 0;
 #endif
-    return here > low ? size_t(here - low) : 0;
+}
+
+}  // namespace
+
+size_t stackLeft() {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    thread_local const uintptr_t low = stackLow();
+#if defined(_MSC_VER) && !defined(__clang__)
+    const uintptr_t here = reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
+#else
+    const uintptr_t here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+#endif
+    return low && here > low ? size_t(here - low) : 0;
 #else
     return 0;
 #endif

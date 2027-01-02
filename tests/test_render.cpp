@@ -6412,6 +6412,27 @@ TEST_CASE("render: sixty transparency groups one inside another keep the opacity
     CHECK((r.st.dropped & kDropGroupDepth) == 0);
 }
 
+TEST_CASE("render: dashes too fine to draw start again in every subpath") {
+    // Each subpath is shorter than the first dash, so each is drawn whole (8.4.3.6): a solid band, not the
+    // pattern's half coverage. One long subpath with the same dashes keeps the mean.
+    std::string shortOnes;
+    for (int i = 0; i < 2000; ++i) {  // side by side: each starts before the one before it ends
+        char b[64];
+        std::snprintf(b, sizeof b, "%.4f 50 m %.4f 50 l ", 45 + 0.005 * i, 45 + 0.005 * i + 0.0055);
+        shortOnes += b;
+    }
+    RenderSetup big;
+    big.width = 1000;  // each subpath some hundredths of a pixel long
+    const Rendered r = render(onePage("0 0 1 RG 20 w [.006 .006] 0 d " + shortOnes + "S"), big);
+    CHECK(r.ok);
+    CHECK(near(r.at(500, 500), 0, 0, 255, 3));
+    const Rendered longOne = render(onePage("0 0 1 RG 20 w [.006 .006] 0 d 30 50 m 70 50 l S"), big);
+    CHECK(near(longOne.at(500, 500), 128, 128, 255, 3));
+    // With a long subpath among them, the path keeps the long one's mean.
+    const Rendered mixed = render(onePage("0 0 1 RG 20 w [.006 .006] 0 d 30 50 m 70 50 l " + shortOnes + "S"), big);
+    CHECK(near(mixed.at(500, 500), 128, 128, 255, 3));
+}
+
 TEST_CASE("render: a CID font whose CFF is not CID-keyed maps CIDs through its CIDToGIDMap") {
     // CID 1 maps to glyph 2, the square; glyph 1 is empty.
     const std::string pdf = onePage(

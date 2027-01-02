@@ -1897,7 +1897,7 @@ private:
                     dash = &dashDev_;
                     phase = dp.phase * sc;
                 } else if (period > 0) {  // sub-2-px period: solid at the coverage of the dashes with their caps
-                    alpha *= dashCoverage(dp.len, period, p.width, p.cap);
+                    alpha *= fineDashCoverage(d, c, M, dp, sc, p.width, p.cap, dashCoverage(dp.len, period, p.width, p.cap));
                 }
             }
             if (!dash && wdev >= 1.f && !pen_ && !p.strokeShade && coverStroke(d, c, M, hw, p.cap)) {
@@ -2535,6 +2535,70 @@ private:
         }
         if (n % 2) open *= 0.5f;  // the doubled array spans two periods
         return std::clamp(1.f - open / period, 0.f, 1.f);
+    }
+
+    // Dashes too fine to draw over a path: the pattern starts again at its phase in every subpath (8.4.3.6), so a
+    // subpath shorter than a few periods covers what its own stretch of the pattern covers, not the mean. When every
+    // subpath is short, the path gets their shares weighed by length; with one long subpath or more, 'whole'
+    // (dashCoverage, the share of a long one): one opacity for the path cannot serve both.
+    float fineDashCoverage(const DL& d, const Cmd& c, const Mat& M, const DashPattern& dp, float sc, float width, int cap,
+                           float whole) {
+        const size_t n = dp.len.size();
+        const size_t m = n % 2 ? 2 * n : n;  // one cycle of dash and gap
+        auto len = [&](size_t k) { return std::max(dp.len[k % n], 0.f) * sc; };
+        float cyc = 0;
+        for (size_t k = 0; k < m; ++k) cyc += len(k);
+        if (n == 0 || !(cyc > 0) || !std::isfinite(cyc)) return whole;
+        // how far a cap reaches into the gap past its dash's end, on average over the width (round: pi r / 4)
+        const float w = std::max(width, 0.f) * sc;
+        const float reach = cap == 2 ? 0.5f * w : cap == 1 ? 0.39269908f * w : 0.f;
+        const float ph = std::fmod(std::max(dp.phase, 0.f) * sc, cyc);
+        size_t k0 = 0;
+        float left0 = len(0), acc = 0;
+        for (size_t k = 0; k < m; ++k) {  // the dash or gap the phase falls in, and what is left of it
+            if (acc + len(k) > ph) { k0 = k; left0 = acc + len(k) - ph; break; }
+            acc += len(k);
+        }
+        double total = 0, covered = 0;
+        bool anyLong = false;
+        auto subpath = [&](float L) {
+            if (!(L > 0) || !std::isfinite(L)) return;
+            total += L;
+            if (L >= 8.f * cyc) { anyLong = true; return; }
+            float t = 0, open = 0, left = left0;
+            for (size_t k = k0; t < L; k = (k + 1) % m) {
+                const float l = std::min(left, L - t);
+                if (k % 2) {  // a gap, less what the caps of the dashes beside it in this subpath cover
+                    const int sides = (t > 0) + (t + l < L);
+                    open += std::max(0.f, l - reach * float(sides));
+                }
+                t += l;
+                left = len(k + 1);
+            }
+            covered += double(L) - double(std::min(open, L));
+        };
+        const PathData pd = pathOf(d, c, M, -1.f);
+        const float* q = pd.pts;
+        Pt cur{0, 0}, start{0, 0};
+        float L = 0;
+        auto dist = [](Pt a, Pt b) { return std::hypot(b.x - a.x, b.y - a.y); };
+        for (uint32_t i = 0; i < pd.nv; ++i) {
+            switch (Verb(pd.verbs[i])) {
+                case Verb::Move: subpath(L); L = 0; start = cur = xf(M, q[0], q[1]); q += 2; break;
+                case Verb::Line: { const Pt e = xf(M, q[0], q[1]); L += dist(cur, e); cur = e; q += 2; break; }
+                case Verb::Cubic: {  // between the chord and the control polygon
+                    const Pt a = xf(M, q[0], q[1]), b = xf(M, q[2], q[3]), e = xf(M, q[4], q[5]);
+                    L += 0.5f * (dist(cur, e) + dist(cur, a) + dist(a, b) + dist(b, e));
+                    cur = e;
+                    q += 6;
+                    break;
+                }
+                case Verb::Close: subpath(L + dist(cur, start)); L = 0; cur = start; break;  // what follows is a new one
+            }
+        }
+        subpath(L);
+        if (anyLong || !(total > 0)) return whole;
+        return std::clamp(float(covered / total), 0.f, 1.f);
     }
 
     // ---- images -------------------------------------------------------------------------------

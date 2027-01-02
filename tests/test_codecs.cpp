@@ -459,7 +459,7 @@ TEST_CASE("jpx: gray, RGB and CMYK images converted in bands of rows give the pi
     }
 }
 
-TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples of one decode") {
+TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples of one decode, scaled or raw") {
     struct Case { int w, h, nc, tile; OPJ_PROG_ORDER prog; bool tp, poc, lossless; };
     const Case cases[] = {
         {1129, 793, 3, 256, OPJ_LRCP, false, false, false},   // a grid with partial tiles at the right and bottom
@@ -467,6 +467,7 @@ TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples
         {900, 700, 3, 200, OPJ_PCRL, false, true, false},     // a progression order change in every tile
         {777, 1001, 3, 160, OPJ_CPRL, true, false, true},     // reversible, component first
         {300, 260, 1, 128, OPJ_LRCP, false, false, false},    // small: 3 x 3 tiles just over the least size
+        {1297, 845, 4, 256, OPJ_LRCP, false, false, false},   // four components, each piece written by its own thread
         {800, 640, 3, 0, OPJ_LRCP, false, false, false},      // one tile: decoded whole either way
     };
     if (leyenda::jpxThreads() < 2) return;  // one core: nothing is decoded in pieces
@@ -474,19 +475,20 @@ TEST_CASE("jpx: a tiled image decoded in pieces of whole tiles gives the samples
         const std::vector<uint8_t> j2k = encodeJ2k(c.w, c.h, c.nc, c.tile, c.prog, c.tp, c.poc, c.lossless);
         CHECK(!j2k.empty());
         if (j2k.empty()) continue;
-        for (int reduce : {0, 1, 2}) {
+        for (int reduce : {0, 1, 2})
+        for (bool raw : {false, true}) {
             leyenda::JpxImage whole, pieces;
             {
                 const leyenda::ThreadLimit one(1);  // one thread: one decode of the whole image
-                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, whole));
+                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, raw, whole));
             }
             {
                 const leyenda::ThreadLimit three(3);  // another cut: three threads
                 leyenda::JpxImage third;
-                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, third));
+                CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, raw, third));
                 CHECK(third.px == whole.px);
             }
-            CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, false, pieces));
+            CHECK(leyenda::jpxDecode(j2k.data(), j2k.size(), reduce, nullptr, raw, pieces));
             CHECK_EQ(pieces.w, whole.w);
             CHECK_EQ(pieces.h, whole.h);
             CHECK_EQ(pieces.comps, whole.comps);

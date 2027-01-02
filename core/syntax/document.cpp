@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "syntax/document.h"
+#include "cpu/thread_limit.h"
 #include "syntax/inflate_pipe.h"
 
 #include <algorithm>
@@ -1992,7 +1993,7 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
             memcpy(above.data(), buf.data() + (n - 1) * unit + 1, rowBytes);
             return more;
         };
-        if (len >= kRowPipeMin) {  // large: inflated on helper threads
+        if (len >= kRowPipeMin && !ThreadLimit::alone()) {  // large: inflated on helper threads
             InflatePipe pipe(data, len, std::move(dec), true, source_.get(), (fast & kFastFlateBytes) != 0);
             for (bool more = true; more;) {
                 const size_t n = pipe.read(buf.data(), buf.size()) / unit;  // a partial last row is dropped
@@ -2015,7 +2016,7 @@ bool Document::decodeRows(const Stream* s, size_t rowBytes, const std::function<
         if (more && have >= unit) hand(have / unit);
         return true;
     }
-    if (len < kRowPipeMin) {
+    if (len < kRowPipeMin || ThreadLimit::alone()) {
         rows = flateRows(data, len, rowBytes, pp, onRow);
         return true;
     }

@@ -137,6 +137,9 @@ public:
         cmsHPROFILE p = cmsOpenProfileFromMem(data, cmsUInt32Number(len));
         if (!p) return nullptr;
         const bool cmyk = cmsGetColorSpace(p) == cmsSigCmykData;
+        // One without tables to its inks (only CMYK to the connection space) keeps the grid's own inverse.
+        const bool inverse = cmsIsIntentSupported(p, INTENT_PERCEPTUAL, LCMS_USED_AS_OUTPUT) &&
+                             cmsIsIntentSupported(p, INTENT_RELATIVE_COLORIMETRIC, LCMS_USED_AS_OUTPUT);
         cmsCloseProfile(p);
         if (!cmyk) return nullptr;
         auto bytes = std::make_shared<std::vector<uint8_t>>(data, data + len);
@@ -148,7 +151,7 @@ public:
             [bytes](uint8_t* keyNodes) {  // gray drawn as ink needs only these
                 return color_detail::cmykProfileKeyNodes(bytes->data(), bytes->size(), keyNodes);
             });
-        g->setInverse(inverseFrom(bytes));
+        if (inverse) g->setInverse(inverseFrom(bytes));
         return g;
     }
 

@@ -1819,6 +1819,52 @@ TEST_CASE("render: an image drawn eight times smaller or more is reduced exactly
     }
 }
 
+TEST_CASE("render: an image's exact reduction stays whole while other places push it out of the image's cache") {
+    // The image keeps the reductions of its last two grids of device pixels. A band drawing from one holds it while
+    // other bands, on other threads, reduce the same image for two more places and push it out: what it holds must
+    // stay the pixels it was given until it lets go.
+    const std::string pdf = onePage("q 41.3 0 0 41.3 20.35 30.6 cm /I Do Q", "/XObject << /I 5 0 R >>", "",
+                                    {streamObj("/Type /XObject /Subtype /Image /Width 400 /Height 400 /ColorSpace "
+                                               "/DeviceGray /BitsPerComponent 8", stripes400())});
+    std::string err;
+    auto doc = Document::open(std::make_unique<OwnedBytes>(pdf), err, "");
+    CHECK(doc);
+    if (!doc) return;
+    ColorStore colours(*doc, ColorOptions{});
+    ImageStore store;
+    RenderSetup rs;
+    rs.images = &store;
+    rs.doc = doc.get();
+    rs.colorStore = &colours;
+    const Rendered r = render(pdf, rs);
+    CHECK(r.ok);
+    CHECK(r.pd.images.size() == 1);
+    if (!r.ok || r.pd.images.size() != 1 || !r.pd.images[0]) return;
+    ImageEntry& ie = *r.pd.images[0];
+    CHECK(ie.boxable());
+    const auto grid = [](int x0, int side) {  // the image drawn side x side px at (x0, 10)
+        BoxGrid g;
+        g.x0 = x0, g.y0 = 10, g.nx = side, g.ny = side;
+        g.ua = 400.0 / side, g.ue = -x0 * 400.0 / side;
+        g.va = 400.0 / side, g.ve = -10 * 400.0 / side;
+        return g;
+    };
+    const auto held = ie.boxLevel(grid(3, 37));
+    CHECK(held);
+    if (!held) return;
+    const std::vector<uint32_t> was = held->px;
+    const int w = held->w, h = held->h;
+    CHECK(w == 37);
+    CHECK(ie.boxLevel(grid(50, 41)));
+    CHECK(ie.boxLevel(grid(7, 29)));  // the first grid is now out of the image's two
+    CHECK(held->w == w);
+    CHECK(held->h == h);
+    CHECK(held->px == was);
+    const auto again = ie.boxLevel(grid(3, 37));  // made again: the same pixels
+    CHECK(again);
+    if (again) CHECK(again->px == was);
+}
+
 TEST_CASE("render: images reduced exactly that abut leave no seam between them") {
     // Two flat images side by side, the edge between them at x = 50.45, both reduced 10 times or more: the pixel they
     // share takes the one colour on the samples each covers, with nothing of the white page between them.

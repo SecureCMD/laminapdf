@@ -576,16 +576,21 @@ bool ImageEntry::boxable() const {
     return !d->get("SMask") && !d->get("Mask") && !d->get("ImageMask");
 }
 
-const ImageLevel* ImageEntry::boxLevel(const BoxGrid& g, uint32_t fast) {
+std::shared_ptr<const ImageLevel> ImageEntry::boxLevel(const BoxGrid& g, uint32_t fast) {
     if (g.nx <= 0 || g.ny <= 0 || !boxable()) return nullptr;
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& [k, l] : boxes_)
-        if (k == g) return touch(l.get());
-    auto lv = std::make_unique<ImageLevel>();
+        if (k == g) {
+            touch(l.get());
+            return l;
+        }
+    auto lv = std::make_shared<ImageLevel>();
     if (!decodeAt(1, *lv, 0, fast, &g)) return nullptr;
+    // A level pushed out here may still be drawn by a band that asked for it: it goes when the last holder lets go.
     if (boxes_.size() >= 2) boxes_.erase(boxes_.begin());
-    boxes_.emplace_back(g, std::move(lv));
-    return touch(boxes_.back().second.get());
+    boxes_.emplace_back(g, lv);
+    touch(lv.get());
+    return lv;
 }
 
 namespace {

@@ -62,8 +62,9 @@ public:
     bool boxable() const;
     // The image reduced to the device pixels of 'g', each the exact mean of the samples it covers (the part of
     // them inside it): the level's pixel (i, j) is device pixel (g.x0 + i, g.y0 + j). Thread-safe, kept like a
-    // level (the last two grids); null if it cannot be made.
-    const ImageLevel* boxLevel(const BoxGrid& g, uint32_t fast = kFastAll);
+    // level (the last two grids); null if it cannot be made. Held, it stays valid while other bands ask for more
+    // grids of the same image and push it out of those two.
+    std::shared_ptr<const ImageLevel> boxLevel(const BoxGrid& g, uint32_t fast = kFastAll);
     size_t bytes() const;
     // The same image with the Decode array of a JPX image ignored, as ISO 32000-1 7.4.9 reads (applied by
     // default when the dictionary gives the colour space, as other readers do); itself when that changes nothing.
@@ -115,7 +116,7 @@ private:
     bool decodeUpscaled(int denom, ImageLevel& out);
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<ImageLevel>> levels_;  // sorted by scale, descending
-    std::vector<std::pair<BoxGrid, std::unique_ptr<ImageLevel>>> boxes_;  // boxLevel's, the latest last
+    std::vector<std::pair<BoxGrid, std::shared_ptr<ImageLevel>>> boxes_;  // boxLevel's, the latest last
 };
 
 class ImageStore {

@@ -4200,6 +4200,43 @@ TEST_CASE("render: fill and stroke with transparency are one object") {
     CHECK(near(r.at(15, 50), mix(0.9, 0.85, 0.4), mix(0.85, 0.25, 0.4), mix(0.25, 0.35, 0.4)));
 }
 
+TEST_CASE("render: in fill and stroke, a stroke thinned by fine dashes or width knocks out the fill by its coverage") {
+    // B is a knockout group (11.7.4.4): the stroke replaces the fill in proportion to its shape, and its opacity
+    // only sets what it replaces it with. Dashes finer than a pixel are drawn solid at their coverage (here half),
+    // which is shape: half the fill stays. Backdrop a, fill b, stroke c, all over the page.
+    const double a[3] = {0.94, 0.24, 0.08}, b[3] = {0.67, 0.05, 0.50}, c[3] = {0.42, 0.75, 0.43};
+    auto rgb = [](const double* v) {
+        return std::to_string(v[0]) + " " + std::to_string(v[1]) + " " + std::to_string(v[2]);
+    };
+    const std::string back = rgb(a) + " rg 0 0 100 100 re f ";
+    const std::string path = " 200 w [.02 .02] 0 d -80 -80 m -80 80 l 180 80 l 180 -80 l h B";
+    auto px = [](double v) { return int(std::lround(255 * v)); };
+    for (bool full : {false, true}) {
+        RenderSetup rs;
+        rs.thinFull = full;
+        {   // stroke at opacity 0.5: half the fill, half the stroke over the backdrop
+            Rendered r = render(onePage(back + "/A gs " + rgb(b) + " rg " + rgb(c) + " RG" + path,
+                                        "/ExtGState << /A << /CA .5 >> >>"), rs);
+            CHECK(r.ok);
+            CHECK_MSG(near(r.at(50, 50), px(0.5 * b[0] + 0.25 * (a[0] + c[0])), px(0.5 * b[1] + 0.25 * (a[1] + c[1])),
+                           px(0.5 * b[2] + 0.25 * (a[2] + c[2])), 4), full ? "thin full" : "coverage");
+        }
+        {   // Multiply at opacity 1: half the fill on the backdrop, half the stroke on the backdrop
+            Rendered r = render(onePage(back + "/M gs " + rgb(b) + " rg " + rgb(c) + " RG" + path,
+                                        "/ExtGState << /M << /BM /Multiply >> >>"), rs);
+            CHECK(r.ok);
+            CHECK_MSG(near(r.at(50, 50), px(0.5 * a[0] * (b[0] + c[0])), px(0.5 * a[1] * (b[1] + c[1])),
+                           px(0.5 * a[2] * (b[2] + c[2])), 4), full ? "thin full" : "coverage");
+        }
+    }
+    {   // the same dashes stroked after the fill, as two objects: the stroke at a quarter over the fill
+        Rendered r = render(onePage(back + rgb(b) + " rg -80 -80 260 260 re f /A gs " + rgb(c) +
+                                        " RG 200 w [.02 .02] 0 d -80 -80 m -80 80 l 180 80 l 180 -80 l h S",
+                                    "/ExtGState << /A << /CA .5 >> >>"));
+        CHECK(near(r.at(50, 50), px(0.75 * b[0] + 0.25 * c[0]), px(0.75 * b[1] + 0.25 * c[1]), px(0.75 * b[2] + 0.25 * c[2]), 4));
+    }
+}
+
 TEST_CASE("render: shadings use the blend mode of the graphics state") {
     // Red under a green shading: Multiply gives black, Normal gives green.
     const std::string sh = "/Shading << /Sh0 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] "

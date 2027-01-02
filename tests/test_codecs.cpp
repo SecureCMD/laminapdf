@@ -427,6 +427,54 @@ TEST_CASE("jpx: tiny code-blocks over a huge image are refused before decoding")
     CHECK(leyenda::jpxDecode(kJp2PaletteOfSecond, sizeof kJp2PaletteOfSecond, 0, nullptr, false, im));
 }
 
+TEST_CASE("jpx: one-pixel precincts over a huge image are refused before decoding") {
+    // 8192 x 8192, one resolution, 64 x 64 code-blocks but 1 x 1 precincts: code-blocks are cut to their precinct,
+    // 67 million of each to set up.
+    std::vector<uint8_t> j2k = {
+        0xff, 0x4f,                                                                    // SOC
+        0xff, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x00,  // SIZ
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x01,
+        0xff, 0x52, 0x00, 0x0d, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x04, 0x04, 0x00, 0x01, 0x00,  // COD, precincts
+        0xff, 0x5c, 0x00, 0x04, 0x40, 0x48,                                            // QCD, no quantization
+        0xff, 0x90, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x01,        // SOT
+        0xff, 0x93, 0xff, 0xd9};                                                       // SOD, EOC
+    leyenda::JpxInfo info;
+    CHECK(leyenda::jpxInfo(j2k.data(), j2k.size(), info));
+    CHECK_EQ(info.w, 8192);
+    CHECK(info.codeBlocks > (int64_t(1) << 26));
+    if (info.codeBlocks <= (int64_t(1) << 26)) return;  // not refused: decoding would set them all up
+    leyenda::JpxImage im;
+    CHECK(!leyenda::jpxDecode(j2k.data(), j2k.size(), 0, nullptr, false, im));
+}
+
+TEST_CASE("jpx: an ordinary large image counts its code-blocks, not its pixels") {
+    // 8192 x 8192, six resolutions, 64 x 64 code-blocks: about 16 000 of them, whether the precincts are left at their
+    // largest or set to 128 x 128 at every resolution.
+    for (bool precincts : {false, true}) {
+        std::vector<uint8_t> j2k = {
+            0xff, 0x4f,                                                                    // SOC
+            0xff, 0x51, 0x00, 0x29, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x00,  // SIZ
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x01};
+        const uint8_t cod[] = {0xff, 0x52, 0x00, uint8_t(precincts ? 0x12 : 0x0c), uint8_t(precincts ? 1 : 0),
+                               0x00, 0x00, 0x01, 0x00, 0x05, 0x04, 0x04, 0x00, 0x01};      // COD, five decompositions
+        j2k.insert(j2k.end(), cod, cod + sizeof cod);
+        if (precincts) j2k.insert(j2k.end(), 6, 0x77);                                     // 128 x 128 precincts
+        const uint8_t qcd[] = {0xff, 0x5c, 0x00, 0x13, 0x40};                              // QCD, no quantization
+        j2k.insert(j2k.end(), qcd, qcd + sizeof qcd);
+        j2k.insert(j2k.end(), 16, 0x48);
+        const uint8_t tail[] = {0xff, 0x90, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x01,  // SOT
+                                0xff, 0x93, 0xff, 0xd9};                                   // SOD, EOC
+        j2k.insert(j2k.end(), tail, tail + sizeof tail);
+        leyenda::JpxInfo info;
+        CHECK(leyenda::jpxInfo(j2k.data(), j2k.size(), info));
+        CHECK_EQ(info.levels, 5);
+        CHECK(info.codeBlocks > 10000);
+        CHECK(info.codeBlocks < 30000);
+    }
+}
+
 namespace {
 
 // G4 (MMR) lines for tests, against an all-white reference line.

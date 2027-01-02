@@ -554,7 +554,7 @@ public enum StrictSpec : uint
     /// <summary>DefaultGray, DefaultRGB and DefaultCMYK in the resources replace the device colour spaces they name, even
     /// with <see cref="CompatSpec.IgnoreDefaultColorSpaces"/> (they do by default).</summary>
     DefaultColorSpaces = 2,
-    /// <summary>Type 3 glyphs are painted whatever the text rendering mode, the invisible modes 3 and 7 included.</summary>
+    /// <summary>No effect: Type 3 glyphs are always painted in every text rendering mode but the invisible mode 3, the only one that applies to them.</summary>
     Type3RenderModes = 4,
     /// <summary>Forms, Type 3 glyphs and soft masks nest without the depth limit of 64.</summary>
     DeepNesting = 8,

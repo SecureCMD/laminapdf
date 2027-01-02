@@ -153,8 +153,9 @@ enum {
                                        /* device colour spaces they name: colours, images and shadings, in pages,    */
                                        /* forms, patterns and glyphs, each with its own resources. Now the default:  */
                                        /* the bit applies them even under LP_COMPAT_IGNORE_DEFAULT_COLORSPACES       */
-    LP_STRICT_TYPE3_RENDER_MODES = 4,  /* Type 3 glyphs are painted whatever the text rendering mode, the invisible  */
-                                       /* modes 3 and 7 included                                                     */
+    LP_STRICT_TYPE3_RENDER_MODES = 4,  /* no effect: Type 3 glyphs are always painted in every text rendering mode  */
+                                       /* but the invisible mode 3, the only one that applies to them. The bit is   */
+                                       /* still accepted                                                             */
     LP_STRICT_DEEP_NESTING = 8,        /* forms, Type 3 glyphs and soft masks nest without the depth limit of 64.   */
                                        /* lp_page_load then interprets the page on a thread of its own, which calls */
                                        /* its progress callback                                                      */

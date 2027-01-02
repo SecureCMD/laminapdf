@@ -2404,22 +2404,27 @@ TEST_CASE("c api: forms nested past the depth limit are reported as dropped, tho
 }
 
 TEST_CASE("c api: the strict profile is set at open, by size, and on the document") {
-    // A Type 3 glyph in render mode 3: painted only with LP_STRICT_TYPE3_RENDER_MODES.
+    // A black page and 70 forms, each drawing the next; the innermost fills a square blue. Past the usual
+    // nesting limit, the square shows only with LP_STRICT_DEEP_NESTING.
+    constexpr int kForms = 70;
     PdfBuilder pb;
     pb.add("<< /Type /Catalog /Pages 2 0 R >>");
     pb.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /Font << /F 5 0 R >> >> >>");
-    pb.add(streamObj("", "3 Tr 0 g BT /F 20 Tf 10 5 Td (a) Tj ET"));
-    pb.add("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
-           "/CharProcs << /a 6 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>");
-    pb.add(streamObj("", "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"));
+    pb.add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 30] /Contents 4 0 R /Resources << /XObject << /F 5 0 R >> >> >>");
+    pb.add(streamObj("", "0 g 0 0 40 30 re f /F Do"));
+    for (int i = 0; i < kForms; ++i) {  // objects 5 .. 4 + kForms
+        const bool last = i + 1 == kForms;
+        pb.add(streamObj("/Type /XObject /Subtype /Form /BBox [0 0 40 30]" +
+                             (last ? std::string() : " /Resources << /XObject << /F " + std::to_string(6 + i) + " 0 R >> >>"),
+                         last ? "0 0 1 rg 10 5 20 20 re f" : "/F Do"));
+    }
     const std::string pdf = pb.build();
     lp_context* ctx = nullptr;
     CHECK(lp_context_create(nullptr, &ctx) == LP_OK);
     const double m[6] = {1, 0, 0, -1, 0, 30};
-    auto painted = [&](lp_page* page) {  // the glyph's middle, page (20, 15)
+    auto painted = [&](lp_page* page) {  // blue rather than black at the square's middle, page (20, 15)
         const std::vector<uint32_t> px = render(page, 40, 30, m, 1);
-        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) == 0;
+        return !px.empty() && (px[size_t(15) * 40 + 20] & 0xffffffu) != 0;
     };
     auto open = [&](const lp_open_options* o, lp_document** doc) {
         *doc = nullptr;
@@ -2438,8 +2443,8 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     REQUIRE(before);
     CHECK(!painted(before));
     // The setter: pages loaded after it use the new bits, those loaded before keep theirs.
-    CHECK(lp_document_set_strict(doc, LP_STRICT_TYPE3_RENDER_MODES) == LP_OK);
-    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    CHECK(lp_document_set_strict(doc, LP_STRICT_DEEP_NESTING) == LP_OK);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
     lp_page* after = nullptr;
     CHECK(lp_page_load(doc, 0, nullptr, &after) == LP_OK);
     REQUIRE(after);
@@ -2448,7 +2453,7 @@ TEST_CASE("c api: the strict profile is set at open, by size, and on the documen
     // Unknown bits are refused and change nothing.
     CHECK(lp_document_set_strict(doc, 32) == LP_ERR_ARGUMENT);
     CHECK(lp_document_set_strict(doc, LP_STRICT_ALL | 0x80000000u) == LP_ERR_ARGUMENT);
-    CHECK(lp_document_strict(doc) == LP_STRICT_TYPE3_RENDER_MODES);
+    CHECK(lp_document_strict(doc) == LP_STRICT_DEEP_NESTING);
     CHECK(lp_document_set_strict(nullptr, 0) == LP_ERR_ARGUMENT);
     CHECK(lp_document_strict(nullptr) == 0);
     CHECK(lp_document_set_strict(doc, 0) == LP_OK);

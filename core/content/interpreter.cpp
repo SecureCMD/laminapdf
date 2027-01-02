@@ -2610,7 +2610,7 @@ private:
         TextSink* text = opt_.text;
         const Mat base{g.fs * g.th, 0, 0, g.fs, 0, g.ts};
         const float runSize = text ? float(std::hypot(base.mul(c.tm).mul(g.ctm).c, base.mul(c.tm).mul(g.ctm).d)) : 0.f;
-        const bool draw = (g.tr & 3) != 3 || (opt_.strict & kStrictType3RenderModes);
+        const bool draw = (g.tr & 7) != 3;  // only the invisible mode applies to Type 3 glyphs (9.3.6)
         if (draw) knockText(c);
         for (size_t i = 0; i < s.size(); ++i) {
             const uint32_t code = uint8_t(s[i]);

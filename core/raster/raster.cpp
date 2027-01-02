@@ -718,6 +718,7 @@ public:
         bool ringsDrawn = false, ringsGeneral = false;
         for (size_t k = 0; k < bin.size(); ++k) {
             const Cmd& c = d.cmds[bin[k]];
+            if (tiny_.on && !tinyJoins(d, c, M)) flushTiny();  // before the fast paths and the state set for c
             if (rings_ && !ringsGeneral && bin[k] >= rings_->first() && bin[k] < rings_->end()) {  // settled before the bands
                 if (!ringsDrawn) {
                     for (size_t i = 1; i < clips_.size(); ++i) ringsGeneral = ringsGeneral || clips_[i].soft >= 0;
@@ -773,6 +774,7 @@ public:
             }
             cmd(d, c, M, sc, 0, false);
         }
+        flushTiny();
         flushPending();
         inChain_ = false;
         loneNow_ = false;
@@ -792,6 +794,7 @@ private:
     int pageBlends_ = -1;
     // ---- command dispatch -------------------------------------------------------------------
     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
+        if (tiny_.on && !tinyJoins(d, c, M)) flushTiny();
         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
         chainFillNow_ = inChain_ && depth == 0 && fastpath::chainFill(pd_, c);
         if (pending_.any() && !chainFillNow_ && !(inChain_ && depth == 0 && c.op == Op::ClipPush)) flushPending();
@@ -858,6 +861,7 @@ private:
                         glyphLateNow_ = lateOf(lone_.size() + base + i);
                         cmd(sub, sub.cmds[i], M2, sc2, depth + 1, true);
                     }
+                    flushTiny();
                     loneNow_ = own;
                     glyphLateNow_ = ownLate;
                 } else {
@@ -897,8 +901,10 @@ private:
 
     // The commands of a form, one by one; runs of repeats go to their fast path.
     void drawList(const DL& sub, const Mat& M, float sc, int depth) {
-        if (opt_.fastPaths & kFastRepeatedInstance) return drawRepeats(sub, M, sc, depth);
-        for (const Cmd& s : sub.cmds) cmd(sub, s, M, sc, depth, true);
+        if (opt_.fastPaths & kFastRepeatedInstance) drawRepeats(sub, M, sc, depth);
+        else
+            for (const Cmd& s : sub.cmds) cmd(sub, s, M, sc, depth, true);
+        flushTiny();  // the form's runs end with it
     }
 #include "raster/fast_repeated_instance.inc"
 
@@ -2134,31 +2140,86 @@ private:
     }
 
     // ---- text ---------------------------------------------------------------------------------
+    // Runs of glyphs smaller than a pixel, one after the other in a list: their areas add up in acc_ and are
+    // composited once, where one at a time each would add less than a pixel's rounding (a glyph's area, and a
+    // run's, can be far below 1/255 of a pixel). Only runs next to one another in the same list join, with the
+    // same matrix, colour and clips, whatever reaches the band: every band height groups them the same. They
+    // are filled with a plain colour, never sampled; anything else between them composites them first.
+    struct TinyRun {
+        bool on = false;
+        const DL* dl = nullptr;
+        size_t idx = 0;  // the last run in
+        Mat M{};
+        uint32_t color = 0;
+        size_t clips = 0;
+    };
+    TinyRun tiny_;
+    bool tinyRun(const Paint& p, bool fill, bool stroke, float em) const {
+        return fill && !stroke && em < 1.f && !p.fillShade && p.blend == 0 && mode_ == kBlendNormal && !grp_ &&
+               !knocking() && capture_ == kNoCapture && !maskOut_ && !maskSink_ && !planes_;  // not a texture drawn per command, nor a separation
+    }
+    // Whether command c, at M, is the run after the pending ones.
+    bool tinyJoins(const DL& d, const Cmd& c, const Mat& M) const {
+        const Mat& T = tiny_.M;
+        return c.op == Op::Glyphs && tiny_.dl == &d && &c > d.cmds.data() && size_t(&c - d.cmds.data()) == tiny_.idx + 1 &&
+               M.a == T.a && M.b == T.b && M.c == T.c && M.d == T.d && M.e == T.e && M.f == T.f;
+    }
+    void startTiny(bool tiny, const DL& d, const Mat& M, const Paint& p) {
+        if (!tiny || tiny_.on) return;
+        tiny_.on = true;
+        tiny_.dl = &d;
+        tiny_.M = M;
+        tiny_.color = p.fill;
+        tiny_.clips = clips_.size();
+    }
+    void flushTiny() {
+        if (!tiny_.on) return;
+        tiny_.on = false;
+        const bool smp = sampling_, comb = combining_, chain = chainFillNow_, hid = hide_.on;
+        const ShadeSampler* sh = shade_;
+        const int mode = mode_;
+        sampling_ = combining_ = chainFillNow_ = hide_.on = false;
+        shade_ = nullptr;
+        mode_ = kBlendNormal;
+        updateSimple();
+        composite(false, tiny_.color, 1.f);
+        sampling_ = smp, combining_ = comb, chainFillNow_ = chain, hide_.on = hid;
+        shade_ = sh;
+        mode_ = mode;
+        updateSimple();
+    }
+
     // Glyph outlines (1 em = 1 unit) are placed with the run's 2x2 matrix at each glyph origin and
     // accumulated together; the whole run is composited with one sweep.
     void glyphs(const DL& d, const Cmd& c, const Mat& M) {
         uint32_t fi = c.b >> 16, n = c.b & 0xffff;
-        if (fi >= pd_.fonts.size() || !pd_.fonts[fi] || !pd_.fonts[fi]->valid()) return;
-        const FontProgram& fp = *pd_.fonts[fi];
+        const bool font = fi < pd_.fonts.size() && pd_.fonts[fi] && pd_.fonts[fi]->valid();
         const Paint& p = (*glyphPaints_)[c.paint];
         bool fill = (c.flags & kFill) && ((p.fill >> 24) || knocking()),
              stroke = (c.flags & kStroke) && ((p.stroke >> 24) || knocking());
-        if (!fill && !stroke) return;
-        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
-        ensureMask(int(clips_.size()) - 1);
-        uint32_t mi;
+        uint32_t mi = ~0u;
         memcpy(&mi, &d.glyphPos[c.c], sizeof mi);
-        if (mi >= d.mats.size()) return;
-        const Mat& R = d.mats[mi];
-        const float* gp = d.glyphPos.data() + c.c + 1;
-        const bool oneBaseline = c.flags & kOneBaseline;
+        const bool placed = font && (fill || stroke) && mi < d.mats.size();
+        const Mat R = placed ? d.mats[mi] : Mat{};
         Mat RM{R.a * M.a + R.b * M.c, R.a * M.b + R.b * M.d, R.c * M.a + R.d * M.c, R.c * M.b + R.d * M.d, 0, 0};
         float em = float(std::max(std::hypot(RM.a, RM.b), std::hypot(RM.c, RM.d)));  // device px per em
-        if (em < 0.05f) return;
+        // Glyphs smaller than a pixel (see TinyRun): decided from the page alone, before anything of the band.
+        const bool tiny = placed && tinyRun(p, fill, stroke, em);
+        if (tiny_.on && !(tiny && tiny_.color == p.fill && tiny_.clips == clips_.size())) flushTiny();
+        if (tiny) tiny_.idx = size_t(&c - d.cmds.data());  // joined, or the first: the next may join it
+        if (!placed) return;
+        const FontProgram& fp = *pd_.fonts[fi];
+        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return startTiny(tiny, d, M, p);
+        ensureMask(int(clips_.size()) - 1);
+        const float* gp = d.glyphPos.data() + c.c + 1;
+        const bool oneBaseline = c.flags & kOneBaseline;
+        // However small, glyphs keep their ink: each one inside a pixel adds its area there (glyphCell), and
+        // many tiny glyphs together cover the pixel as far as their areas reach.
+        if (!(em > 0.f)) return startTiny(tiny, d, M, p);
         const float frob = std::sqrt(RM.a * RM.a + RM.b * RM.b + RM.c * RM.c + RM.d * RM.d);  // bounds |RM v| / |v|
         const bool quarter = opt_.glyphPhase == GlyphPhase::kQuarter;  // glyphs from their masks (localGlyph)
         auto pass = [&](bool isStroke) {
-            sampling_ = combining_ = wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
+            sampling_ = combining_ = !tiny && wantSamples((isStroke ? p.strokeShade : p.fillShade) != 0);
             // Alone in the band and not clipped by a mask: no other shape meets its pixels, so the plain blend
             // is what combining would give.
             if (loneNow_) sampling_ = false, combining_ = combining_ && clips_.back().mask >= 0;
@@ -2220,7 +2281,7 @@ private:
                     const bool inside = insideWidth(gb);
                     if (perGlyph) sampling_ = glyphSampled_[i] != 0;
                     if (!glyphCell(g, gb, G, chords) &&
-                        !(quarter && inside && !runSampling && capture_ == kNoCapture &&
+                        !(quarter && inside && !runSampling && capture_ == kNoCapture && !tiny &&
                           localGlyph(g, fp, d.glyphs[c.a + i], RM, o, chords)))
                         emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G, inside, chords);
                 } else {
@@ -2251,6 +2312,10 @@ private:
                 st.glyphsDrawn++;
             }
             sampling_ = runSampling;
+            if (tiny) {  // composited with the runs after it (flushTiny)
+                startTiny(true, d, M, p);
+                return;
+            }
             uint16_t sref = isStroke ? p.strokeShade : p.fillShade;
             if (sref) { shade_ = prepShade(sref, M); if (!shade_) { discard(); return; } }
             composite(false, isStroke ? p.stroke : p.fill, thinAlpha);
@@ -3293,6 +3358,12 @@ private:
     // Materializes, bottom-up, every pending clip in the stack up to 'top'. A clip's effective mask is
     // its own coverage times its parent's effective mask; rectangle clips share their parent's mask.
     void ensureMask(int top) {
+        if (tiny_.on)  // a clip made here uses acc_
+            for (int i = std::max(1, pendingFrom_); i <= top; ++i)
+                if (clips_[size_t(i)].pending) {
+                    flushTiny();
+                    break;
+                }
         for (int i = std::max(1, pendingFrom_); i <= top; ++i) {
             Clip& cl = clips_[size_t(i)];
             int parentMask = clips_[size_t(i - 1)].mask;
@@ -5311,7 +5382,10 @@ private:
                 tb->clips_[0] = Clip{0, 0, tw, th};
                 tb->pendingFrom_ = 1;
                 if (!inside) tb->pushClip(box, clipCmd, Tk);  // the view crosses the copy's edge
-                for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+                {
+                    for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+                    tb->flushTiny();
+                }
             }
         for (uint32_t& q : t.px) {  // premultiplied -> straight
             uint32_t a = q >> 24;
@@ -5666,6 +5740,7 @@ private:
             y1 = bandEnd(y0, opt_.bandH, N);
             tb->begin(y0, y1);
             for (const Cmd& cc : sub.cmds) tb->cmd(sub, cc, T, sc, 1, true);
+            tb->flushTiny();
         }
     }
 
@@ -5766,7 +5841,10 @@ private:
                     tb->clips_[0] = Clip{rx0, ry0, rx1, ry1};
                     tb->pendingFrom_ = 1;
                     float sc = float(Tk.scale());
+                    {
                     for (const Cmd& cc : cell.cmds) tb->cmd(cell, cc, Tk, sc, 1, true);
+                    tb->flushTiny();
+                }
                 }
         }
     }
@@ -6774,6 +6852,7 @@ private:
                     }
                     tb->cmd(d, c, T, sc, 1, true);
                 }
+                tb->flushTiny();
             }
             // A texel partial in one command alone blends by its coverage exactly as its points would, inside
             // and outside it; only where two meet (abutting strips) is the mean of their colours not what any
@@ -6848,6 +6927,7 @@ private:
                 y1 = bandEnd(y0, kDecideRows, N);  // the same rows whatever the page's bands
                 tb->begin(y0, y1);
                 for (const Cmd& c : d.cmds) tb->cmd(d, c, T, sc, 1, true);
+                tb->flushTiny();
             }
             P.v.resize(px.size());
             for (size_t i = 0; i < px.size(); ++i) {
@@ -7605,6 +7685,7 @@ private:
             shadings_ = &pd_.shadings;
             groups_ = &pd_.groups;
             for (const Cmd& s : sub.cmds) cmd(sub, s, cl.M, sc, 1, true);
+            flushTiny();
             std::tie(paints_, glyphPaints_, shadings_, groups_) = saved;
         }
         endLayer();

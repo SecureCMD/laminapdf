@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 #include "content/parlex.h"
+#include "cpu/thread_limit.h"
 
 
 #include <algorithm>
@@ -30,18 +31,19 @@ bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
     if (mode == 2) return false;
     if (mode == 1) return true;
     // Contents of several MB (tens of MB decoded, millions of operators), on a machine with cores to spare.
-    return compressedSize >= (uint64_t(4) << 20) && std::thread::hardware_concurrency() >= 4;
+    return compressedSize >= (uint64_t(4) << 20) && ThreadLimit::threads(4) >= 4;
 }
 
 ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,
                              ContentProgress* progress, bool fastNumbers, bool byteMode)
     : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk), progress_(progress), fastNumbers_(fastNumbers), bytes_(byteMode),
       overlap_(std::min(kOverlap, chunkSize_)) {
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned hw = unsigned(ThreadLimit::threads(1024));
     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
     ahead_ = size_t(n) + 2;  // what the workers need to keep ahead of the interpreter: each chunk holds its tokens
     for (int i = 0; i < n; ++i) workers_.emplace_back([this] { work(); });
-    producer_ = std::thread([this] {
+    producer_ = std::thread([this, limit = ThreadLimit::current()] {
+        const ThreadLimit keep(limit);
         // Out of memory (contents that inflate to more than the machine holds): the contents end where they got
         // to, as if cut short, rather than the process.
         try {

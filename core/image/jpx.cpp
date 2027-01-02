@@ -93,7 +93,8 @@ struct Codec {
         prm.cp_reduce = OPJ_UINT32(std::max(0, reduce));
         if (indices) prm.flags |= OPJ_DPARAMETERS_IGNORE_PCLR_CMAP_CDEF_FLAG;
         if (!opj_setup_decoder(codec, &prm)) return false;
-        if (reduce >= 0) opj_codec_set_threads(codec, jpxThreads());
+        // The library's count is of helpers: with 1 a helper decodes while this thread waits, with 0 this one decodes.
+        if (const int helpers = jpxThreads(); reduce >= 0 && helpers > 1) opj_codec_set_threads(codec, helpers);
         src = {d, n, 0};
         stream = opj_stream_create(1 << 16, OPJ_TRUE);
         if (!stream) return false;

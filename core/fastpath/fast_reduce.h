@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "cpu/fork_join.h"
+#include "cpu/thread_limit.h"
 
 namespace leyenda {
 
@@ -54,7 +55,7 @@ struct FastReduce {
 
     static int cut(int blocks, int n, int i) { return int(int64_t(blocks) * i / n); }  // where split's part i starts
     static int threads(int64_t pixels) {
-        return pixels < kParallelMin ? 1 : int(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+        return pixels < kParallelMin ? 1 : ThreadLimit::threads(8);
     }
     // piece(worker, first, last) over parts 0 .. blocks - 1 on n threads.
     template <class F>

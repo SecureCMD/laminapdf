@@ -15,8 +15,11 @@
 #include "codec/ccitt.h"
 #include "codec/jbig2.h"
 #include "cpu/fork_join.h"
+#include "content/parlex.h"
 #include "cpu/thread_limit.h"
+#include "fastpath/fast_reduce.h"
 #include "image/jpx.h"
+#include "syntax/filters.h"
 #include "fixtures/generated.inc"
 
 using namespace leyenda;
@@ -206,6 +209,37 @@ TEST_CASE("jpx: a palette is applied to the component its mapping names") {
     CHECK_EQ(im.comps, 3);
     if (im.px.size() < 3) return;
     CHECK(im.px[0] == 0 && im.px[1] == 0 && im.px[2] == 255);  // blue: component 1 read through the palette
+}
+
+TEST_CASE("threads: work split by cores keeps to the threads of the call it serves") {
+    using leyenda::ThreadLimit;
+    constexpr int64_t kLarge = int64_t(1) << 26;  // pixels, and compressed bytes: enough for each to split its work
+    const int cores = ThreadLimit::threads(1024);
+    CHECK(cores >= 1);
+    CHECK(ThreadLimit::threads(1) == 1);
+    CHECK(leyenda::FastReduce::threads(kLarge) == std::min(cores, 8));
+    CHECK(leyenda::ParallelLexer::wanted(uint64_t(kLarge), 0) == (cores >= 4));
+    {
+        const ThreadLimit two(2);
+        CHECK(ThreadLimit::threads(8) == std::min(cores, 2));
+        CHECK(leyenda::FastReduce::threads(kLarge) == std::min(cores, 2));
+        CHECK(!leyenda::ParallelLexer::wanted(uint64_t(kLarge), 0));
+    }
+    const ThreadLimit one(1);
+    CHECK(ThreadLimit::threads(8) == 1);
+    CHECK(leyenda::FastReduce::threads(kLarge) == 1);
+    CHECK(!leyenda::ParallelLexer::wanted(uint64_t(kLarge), 0));
+    // A Flate stream of stored blocks, large enough to be read on several threads: left to the caller's.
+    std::vector<uint8_t> z = {0x78, 0x01};
+    const std::vector<uint8_t> block(65535, 0x41);
+    for (int i = 0; i < 520; ++i) {
+        const uint8_t head[5] = {0, 0xff, 0xff, 0, 0};
+        z.insert(z.end(), head, head + 5);
+        z.insert(z.end(), block.begin(), block.end());
+    }
+    const uint8_t last[5] = {1, 0, 0, 0xff, 0xff};
+    z.insert(z.end(), last, last + 5);
+    CHECK(!leyenda::flateParallel(z.data(), z.size(), [](leyenda::FlateBuf&&) { return true; }));
 }
 
 TEST_CASE("jpx: a decode keeps to the threads of the call it serves") {

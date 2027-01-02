@@ -193,18 +193,55 @@ struct CompPlane {
 
 constexpr int64_t kJpxPiecesMinPx = int64_t(1) << 16;  // pixels from which a tiled image is decoded in pieces
 
+// How a component's samples become 8-bit ones: signed ones offset to unsigned, then the precision scaled to 8 bits
+// (raw: the values kept, clamped).
+struct SampleTo8 {
+    int off = 0, shift = 0, maxv = 255;
+    SampleTo8(uint32_t prec, bool sgnd, bool raw) {
+        const int p = int(prec);
+        off = sgnd ? 1 << (p - 1) : 0;
+        shift = raw ? 0 : p - 8;
+        maxv = p >= 31 ? 0x7fffffff : (1 << p) - 1;
+    }
+    uint8_t operator()(OPJ_INT32 s) const {
+        int v = s + off;
+        if (shift > 0) v >>= shift;
+        else if (shift < 0) v = int(int64_t(std::clamp(v, 0, maxv)) * 255 / std::max(1, maxv));
+        return uint8_t(std::clamp(v, 0, 255));
+    }
+};
+
+// sYCC -> RGB (ITU-R BT.601 full range), in place on the first three samples of a pixel.
+inline void yccToRgb(uint8_t* p) {
+    const float y = p[0], cb = p[1] - 128.f, cr = p[2] - 128.f;
+    p[0] = uint8_t(std::clamp(int(y + 1.402f * cr + .5f), 0, 255));
+    p[1] = uint8_t(std::clamp(int(y - 0.344136f * cb - 0.714136f * cr + .5f), 0, 255));
+    p[2] = uint8_t(std::clamp(int(y + 1.772f * cb + .5f), 0, 255));
+}
+
+// Where decoded pieces can go straight: the 8-bit interleaved output of an image whose components all lie on the
+// full grid (no subsampling), w x h from (x0, y0) at the decoded resolution.
+struct PieceSink {
+    uint8_t* px = nullptr;
+    int64_t x0 = 0, y0 = 0;
+    uint32_t w = 0, h = 0;
+    int nc = 0;
+    bool raw = false, ycc = false;
+};
+
 // A whole image decoded as rectangles of whole tiles on up to 'n' threads, each piece with its own codec on one thread,
 // then put together. Tiles are coded independently (ISO 15444-1 B.3), and a decode area on tile boundaries takes
 // exactly the samples of those tiles, at any resolution reduction: the same samples as one decode of the whole.
 // False (the caller then decodes it whole) when the grid does not split, or any piece fails or does not fit.
+// With 'sink', each piece is written into it as 8-bit samples by the thread that decoded it, and 'planes' stays empty.
 bool decodeTilePieces(const uint8_t* data, size_t len, int reduce, bool raw, const opj_image_t& hdr, const TileGrid& g,
-                      int n, std::vector<CompPlane>& planes) {
+                      int n, std::vector<CompPlane>& planes, const PieceSink* sink = nullptr) {
     // More pieces than threads, taken in turn, so that a short last row of tiles does not leave threads idle: each
     // row of tiles (or band of rows) cut across into columns, about three pieces per thread.
     const int want = 3 * n;
     const int bandsY = std::min(want, g.ny), bandsX = std::min(std::max(1, want / bandsY), g.nx);
     if (bandsY * bandsX < 2) return false;
-    struct Piece { int64_t x0, y0, x1, y1; std::vector<CompPlane> comps; bool ok = false; };
+    struct Piece { int64_t x0, y0, x1, y1; std::vector<CompPlane> comps; int64_t written = 0; bool ok = false; };
     std::vector<Piece> pieces;
     const int64_t ix0 = hdr.x0, iy0 = hdr.y0, ix1 = hdr.x1, iy1 = hdr.y1;
     auto edge = [](int64_t o, int64_t d, int k, int tiles, int bands, int64_t lo, int64_t hi) {  // band k's start
@@ -227,6 +264,39 @@ bool decodeTilePieces(const uint8_t* data, size_t len, int reduce, bool raw, con
         if (!opj_set_decode_area(c.codec, im, OPJ_INT32(p.x0), OPJ_INT32(p.y0), OPJ_INT32(p.x1), OPJ_INT32(p.y1))) return;
         if (!opj_decode(c.codec, c.stream, im)) return;
         opj_end_decompress(c.codec, c.stream);
+        if (sink) {
+            if (int(im->numcomps) != sink->nc) return;
+            int64_t ox = 0, oy = 0;
+            uint32_t pw = 0, ph = 0;
+            for (OPJ_UINT32 i = 0; i < im->numcomps; ++i) {
+                const opj_image_comp_t& cp = im->comps[i];
+                if (cp.dx != 1 || cp.dy != 1 || (!cp.data && cp.w && cp.h)) return;
+                const int64_t f = int64_t(1) << std::min<OPJ_UINT32>(cp.factor, 31);
+                const int64_t qx = (int64_t(cp.x0) + f - 1) / f - sink->x0, qy = (int64_t(cp.y0) + f - 1) / f - sink->y0;
+                if (i == 0) ox = qx, oy = qy, pw = cp.w, ph = cp.h;
+                if (qx != ox || qy != oy || cp.w != pw || cp.h != ph) return;  // every component on the same samples
+            }
+            if (ox < 0 || oy < 0 || ox + pw > sink->w || oy + ph > sink->h) return;
+            const int nc = sink->nc;
+            for (OPJ_UINT32 i = 0; i < im->numcomps; ++i) {
+                const opj_image_comp_t& cp = im->comps[i];
+                if (!cp.data) continue;
+                const SampleTo8 to8(cp.prec, cp.sgnd, sink->raw);
+                for (uint32_t y = 0; y < ph; ++y) {
+                    const OPJ_INT32* row = cp.data + size_t(y) * pw;
+                    uint8_t* o = sink->px + (size_t(oy + y) * sink->w + size_t(ox)) * nc + i;
+                    for (uint32_t x = 0; x < pw; ++x) o[size_t(x) * nc] = to8(row[x]);
+                }
+            }
+            if (sink->ycc && nc >= 3 && !sink->raw)
+                for (uint32_t y = 0; y < ph; ++y) {
+                    uint8_t* o = sink->px + (size_t(oy + y) * sink->w + size_t(ox)) * nc;
+                    for (uint32_t x = 0; x < pw; ++x) yccToRgb(o + size_t(x) * nc);
+                }
+            p.written = int64_t(pw) * ph;
+            p.ok = true;
+            return;
+        }
         p.comps.resize(im->numcomps);
         for (OPJ_UINT32 i = 0; i < im->numcomps; ++i) {
             const opj_image_comp_t& cp = im->comps[i];
@@ -248,6 +318,14 @@ bool decodeTilePieces(const uint8_t* data, size_t len, int reduce, bool raw, con
     for (int k = 1; k < std::min<int>(n, int(pieces.size())); ++k) pool.emplace_back(worker);
     worker();
     for (auto& t : pool) t.join();
+    if (sink) {  // the pieces, inside the output and disjoint by their tiles, must cover it exactly
+        int64_t covered = 0;
+        for (const Piece& p : pieces) {
+            if (!p.ok) return false;
+            covered += p.written;
+        }
+        return covered == int64_t(sink->w) * sink->h;
+    }
     for (const Piece& p : pieces)
         if (!p.ok || p.comps.size() != hdr.numcomps) return false;
     // Each component: the pieces' planes must tile it exactly, row bands of equal column bands.
@@ -281,6 +359,7 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
     JpxInfo info;
     TileGrid grid;
     opj_image_t hdr{};
+    bool fullGrid = true;  // no component subsampled
     {
         Codec probe;
         if (!probe.open(data, len, -1, raw)) return false;
@@ -291,6 +370,8 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
         }
         hdr.x0 = probe.image->x0, hdr.y0 = probe.image->y0, hdr.x1 = probe.image->x1, hdr.y1 = probe.image->y1;
         hdr.numcomps = probe.image->numcomps;
+        for (OPJ_UINT32 i = 0; i < probe.image->numcomps; ++i)
+            fullGrid = fullGrid && probe.image->comps[i].dx == 1 && probe.image->comps[i].dy == 1;
     }
     if (info.w <= 0 || info.h <= 0) return false;
     // Tiny code-blocks or precincts over a huge image: OpenJPEG sets every one of them up before decoding anything.
@@ -317,9 +398,26 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
 #else
     const int nthreads = ThreadLimit::cap(int(std::clamp(std::thread::hardware_concurrency(), 1u, 64u)));
 #endif
-    const bool split = !area && nthreads > 1 && grid.nx * int64_t(grid.ny) >= 2 && grid.dx > 0 && grid.dy > 0 &&
-                       int64_t(info.w) * info.h >= kJpxPiecesMinPx &&
-                       decodeTilePieces(data, len, reduce, raw, hdr, grid, nthreads, pieces);
+    const bool pieceable = !area && nthreads > 1 && grid.nx * int64_t(grid.ny) >= 2 && grid.dx > 0 && grid.dy > 0 &&
+                           int64_t(info.w) * info.h >= kJpxPiecesMinPx;
+    // Components all on the full grid: each piece written straight into the output (the same samples as below, on
+    // the threads that decoded them), without putting the pieces' planes together first.
+    if (pieceable && fullGrid && hdr.numcomps > 0) {
+        const auto cdiv = [](int64_t v, int r) { return (v + (int64_t(1) << r) - 1) >> r; };
+        PieceSink sk;
+        sk.x0 = cdiv(hdr.x0, reduce), sk.y0 = cdiv(hdr.y0, reduce);
+        const int64_t w = cdiv(hdr.x1, reduce) - sk.x0, h = cdiv(hdr.y1, reduce) - sk.y0;
+        if (w > 0 && h > 0) {
+            sk.w = uint32_t(w), sk.h = uint32_t(h), sk.nc = int(hdr.numcomps), sk.raw = raw, sk.ycc = info.ycc;
+            out.px.assign(size_t(w) * size_t(h) * size_t(sk.nc), 0);
+            sk.px = out.px.data();
+            if (decodeTilePieces(data, len, reduce, raw, hdr, grid, nthreads, pieces, &sk)) {
+                out.w = int(w), out.h = int(h), out.comps = sk.nc, out.info = info;
+                return true;
+            }
+        }
+    }
+    const bool split = pieceable && decodeTilePieces(data, len, reduce, raw, hdr, grid, nthreads, pieces);
     Codec c;
     opj_image_t* im = nullptr;
     std::vector<opj_image_comp_t> comps;
@@ -361,33 +459,18 @@ bool jpxDecode(const uint8_t* data, size_t len, int reduce, const int* area, boo
     for (int ci = 0; ci < nc; ++ci) {
         const opj_image_comp_t& cp = allComps[ci];
         if (!cp.data || cp.w == 0 || cp.h == 0) continue;
-        int prec = int(cp.prec);
-        int off = cp.sgnd ? 1 << (prec - 1) : 0;
-        int shift = raw ? 0 : prec - 8;
-        int maxv = prec >= 31 ? 0x7fffffff : (1 << prec) - 1;
+        const SampleTo8 to8(cp.prec, cp.sgnd, raw);
         std::vector<int> xmap(static_cast<size_t>(ow));
         for (int x = 0; x < ow; ++x) xmap[size_t(x)] = std::min(int(cp.w) - 1, int(int64_t(x) * cp.w / ow));
         for (int y = 0; y < oh; ++y) {
             int sy = std::min(int(cp.h) - 1, int(int64_t(y) * cp.h / oh));
             const OPJ_INT32* row = cp.data + size_t(sy) * cp.w;
             uint8_t* o = &out.px[size_t(y) * ow * nc + size_t(ci)];
-            for (int x = 0; x < ow; ++x) {
-                int v = row[xmap[size_t(x)]] + off;
-                if (shift > 0) v >>= shift;
-                else if (shift < 0) v = int(int64_t(std::clamp(v, 0, maxv)) * 255 / std::max(1, maxv));
-                o[size_t(x) * nc] = uint8_t(std::clamp(v, 0, 255));
-            }
+            for (int x = 0; x < ow; ++x) o[size_t(x) * nc] = to8(row[xmap[size_t(x)]]);
         }
     }
-    if (info.ycc && nc >= 3 && !raw) {  // sYCC -> RGB (ITU-R BT.601 full range)
-        for (size_t i = 0; i < size_t(ow) * oh; ++i) {
-            uint8_t* p = &out.px[i * nc];
-            float y = p[0], cb = p[1] - 128.f, cr = p[2] - 128.f;
-            p[0] = uint8_t(std::clamp(int(y + 1.402f * cr + .5f), 0, 255));
-            p[1] = uint8_t(std::clamp(int(y - 0.344136f * cb - 0.714136f * cr + .5f), 0, 255));
-            p[2] = uint8_t(std::clamp(int(y + 1.772f * cb + .5f), 0, 255));
-        }
-    }
+    if (info.ycc && nc >= 3 && !raw)
+        for (size_t i = 0; i < size_t(ow) * oh; ++i) yccToRgb(&out.px[i * nc]);
     return true;
 }
 

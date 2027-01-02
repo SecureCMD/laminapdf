@@ -2697,11 +2697,12 @@ private:
         };
         // Fast path kFastImageBox: reduced to the device pixels at once, each the exact mean of its samples, and drawn
         // one sample a pixel.
-        const ImageLevel* box = nullptr;
+        std::shared_ptr<const ImageLevel> boxHeld;  // kept while this band draws from it
         BoxGrid bg;
         if ((opt_.fastPaths & kFastImageBox) && tileDepth_ == 0 && vpx_ == 1.f && pageH_ > 0 && pageH_ != INT_MAX &&
             ie.boxable() && imageBoxGrid(IM, ie.w, ie.h, W_, pageH_, bg))
-            box = ie.boxLevel(bg, opt_.fastPaths);
+            boxHeld = ie.boxLevel(bg, opt_.fastPaths);
+        const ImageLevel* const box = boxHeld.get();
         if (!box && IM.b == 0 && IM.c == 0) widen(IM.a, IM.e), widen(IM.d, IM.f);
         else if (!box && IM.a == 0 && IM.d == 0) widen(IM.c, IM.e), widen(IM.b, IM.f);
         float need = float(std::max(std::hypot(IM.a, IM.b) / ie.w, std::hypot(IM.c, IM.d) / ie.h));

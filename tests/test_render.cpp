@@ -1410,6 +1410,50 @@ TEST_CASE("render: forms under a soft mask that multiply end") {
     CHECK(pd.st.ops < 1'000'000);
 }
 
+TEST_CASE("render: the textures of forms blended point by point are the same drawn on any threads") {
+    // A form blended with Difference over strips finer than a pixel and many small shapes: its texture is drawn in
+    // blocks of rows, on as many threads as the page has, and every block must come out as one thread draws it.
+    std::string white = "1 1 1 RG 0.25 w", black = "0 0 0 RG 0.25 w", shapes = "0.2 0.6 0.9 rg";
+    for (int i = 0; i < 160; ++i) {
+        char seg[64];
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.375 + 0.5 * i, 10.375 + 0.5 * i);
+        white += seg;
+        snprintf(seg, sizeof seg, " %.3f 10 m %.3f 90 l", 10.125 + 0.5 * i, 10.125 + 0.5 * i);
+        black += seg;
+    }
+    const std::string strips = white + " S " + black;
+    for (int row = 0; row < 40; ++row)
+        for (int k = 0; k < 40; ++k) {
+            char tri[96];
+            const double x = 10 + 2 * k + 0.3 * (row % 3), y = 10 + 2 * row;
+            snprintf(tri, sizeof tri, " %.2f %.2f m %.2f %.2f l %.2f %.2f l h", x, y, x + 0.9, y + 0.2, x + 0.4, y + 0.8);
+            shapes += tri;
+        }
+    const std::vector<std::string> objs = {
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /XObject << /A 6 0 R >> >>",
+                  "/A Do"),
+        streamObj("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", strips + " S" + shapes + " f"),
+    };
+    const std::string page = onePage("0.5 g 0 0 100 100 re f /D gs /G Do",
+                                     "/XObject << /G 5 0 R >> /ExtGState << /D << /BM /Difference >> >>", "", objs);
+    RenderSetup one;
+    one.width = 300;
+    one.threads = 1;
+    const Rendered a = render(page, one);
+    CHECK(a.ok);
+    if (!a.ok) return;
+    for (int threads : {2, 3, 8})
+        for (int bandH : {0, 16}) {
+            RenderSetup o = one;
+            o.threads = threads;
+            o.bandH = bandH;
+            CHECK_MSG(render(page, o).px == a.px, "threads " + std::to_string(threads) + " band " + std::to_string(bandH));
+        }
+    RenderSetup mean = one;
+    mean.pointGroups = false;
+    CHECK(render(page, mean).px != a.px);  // blended point by point
+}
+
 TEST_CASE("render: groups blended point by point past their work budget are drawn as before") {
     // A form of 100 abutting white and black strips 0.01 wide, each its own command (finer than the pixels of a
     // small form's tile, too), placed 50 x 32 times by a second form, inside a group composited with Difference:

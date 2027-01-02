@@ -7016,27 +7016,54 @@ private:
             // a point stands for a pixel there: lines thinner than the points' spacing keep their true coverage
             const auto scaled = sh.leafScale.find(std::make_pair(dl, want));
             const double ds = scaled != sh.leafScale.end() ? scaled->second : devScale;
-            auto tb = textureBand(N, L.ops[0].px.data(), L.k / std::max(1e-9, ds * kPointK));
-            tb->normalOnly_ = true;
-            tb->maskSink_ = true;
             const float sc = float(T.scale());
-            for (int y0 = 0, y1; y0 < N; y0 = y1) {
-                y1 = bandEnd(y0, kDecideRows, N);  // the same rows whatever the page's bands
-                tb->begin(y0, y1);
-                size_t oi = 0;
-                for (const Cmd& c : d.cmds) {
-                    if (c.op != Op::ClipPush && c.op != Op::ClipPop) {
-                        if (pd_.hidden(c, opt_.ocgHidden)) continue;
-                        PointOp& op = L.ops[oi++];
-                        tb->base_ = op.px.data();
-                        tb->maskOut_ = op.mk.empty() ? nullptr : op.mk.data();
-                        tb->baseY_ = 0;
-                        tb->rowStride_ = N;
+            std::vector<std::pair<int, int>> rows;  // the same blocks of rows whatever the page's bands
+            for (int y0 = 0, y1; y0 < N; y0 = y1) rows.emplace_back(y0, y1 = bandEnd(y0, kDecideRows, N));
+            // Every block of rows is drawn by a texture band of its own that is its own root (its caches its own,
+            // the page's plan of tiles shared), so a block's texels depend on that block alone, and the blocks can
+            // be drawn on several threads, the others waiting for this texture meanwhile.
+            PtShare* const share = &sh;
+            const InstancePlan* const plan = cacheOwner().instPlan_;
+            const double texPerPx = L.k / std::max(1e-9, ds * kPointK);
+            std::atomic<size_t> next{0};
+            auto worker = [&] {
+                for (size_t r; (r = next.fetch_add(1)) < rows.size();) {
+                    auto tb = textureBand(N, L.ops[0].px.data(), texPerPx);
+                    tb->root_ = nullptr;
+                    tb->ptShare_ = share;
+                    tb->instPlan_ = plan;
+                    tb->stackTop_ = stackHere();
+                    tb->normalOnly_ = true;
+                    tb->maskSink_ = true;
+                    tb->begin(rows[r].first, rows[r].second);
+                    size_t oi = 0;
+                    for (const Cmd& c : d.cmds) {
+                        if (c.op != Op::ClipPush && c.op != Op::ClipPop) {
+                            if (pd_.hidden(c, opt_.ocgHidden)) continue;
+                            PointOp& op = L.ops[oi++];
+                            tb->base_ = op.px.data();
+                            tb->maskOut_ = op.mk.empty() ? nullptr : op.mk.data();
+                            tb->baseY_ = 0;
+                            tb->rowStride_ = N;
+                        }
+                        tb->cmd(d, c, T, sc, 1, true);
                     }
-                    tb->cmd(d, c, T, sc, 1, true);
+                    tb->flushTiny();
                 }
-                tb->flushTiny();
-            }
+            };
+            // The page's threads, within the call's limit, which the helpers keep for what they start themselves.
+            const int helpers = std::min(ThreadLimit::cap(std::max(1, opt_.threads)), int(rows.size())) - 1;
+            std::vector<std::exception_ptr> err(size_t(helpers) + 1);  // thrown again here, once all have finished
+            std::vector<std::thread> pool;
+            for (int i = 0; i < helpers; ++i)
+                pool.emplace_back([&, i, limit = ThreadLimit::current()] {
+                    const ThreadLimit keep(limit);
+                    try { worker(); } catch (...) { err[size_t(i) + 1] = std::current_exception(); next = rows.size(); }
+                });
+            try { worker(); } catch (...) { err[0] = std::current_exception(); next = rows.size(); }
+            for (std::thread& t : pool) t.join();
+            for (const std::exception_ptr& e : err)
+                if (e) std::rethrow_exception(e);
             // A texel partial in one command alone blends by its coverage exactly as its points would, inside
             // and outside it; only where two meet (abutting strips) is the mean of their colours not what any
             // point sees. Elsewhere its samples are dropped: they would only add the noise of 8 x 8 points.

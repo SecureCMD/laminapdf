@@ -2842,11 +2842,11 @@ TEST_CASE("render: meshes in Lab are interpolated in Lab") {
     // interpolation between the two sides misses by far.
     const std::string lab = "[/Lab << /WhitePoint [.9505 1 1.089] /Range [-100 100 -100 100] >>]";
     const std::string dict = " /ColorSpace " + lab + " /BitsPerCoordinate 8 /BitsPerComponent 8 /Decode [0 100 0 100 0 100 -90 90 -100 100]";
-    auto v = [](int x, int y, int a) { return std::string{char(x), char(y), char(184), char(a), char(128)}; };
+    auto v = [](int x, int y, int a) { return std::string{char(x), char(y), '\xb8', char(a), '\x80'}; };
     const std::string f(1, '\0'), w = v(0, 0, 255), x = v(255, 0, 0), y = v(0, 255, 255), z = v(255, 255, 0);
     std::string patch = f;
     for (int p : {0, 0, 0, 85, 0, 170, 0, 255, 85, 255, 170, 255, 255, 255, 255, 170, 255, 85, 255, 0, 170, 0, 85, 0}) patch += char(p);
-    for (int a : {255, 255, 0, 0}) patch += std::string{char(184), char(a), char(128)};
+    for (int a : {255, 255, 0, 0}) patch += std::string{'\xb8', char(a), '\x80'};
     const std::string meshes[] = {streamObj("/ShadingType 4 /BitsPerFlag 8" + dict, f + w + f + x + f + z + f + w + f + z + f + y),
                                   streamObj("/ShadingType 5 /VerticesPerRow 2" + dict, w + x + y + z),
                                   streamObj("/ShadingType 6 /BitsPerFlag 8" + dict, patch)};

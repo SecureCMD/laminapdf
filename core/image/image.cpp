@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 SECURE CODE METADYNAMICS SL
 // SPDX-License-Identifier: MIT
 // Image decoding (raw/Flate/LZW, DCT via libjpeg-turbo, JPX via OpenJPEG), colour conversion, masks, mips.
+#include "image/box_sums.h"
 #include "image/image.h"
 #include "cpu/thread_limit.h"
 #include "image/jpx.h"
@@ -576,21 +577,73 @@ bool ImageEntry::boxable() const {
     return !d->get("SMask") && !d->get("Mask") && !d->get("ImageMask");
 }
 
+size_t BoxGridHash::operator()(const BoxGrid& g) const {
+    uint64_t h = 0;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 0x9e3779b97f4a7c15u, h ^= h >> 32; };
+    for (int v : {g.x0, g.y0, g.nx, g.ny}) mix(uint64_t(uint32_t(v)));
+    for (double v : {g.ua, g.ue, g.va, g.ve}) mix(std::bit_cast<uint64_t>(v + 0.0));  // (-0 and 0 are equal)
+    return size_t(h);
+}
+
 std::shared_ptr<const ImageLevel> ImageEntry::boxLevel(const BoxGrid& g, uint32_t fast) {
-    if (g.nx <= 0 || g.ny <= 0 || !boxable()) return nullptr;
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto& [k, l] : boxes_)
-        if (k == g) {
-            touch(l.get());
-            return l;
+    std::vector<std::shared_ptr<const ImageLevel>> out;
+    boxLevels({&g, 1}, out, fast);
+    return out[0];
+}
+
+bool ImageEntry::readInPlace() const {
+    if (doc_->encrypted()) return false;
+    auto one = [&](const char* key) {
+        const Obj* o = s_->dict->get(key);
+        Obj v = o ? doc_->resolve(*o) : Obj();
+        if (v.t == ObjType::Arr && v.a->v.size() == 1) v = doc_->resolve(v.a->v[0]);
+        return v;
+    };
+    const Obj f = one("Filter"), parms = one("DecodeParms");
+    if (f.t == ObjType::Null) return true;
+    if (!f.isName("FlateDecode") && !f.isName("Fl")) return false;
+    const Obj* pr = parms.t == ObjType::Dct ? parms.d->get("Predictor") : nullptr;
+    return !pr || doc_->resolve(*pr).num(1) != 2;
+}
+
+int ImageEntry::boxLevels(std::span<const BoxGrid> grids, std::vector<std::shared_ptr<const ImageLevel>>& out,
+                          uint32_t fast, bool keep, size_t rowBytes) {
+    out.assign(grids.size(), nullptr);
+    if (!boxable()) return 0;
+    std::vector<size_t> left;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t i = 0; i < grids.size(); ++i) {
+            for (auto& [k, l] : boxes_)
+                if (k == grids[i]) touch(l.get()), out[i] = l;
+            if (!out[i] && grids[i].nx > 0 && grids[i].ny > 0) left.push_back(i);
         }
-    auto lv = std::make_shared<ImageLevel>();
-    if (!decodeAt(1, *lv, 0, fast, &g)) return nullptr;
-    // A level pushed out here may still be drawn by a band that asked for it: it goes when the last holder lets go.
-    if (boxes_.size() >= 2) boxes_.erase(boxes_.begin());
-    boxes_.emplace_back(g, lv);
-    touch(lv.get());
-    return lv;
+    }
+    if (left.empty()) return 0;
+    std::vector<BoxGrid> want;
+    std::vector<std::shared_ptr<ImageLevel>> made;
+    std::vector<ImageLevel*> to;
+    for (size_t i : left) {
+        want.push_back(grids[i]);
+        made.push_back(std::make_shared<ImageLevel>());
+        to.push_back(made.back().get());
+    }
+    const BoxJob job{want, to, rowBytes};
+    ImageLevel none;
+    std::unique_lock<std::mutex> pass(passMu_, std::defer_lock);
+    if (!readInPlace()) pass.lock();  // it holds them whole, decrypted or decoded: once, however many threads ask
+    if (!decodeAt(1, none, 0, fast, &job)) return 0;
+    for (size_t k = 0; k < left.size(); ++k) out[left[k]] = made[k];
+    if (keep) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (size_t k = left.size() > kBoxKeep ? left.size() - kBoxKeep : 0; k < left.size(); ++k) {
+            if (std::any_of(boxes_.begin(), boxes_.end(), [&](const auto& b) { return b.first == want[k]; })) continue;
+            if (boxes_.size() >= kBoxKeep) boxes_.erase(boxes_.begin());
+            touch(made[k].get());
+            boxes_.emplace_back(want[k], made[k]);
+        }
+    }
+    return 1;
 }
 
 namespace {
@@ -967,7 +1020,7 @@ bool allOpaque(const std::vector<uint32_t>& px) {
 }
 }  // namespace
 
-bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast, const BoxGrid* box) {
+bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast, const BoxJob* box) {
     Document& doc = *doc_;
     const Dict* d = s_->dict;
     auto num = [&](const char* k, double def) { const Obj* o = d->get(k); return o ? doc.resolve(*o).num(def) : def; };
@@ -1005,7 +1058,6 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
         int comps = cs->comps;
         const int f = reduce ? denom : 1, fv = reduce && denomY > 0 ? denomY : f;  // across, and down the rows
         out.w = (w + f - 1) / f; out.h = (h + fv - 1) / fv; out.scale = 1.f / float(f);
-        if (box) out.w = box->nx, out.h = box->ny, out.scale = float(box->nx) / float(w);
         if (fv != f) rowFactor = fv;
         size_t rowBytes = (size_t(w) * comps * bpc + 7) / 8;
         if (w <= 0 || h <= 0 || (!streamed && raw.size() < rowBytes)) {
@@ -1102,114 +1154,33 @@ bool ImageEntry::decodeAt(int denom, ImageLevel& out, int denomY, uint32_t fast,
                 }
             }
         };
-        px.assign(size_t(out.w) * out.h, 0);
+        if (!box) px.assign(size_t(out.w) * out.h, 0);
         if (box) {
-            // Each device pixel the exact mean of the samples it covers: per source row, the sums over each device
-            // column's samples (those cut by its edges weighted by the part inside), added to the one or two device
-            // rows the source row falls in, by the part of it in each. Memory: the output, one row, a few sums.
-            const BoxGrid& g = *box;
-            const int nx = g.nx, ny = g.ny;
-            auto span = [](double a, double b, double lim, double& from, double& to) {
-                if (a > b) std::swap(a, b);
-                from = std::clamp(a, 0.0, lim), to = std::clamp(b, 0.0, lim);
-            };
-            const size_t unx = size_t(nx), uny = size_t(ny);
-            std::vector<int> cFirst(unx), cLast(unx);
-            std::vector<double> cHead(unx), cTail(unx), cLen(unx);
-            for (int i = 0; i < nx; ++i) {
-                double a, b;
-                span(g.ua * (g.x0 + i) + g.ue, g.ua * (g.x0 + i + 1) + g.ue, double(w), a, b);
-                cLen[size_t(i)] = b - a;
-                int s0 = std::min(int(std::floor(a)), w - 1), s1 = std::min(std::max(s0, int(std::ceil(b)) - 1), w - 1);
-                cFirst[size_t(i)] = s0, cLast[size_t(i)] = s1;
-                if (s0 == s1) cHead[size_t(i)] = b - a, cTail[size_t(i)] = 0;
-                else cHead[size_t(i)] = double(s0 + 1) - a, cTail[size_t(i)] = b - double(s1);
-            }
-            std::vector<int> order(uny);
-            std::vector<double> rLo(uny), rHi(uny);
-            for (int j = 0; j < ny; ++j) {
-                span(g.va * (g.y0 + j) + g.ve, g.va * (g.y0 + j + 1) + g.ve, double(h), rLo[size_t(j)], rHi[size_t(j)]);
-                order[size_t(j)] = j;
-            }
-            std::sort(order.begin(), order.end(), [&](int a, int b) { return rLo[size_t(a)] < rLo[size_t(b)]; });
-            constexpr int kRing = 4;  // device rows open at once: at most two, each over a sample row or more
-            std::vector<double> acc(size_t(kRing) * unx * 3, 0.0), rowSum(unx * 3);
-            std::vector<uint32_t> line(static_cast<size_t>(w));
-            size_t first = 0;  // in 'order': the first device row not yet written
-            int y = 0;
+            BoxSums sums(box->grids, box->out, w, h, box->rowBytes);
+            const bool direct = rgb8 && !keyed;  // the samples themselves; else converted
+            std::vector<uint32_t> line(direct ? 0 : static_cast<size_t>(w));
             auto addRow = [&](const uint8_t* r) {
-                const double y0 = y, y1 = y + 1.0;
-                if (first >= order.size() || rLo[size_t(order[first])] >= y1) return;
-                const uint8_t* q = r;  // 8-bit RGB: the samples themselves; else converted
-                const bool direct = rgb8 && !keyed;
-                if (!direct) convert(r, line.data());
-                auto ch = [&](int x, int c) -> double {
-                    return direct ? double(q[3 * x + c]) : double((line[size_t(x)] >> (8 * c)) & 0xff);
-                };
-                for (int i = 0; i < nx; ++i) {
-                    const int s0 = cFirst[size_t(i)], s1 = cLast[size_t(i)];
-                    uint32_t m0 = 0, m1 = 0, m2 = 0;  // the samples between the two cut ones, whole
-                    if (direct)
-                        for (const uint8_t* p = q + 3 * (s0 + 1), *e = q + 3 * s1; p < e; p += 3) m0 += p[0], m1 += p[1], m2 += p[2];
-                    else
-                        for (int x = s0 + 1; x < s1; ++x) {
-                            const uint32_t v = line[size_t(x)];
-                            m0 += v & 0xff, m1 += (v >> 8) & 0xff, m2 += (v >> 16) & 0xff;
-                        }
-                    const uint32_t mid[3] = {m0, m1, m2};
-                    for (int c = 0; c < 3; ++c) {
-                        double t = cHead[size_t(i)] * ch(s0, c);
-                        if (s1 > s0) t += double(mid[c]) + cTail[size_t(i)] * ch(s1, c);
-                        rowSum[size_t(i) * 3 + size_t(c)] = t;
-                    }
-                }
-                for (size_t k = first; k < order.size() && rLo[size_t(order[k])] < y1; ++k) {
-                    const int j = order[k];
-                    const double wgt = std::min(y1, rHi[size_t(j)]) - std::max(y0, rLo[size_t(j)]);
-                    if (wgt <= 0) continue;
-                    double* a = &acc[(k % kRing) * size_t(nx) * 3];
-                    for (size_t n = 0; n < size_t(nx) * 3; ++n) a[n] += wgt * rowSum[n];
-                }
-            };
-            auto finish = [&](double upTo) {  // writes the device rows whose samples all came
-                while (first < order.size() && rHi[size_t(order[first])] <= upTo) {
-                    const int j = order[first];
-                    double* a = &acc[(first % kRing) * size_t(nx) * 3];
-                    const double rl = rHi[size_t(j)] - rLo[size_t(j)];
-                    uint32_t* o = &px[size_t(j) * size_t(nx)];
-                    for (int i = 0; i < nx; ++i) {
-                        const double area = rl * cLen[size_t(i)];
-                        uint32_t v = 0xff000000u;
-                        for (int c = 0; c < 3; ++c)
-                            v |= uint32_t(std::clamp(area > 0 ? a[size_t(i) * 3 + size_t(c)] / area + 0.5 : 0.0, 0.0, 255.0)) << (8 * c);
-                        o[i] = v;
-                    }
-                    std::fill(a, a + size_t(nx) * 3, 0.0);
-                    ++first;
-                }
+                if (!sums.wants()) return sums.skip();
+                if (direct) return sums.add(r);
+                convert(r, line.data());
+                sums.add(line.data());
             };
             size_t got = 0;
             bool ok = streamed && doc.decodeRows(s_, rowBytes, [&](const uint8_t* r) {
                 addRow(r);
-                ++y;
-                finish(double(y));
-                return y < h && first < order.size();
+                return sums.row() < h && !sums.done();
             }, got, fast);
             if (!ok) {
                 if (raw.empty() && !doc.decode(s_, raw, true)) return false;
                 if (raw.size() < rowBytes) return false;
                 const int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));
-                for (int r = 0; r < rows && first < order.size(); ++r) {
-                    addRow(raw.data() + size_t(r) * rowBytes);
-                    ++y;
-                    finish(double(y));
-                }
+                for (int r = 0; r < rows && !sums.done(); ++r) addRow(raw.data() + size_t(r) * rowBytes);
                 std::vector<uint8_t>().swap(raw);
             } else if (got == 0) {
                 return false;
             }
-            finish(1e300);  // rows past the data (a short stream): what came
-            out.opaque = true;
+            sums.end();  // rows past the data (a short stream): what came
+            for (ImageLevel* l : box->out) l->opaque = true;
             return true;
         } else if (!reduce) {
             int rows = int(std::min<size_t>(size_t(h), raw.size() / rowBytes));

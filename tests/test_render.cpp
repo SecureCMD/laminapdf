@@ -1311,6 +1311,56 @@ TEST_CASE("render: groups blended point by point draw the same page every time, 
     }
 }
 
+TEST_CASE("render: paths that go over the same edges very many times draw as edge by edge") {
+    // Straight edges between a few points, 70,000 of them: lines across the page, and a walk on a coarse grid that
+    // comes back over its own edges and winds both ways. As fills and as clips, under both rules, each different edge
+    // drawn once with its count gives what the edges give one by one, but for what those round off. A path that does
+    // not repeat its edges, or has a curve, is drawn as ever.
+    const int n = kSlowBuild ? 66000 : 70000;
+    auto zigzag = [&](int step) {
+        std::string c = "0 0 m ";
+        for (int i = 0; i < n; ++i) c += std::to_string(i * step % 100) + (i & 1 ? " 100 l " : " 0 l ");
+        return c;
+    };
+    uint32_t seed = 99;
+    auto rnd = [&](uint32_t k) { seed = seed * 1664525u + 1013904223u; return int((seed >> 12) % k); };
+    std::string walk = "50 50 m ";
+    for (int i = 0, x = 50, y = 50; i < n; ++i) {
+        x = std::clamp(x + 7 * (rnd(3) - 1), 8, 92);
+        y = std::clamp(y + 7 * (rnd(3) - 1), 8, 92);
+        walk += std::to_string(x) + " " + std::to_string(y) + (i % 5000 == 4999 ? " m " : " l ");
+    }
+    std::string once = "0 0 m ";
+    for (int i = 0; i < n; ++i) once += std::to_string(rnd(100000) / 1000.0) + " " + std::to_string(rnd(100000) / 1000.0) + " l ";
+    struct Case { const char* name; std::string path; bool merged; };
+    const std::vector<Case> cases = {{"lines", zigzag(37), true},
+                                     {"walk", walk, true},
+                                     {"no repeats", once, false},
+                                     {"a curve", zigzag(37) + "10 10 20 90 90 20 c ", false}};
+    for (const Case& c : cases)
+        for (const char* op : {"h 1 0 0 rg f", "h 1 0 0 rg f*", "h W n 1 0 0 rg 0 0 100 100 re f", "h W* n 1 0 0 rg 0 0 100 100 re f"}) {
+            const std::string pdf = onePage(c.path + op);
+            RenderSetup off;
+            off.width = 150;
+            off.fastPaths = kFastAll & ~uint32_t(kFastRepeatedEdges);
+            const Rendered b = render(pdf, off);
+            CHECK_EQ(b.st.mergedFills, uint64_t(0));
+            for (int threads : {1, 4}) {
+                RenderSetup on = off;
+                on.fastPaths = kFastAll;
+                on.threads = threads;
+                const Rendered a = render(pdf, on);
+                const std::string what = std::string(c.name) + ", " + op + ", threads " + std::to_string(threads);
+                CHECK_MSG((a.st.mergedFills > 0) == c.merged, what + ": merged " + std::to_string(a.st.mergedFills));
+                if (!c.merged) CHECK_MSG(a.px == b.px, what);
+                int most = 0;
+                for (size_t i = 0; i < a.px.size(); ++i)
+                    most = std::max({most, std::abs(R(a.px[i]) - R(b.px[i])), std::abs(G(a.px[i]) - G(b.px[i])), std::abs(B(a.px[i]) - B(b.px[i]))});
+                CHECK_MSG(most <= 2, what + ": " + std::to_string(most) + " levels apart");
+            }
+        }
+}
+
 TEST_CASE("render: small forms held by copies of a larger one placed a little larger all get their tiles") {
     // A form of 60 small copies of a three-square form, too large for a tile itself, placed twice: at scale 1, and 3 % larger. The
     // two placements fall in one scale bin, but the small copies in them in two: each gets its tile, drawn once,
@@ -3335,6 +3385,106 @@ TEST_CASE("render: large lattice meshes draw the same with and without their fas
             CHECK_MSG(a.px.size() == b.px.size() && a.px == b.px, std::string(c.name) + ", threads " + std::to_string(threads));
             CHECK(a.pd.dropped == b.pd.dropped);
         }
+    }
+}
+
+TEST_CASE("render: large meshes decoded on several threads hold the same triangles") {
+    // Records with random flags and random points and colours, in every form a mesh is stored in: each must give,
+    // bit for bit, the triangles the general path makes of it, whole or cut short, up to the limit of a mesh.
+    uint32_t seed = 4711;
+    auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    struct Case {
+        const char* name;
+        int type, records, bpc, bpcomp, bpf, comps;
+        std::string space;
+        int freeOf;         // one record in this many starts anew (flag 0)
+        bool big = false;   // points all over the page: patches in many steps
+        bool cut = false;   // the data ends in the middle of a record
+        bool plain = false; // a stream that hardly compresses, read through the pipe
+    };
+    const std::string rgb = "/ColorSpace /DeviceRGB";
+    const std::string fn = rgb + " /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0.5 1] /N 1.7 >>";
+    const std::vector<Case> cases = {
+        {"triangles", 4, 5000, 16, 8, 8, 3, rgb, 9},
+        {"triangles, odd bits", 4, 5000, 13, 5, 2, 3, rgb, 50, false, true},
+        {"triangles by t", 4, 5000, 24, 16, 4, 1, fn, 7},
+        {"triangles, four inks", 4, 5000, 32, 8, 8, 4, "/ColorSpace /DeviceCMYK", 1000000},
+        {"triangles over the limit", 4, 2200000, 8, 4, 8, 1, "/ColorSpace /DeviceGray", 1000000},
+        {"triangles through the pipe", 4, 1500000, 16, 8, 8, 3, rgb, 9, false, true, true},
+        {"lattice", 5, 90 * 90, 16, 8, 0, 3, rgb, 1},
+        {"lattice, odd bits", 5, 90 * 90 + 31, 11, 3, 0, 4, "/ColorSpace /DeviceCMYK", 1, false, true},
+        {"lattice by t", 5, 90 * 90, 16, 16, 0, 1, fn, 1},
+        {"coons", 6, 1500, 16, 8, 8, 3, rgb, 6},
+        {"coons, odd bits", 6, 1500, 15, 7, 2, 3, rgb, 40, false, true},
+        {"coons, one chain", 6, 1500, 16, 8, 8, 4, "/ColorSpace /DeviceCMYK", 1000000},
+        {"tensor", 7, 1500, 32, 16, 4, 3, rgb, 6},
+        {"tensor by t", 7, 1500, 16, 8, 8, 1, fn, 3, false, true},
+        {"tensor over the limit", 7, 2600, 16, 8, 8, 3, rgb, 5, true},
+        {"tensor through the pipe", 7, 150000, 32, 8, 8, 3, rgb, 9, false, false, true},
+    };
+    for (const Case& c : cases) {
+        std::string d;
+        uint64_t acc = 0;
+        int have = 0;
+        auto put = [&](uint32_t v, int bits) {
+            for (int i = bits - 1; i >= 0; --i) {
+                acc = acc << 1 | ((v >> i) & 1);
+                if (++have == 8) d += char(acc & 255), have = 0;
+            }
+        };
+        auto any = [&](int bits) { put(rnd() ^ (rnd() << 16), bits); };
+        // Points: near one that wanders (small patches), or anywhere.
+        const double top = double((uint64_t(1) << c.bpc) - 1);
+        double cx = 0.5, cy = 0.5;
+        auto point = [&] {
+            if (c.plain && c.bpc == 32) {  // small patches, all but the top byte noise
+                put(uint32_t(cx * 4e9) + rnd(), 32);
+                put(uint32_t(cy * 4e9) + rnd(), 32);
+                return;
+            }
+            if (c.big || c.plain) { any(c.bpc); any(c.bpc); return; }
+            put(uint32_t(std::clamp(cx + (rnd() % 1000) * 4e-5, 0.0, 1.0) * top), c.bpc);
+            put(uint32_t(std::clamp(cy + (rnd() % 1000) * 4e-5, 0.0, 1.0) * top), c.bpc);
+        };
+        for (int k = 0; k < c.records; ++k) {
+            cx = (rnd() % 1000) / 1000.0, cy = (rnd() % 1000) / 1000.0;
+            const int f = k == 0 || int(rnd() % uint32_t(c.freeOf)) == 0 ? 0 : 1 + int(rnd() % (c.type == 4 ? 2 : 3));
+            if (c.type != 5) put(uint32_t(f), c.bpf);
+            const int points = c.type <= 5 ? 1 : (f ? 8 : 12) + (c.type == 7 ? 4 : 0), colours = c.type <= 5 ? 1 : f ? 2 : 4;
+            for (int i = 0; i < points; ++i) point();
+            for (int i = 0; i < colours * c.comps; ++i) any(c.bpcomp);
+            while (c.type == 4 && have) put(0, 1);
+        }
+        while (have) put(0, 1);
+        if (c.cut) d.resize(d.size() - 3);
+        std::string dict = "/ShadingType " + std::to_string(c.type) + " " + c.space + " /BitsPerCoordinate " + std::to_string(c.bpc) +
+                           " /BitsPerComponent " + std::to_string(c.bpcomp) + " /Decode [0 100 0 100";
+        for (int i = 0; i < c.comps; ++i) dict += " 0 1";
+        dict += "]";
+        if (c.type == 5) dict += " /VerticesPerRow 90";
+        else dict += " /BitsPerFlag " + std::to_string(c.bpf);
+        const std::string z = zlibCompress(d);
+        if (c.plain) CHECK(z.size() >= (size_t(8) << 20));
+        const std::string pdf = onePage("/Sh0 sh", "/Shading << /Sh0 5 0 R >>", "", {streamObj(dict + " /Filter /FlateDecode", z)});
+        RenderSetup on, off;
+        on.width = off.width = 40;
+        off.fastPaths = kFastAll & ~uint32_t(kFastMeshSplit);
+        const Rendered a = render(pdf, on), b = render(pdf, off);
+        CHECK_EQ(b.pd.st.splitMeshes, uint64_t(0));
+        if (ThreadLimit::threads(8) > 1) CHECK_MSG(a.pd.st.splitMeshes == 1, std::string(c.name) + ": not split");
+        CHECK_EQ(a.pd.dropped, b.pd.dropped);
+        CHECK_EQ(a.pd.shadings.size(), size_t(1));
+        CHECK_EQ(b.pd.shadings.size(), size_t(1));
+        if (a.pd.shadings.size() != 1 || b.pd.shadings.size() != 1) continue;
+        const Shading &s = a.pd.shadings[0], &t = b.pd.shadings[0];
+        CHECK_MSG(!t.tri.empty() || !t.lattice.empty(), std::string(c.name) + ": nothing to compare");
+        CHECK_MSG(s.tri == t.tri && s.triC == t.triC && s.triT == t.triT, std::string(c.name) + ": triangles differ");
+        bool same = s.lattice.size() == t.lattice.size() && std::equal(s.latBox, s.latBox + 4, t.latBox);
+        for (size_t i = 0; same && i < s.lattice.size(); ++i)
+            same = s.lattice[i].w == t.lattice[i].w && s.lattice[i].h == t.lattice[i].h && s.lattice[i].xy == t.lattice[i].xy &&
+                   s.lattice[i].c == t.lattice[i].c && s.lattice[i].t == t.lattice[i].t;
+        CHECK_MSG(same, std::string(c.name) + ": lattice differs");
+        CHECK_MSG(a.px == b.px, std::string(c.name) + ": pixels differ");
     }
 }
 

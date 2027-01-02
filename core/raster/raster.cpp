@@ -20,6 +20,7 @@
 #include "fastpath/fast_clip_chain.h"
 #include "fastpath/fast_clip_rings.h"
 #include "fastpath/fast_dot_cloud.h"
+#include "fastpath/fast_edges.h"
 #include "fastpath/fast_mark_union.h"
 #include "fastpath/fast_needles.h"
 #include "fastpath/fast_paths.h"
@@ -455,6 +456,18 @@ struct NeedleShare {
         const Cmd* c;
         Mat m;
         std::shared_ptr<const NeedleSet> s;  // null: the path does not fit
+    };
+    std::mutex mu;
+    std::vector<Entry> entries;
+};
+
+// Edges of paths that go over the same few (fast path kFastRepeatedEdges), merged once for all the bands of a page.
+struct EdgeShare {
+    static constexpr size_t kMax = 4;
+    struct Entry {
+        const DL* d;
+        const Cmd* c;
+        std::shared_ptr<const std::vector<MergedEdge>> e;  // null: the path does not fit
     };
     std::mutex mu;
     std::vector<Entry> entries;
@@ -1035,7 +1048,40 @@ private:
         }
     }
 
+    // Fast path kFastRepeatedEdges (fast_edges.h): the edges of a path that repeats them; null when it does not.
+    std::shared_ptr<const std::vector<MergedEdge>> mergedEdges(const DL& d, const Cmd& c, const Mat& M) {
+        if (!(opt_.fastPaths & kFastRepeatedEdges) || !edgeShare_ || c.b < edges::kMinVerbs || sampling_) return nullptr;
+        std::lock_guard<std::mutex> lk(edgeShare_->mu);
+        for (const EdgeShare::Entry& e : edgeShare_->entries)
+            if (e.d == &d && e.c == &c) return e.e;
+        const PathData pd = pathOf(d, c, M, -1.f);  // the whole path
+        auto v = std::make_shared<std::vector<MergedEdge>>();
+        std::shared_ptr<const std::vector<MergedEdge>> r;
+        if (edges::merge(pd.verbs, pd.nv, pd.pts, (c.flags & kChunked) != 0, *v)) r = std::move(v);
+        if (edgeShare_->entries.size() >= EdgeShare::kMax) edgeShare_->entries.erase(edgeShare_->entries.begin());
+        edgeShare_->entries.push_back({&d, &c, r});
+        return r;
+    }
+    // Each edge once, with its weight: lineRaw() takes it for as many edges as it stands for.
+    void emitMerged(const std::shared_ptr<const std::vector<MergedEdge>>& v, const Mat& M) {
+        if (capture_) dMerged_ = v;
+        st.mergedFills++;
+        for (const MergedEdge& e : *v) {
+            place_ = uint32_t(&e - v->data());
+            const Pt a = xf(M, e.ax, e.ay), b = xf(M, e.bx, e.by);
+            net_ = e.net;
+            uses_ = e.uses;
+            line(a.x, a.y, b.x, b.y);
+        }
+        net_ = 1;
+        uses_ = 0;
+    }
+    uint32_t place_ = 0;  // of the merged edge at hand
+    int32_t net_ = 1;     // the edge at hand counts as this many (fewer than none: the other way)
+    uint32_t uses_ = 0;   // and was run this many times either way; 0: an edge like any other
+
     void emitFill(const DL& d, const Cmd& c, const Mat& M) {
+        if (const auto v = mergedEdges(d, c, M)) return emitMerged(v, M);
         PathData pd = pathOf(d, c, M, 1.f);
         if (thinFull_ && thinFill(pd, M)) return;
         // The box holds every point, control points too (so every flattened one), unless it was clamped.
@@ -1108,9 +1154,18 @@ private:
         float x, dx;
         uint32_t s0 : 10, skip : 10, n : 11, up : 1;
     };
+    struct MEdge : DEdge {  // a merged edge
+        uint32_t place;  // among them
+    };
     static constexpr int kDenseMaxRows = kDecideRows;  // a band within one block
     static_assert(kDecideRows * kSparseLines + 2 < 1024 && sizeof(DEdge) == 12);
     std::vector<DEdge> dEdges_;
+    std::vector<MEdge> mEdges_;  // these instead, when they are merged edges
+    std::shared_ptr<const std::vector<MergedEdge>> dMerged_;  // what those stand for
+    struct Cross {
+        uint32_t x, down, up;  // the edges there that wind each way
+    };
+    std::vector<Cross> dCross_;  // where merged edges cross a sample line
     std::vector<float> dV_;
     std::vector<uint32_t> dU_, dK_, dKs_, dCnt_;
     std::vector<uint8_t> dFlag_;
@@ -1147,10 +1202,15 @@ private:
     enum Capture : uint8_t { kNoCapture, kCount, kStore, kStoreOnly, kMeasure };
     Capture capture_ = kNoCapture;
     double capLo_ = 0, capHi_ = 0, capDy_ = 0;
+    void dropEdges() {
+        dEdges_.clear();
+        mEdges_.clear();
+        dMerged_.reset();
+    }
     void startCapture(uint32_t verbs, Capture mode = kCount) {
         capture_ = (verbs >= kDenseMinVerbs || opposite_ || forceDense_) && W_ < (1 << (30 - kDenseShift)) ? mode : kNoCapture;
         dExtra_ = opposite_ ? 1 : 0;
-        dEdges_.clear();
+        dropEdges();
         capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
     }
     // Whether the captured edges cross pixel rows often enough for overlaps to matter.
@@ -1166,17 +1226,18 @@ private:
     }
 
     // Orders dEdges_ by first line, in place (a counting sort over the band's lines, by cycles).
-    void sortByLine() {
+    template <class Edge>
+    void sortByLine(std::vector<Edge>& edges) {
         const size_t nb = size_t(H_) * size_t(dLines_) + 2 * size_t(dExtra_) + 1;
         dCnt_.assign(nb + 1, 0u);
-        for (const DEdge& e : dEdges_) dCnt_[size_t(e.s0) + 1]++;
+        for (const Edge& e : edges) dCnt_[size_t(e.s0) + 1]++;
         for (size_t i = 1; i <= nb; ++i) dCnt_[i] += dCnt_[i - 1];
         dK_.assign(dCnt_.begin(), dCnt_.begin() + ptrdiff_t(nb));  // next free slot of each line
-        DEdge* E = dEdges_.data();
+        Edge* E = edges.data();
         for (size_t b = 0; b < nb; ++b) {
             const uint32_t end = dCnt_[b + 1];
             for (uint32_t& i = dK_[b]; i < end;) {
-                DEdge e = E[i];
+                Edge e = E[i];
                 if (e.s0 == b) { ++i; continue; }
                 do {  // carry e to its line's next slot, picking up what was there
                     std::swap(e, E[dK_[e.s0]++]);
@@ -1192,14 +1253,15 @@ private:
         const bool dense = store && (denseKnown_ >= 0 ? denseKnown_ == 1 : captureDense());
         denseKnown_ = -1;
         capture_ = kNoCapture;
-        if (!dense) { dEdges_.clear(); dExtra_ = 0; return; }
+        if (!dense) { dropEdges(); dExtra_ = 0; return; }
         const int r0 = std::max(rmin_, 0), r1 = std::min(rmax_, H_ - 1);
-        if (r1 < r0) { dEdges_.clear(); dExtra_ = 0; return; }  // the block's decision, nothing in this band
+        if (r1 < r0) { dropEdges(); dExtra_ = 0; return; }  // the block's decision, nothing in this band
         st.denseFills++;
         // Rows sampled: the touched ones, and with dExtra_ the line nearest the band in the rows beyond it.
         const int ra = r0 == 0 ? -dExtra_ : r0, rb = r1 == H_ - 1 ? r1 + dExtra_ : r1;
 
-        sortByLine();
+        if (dMerged_) sortByLine(mEdges_);
+        else sortByLine(dEdges_);
         const int W = W_;
         const size_t rowLen = size_t(W) + 1, nrows = size_t(rb - ra + 1);
         dU_.assign(rowLen * nrows, 0u);
@@ -1222,29 +1284,42 @@ private:
             const int k0 = r < 0 ? dLines_ - 1 : 0, k1 = r >= H_ ? 1 : dLines_;
             for (int k = k0; k < k1; ++k) {
                 const int sl = r * dLines_ + k + dExtra_;
-                DEdge* E = dEdges_.data();
-                while (next < dEdges_.size() && E[next].s0 <= sl) E[nlive++] = E[next++];
                 // Live edges stay in place, in order; their crossings become keys, counted for every radix digit.
                 std::fill(dCnt_.begin(), dCnt_.end(), 0u);
                 uint32_t* cnt = dCnt_.data();
-                dK_.resize(nlive);
-                uint32_t* keys = dK_.data();
                 size_t live = 0;
-                for (size_t i = 0; i < nlive; ++i) {
-                    const DEdge e = E[i];
-                    const int ds = sl - int(e.s0);
-                    if (ds >= int(e.n)) continue;
-                    E[live] = e;
-                    const float x = std::clamp(e.x + float(ds + int(e.skip)) * e.dx, 0.f, xmax);
-                    const uint32_t key = uint32_t(x * fix) << 1 | uint32_t(e.up);
-                    keys[live++] = key;
-                    for (int p = 0; p < passes; ++p) cnt[(size_t(p) << digit) + ((key >> (p * digit)) & dmask)]++;
+                auto scan = [&](auto& edges, auto&& start, auto&& put) {
+                    auto* E = edges.data();
+                    while (next < edges.size() && E[next].s0 <= sl) E[nlive++] = E[next++];
+                    start();
+                    for (size_t i = 0; i < nlive; ++i) {
+                        const auto e = E[i];
+                        const int ds = sl - int(e.s0);
+                        if (ds >= int(e.n)) continue;
+                        E[live] = e;
+                        put(uint32_t(std::clamp(e.x + float(ds + int(e.skip)) * e.dx, 0.f, xmax) * fix), e, live++);
+                    }
+                };
+                if (dMerged_) {
+                    scan(mEdges_, [&] { dCross_.clear(); }, [&](uint32_t x, const MEdge& e, size_t) {
+                        const MergedEdge& m = (*dMerged_)[e.place];
+                        const uint32_t with = uint32_t((int64_t(m.uses) + m.net) / 2), against = m.uses - with;
+                        dCross_.push_back(e.up ? Cross{x, against, with} : Cross{x, with, against});
+                    });
+                } else {
+                    uint32_t* keys = nullptr;
+                    scan(dEdges_, [&] { dK_.resize(nlive); keys = dK_.data(); }, [&](uint32_t x, const DEdge& e, size_t at) {
+                        const uint32_t key = x << 1 | uint32_t(e.up);
+                        keys[at] = key;
+                        for (int p = 0; p < passes; ++p) cnt[(size_t(p) << digit) + ((key >> (p * digit)) & dmask)]++;
+                    });
                 }
                 nlive = live;
                 dK_.resize(live);
                 if (!live) continue;
                 dKs_.resize(live);
-                for (int p = 0; p < passes; ++p) {  // LSD radix sort; the result ends in dK_
+                if (dMerged_) std::sort(dCross_.begin(), dCross_.end(), [](const Cross& a, const Cross& b) { return a.x < b.x; });
+                for (int p = 0; p < passes && !dMerged_; ++p) {  // LSD radix sort; the result ends in dK_
                     uint32_t* c = cnt + (size_t(p) << digit);
                     uint32_t sum = 0;
                     for (uint32_t i = 0; i <= dmask; ++i) { const uint32_t t = c[i]; c[i] = sum; sum += t; }
@@ -1259,8 +1334,7 @@ private:
                 uint32_t pos = 0;
                 uint8_t f = 0;
                 uint32_t in = 0, aw = 0;  // in: all ones where the rule holds
-                for (uint32_t key : dK_) {
-                    const uint32_t x = key >> 1;
+                auto cross = [&](uint32_t x, int by) {
                     const uint32_t pa = pos >> kDenseShift, pb = x > pos ? (x - 1) >> kDenseShift : pa;
                     if (pa == pb) {  // the usual case: no branch on the winding
                         const uint32_t len = x - pos;
@@ -1271,11 +1345,29 @@ private:
                         coverSpan(pos, x, in, aw, f);
                     }
                     pos = x;
-                    w += (key & 1) ? 1 : -1;
+                    w += by;
                     aw = uint32_t(w < 0 ? -w : w);
                     f = uint8_t((w > 0 ? 1 : 0) | (w < 0 ? 2 : 0) | (aw >= 2 ? 4 : 0));
                     in = (eo ? (w & 1) != 0 : w != 0) ? ~0u : 0u;
-                }
+                };
+                if (dMerged_) {
+                    for (size_t i = 0; i < dCross_.size();) {
+                        // Edges at one place cross one by one, those that wind down first: the pixel is flagged with
+                        // every winding on the way, as when each edge is there itself.
+                        const uint32_t x = dCross_[i].x;
+                        int64_t down = 0, up = 0;
+                        for (; i < dCross_.size() && dCross_[i].x == x; ++i) down += dCross_[i].down, up += dCross_[i].up;
+                        const int64_t before = w, low = before - down, after = low + up;
+                        cross(x, int(up - down));
+                        // On the way: before - 1 .. low, then low + 1 .. after - 1 (what it ends at shows by itself).
+                        if (down + up > 1) {
+                            const int64_t hi = std::max(down ? before - 1 : low + 1, up > 1 || !down ? after - 1 : low);
+                            const int64_t lo = down ? low : low + 1;
+                            F[x >> kDenseShift] |= uint8_t((hi > 0 ? 1 : 0) | (lo < 0 ? 2 : 0) | (hi >= 2 || lo <= -2 ? 4 : 0));
+                        }
+                    }
+                } else
+                    for (uint32_t key : dK_) cross(key >> 1, (key & 1) ? 1 : -1);
                 const uint32_t end = uint32_t(W) << kDenseShift;
                 if (w != 0 && pos < end) coverSpan(pos, end, in, aw, f);
             }
@@ -1840,7 +1932,7 @@ private:
         Y0_ = blockY0(); Y1_ = blockY1(); H_ = Y1_ - Y0_;
         rmin_ = H_; rmax_ = -1;
         capture_ = kMeasure;
-        dEdges_.clear();
+        dropEdges();
         capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
         emit();
         const bool dense = captureDense(least);
@@ -1920,7 +2012,7 @@ private:
         H_ = Y1_ - Y0_;
         rmin_ = H_; rmax_ = -1;
         capture_ = kMeasure;
-        dEdges_.clear();
+        dropEdges();
         capLo_ = 1e30; capHi_ = -1e30; capDy_ = 0;
         emit();
         bool dense = false;
@@ -3652,7 +3744,7 @@ private:
             const bool samplingWas = sampling_;
             sampling_ = smp;
             ClipLog *hit = nullptr, *rec = nullptr;
-            if (!smp && cl.c->b >= kDenseMinVerbs) clipLog(cl, sx0, sx1, sr0, sr1, &hit, &rec);
+            if (!smp && cl.c->b >= kDenseMinVerbs && !mergedEdges(*cl.d, *cl.c, cl.M)) clipLog(cl, sx0, sx1, sr0, sr1, &hit, &rec);
             bool eo = (cl.c->flags & kClipEvenOdd) != 0;
             if (!hit && (cl.c->flags & kClipOpposite)) {  // the seams between its pieces closed as in a fill
                 opposite_ = true;
@@ -4345,11 +4437,24 @@ private:
         lineRaw(x0, y0, x1, y1);
     }
 
+    // A row that takes everything added to it a number of times over (see pieceInto).
+    struct Times {
+        double* row;
+        double n;
+        struct Cell {
+            double& v;
+            double n;
+            void operator+=(float d) const { v += n * double(d); }
+        };
+        Cell operator[](int i) const { return {row[i], n}; }
+        void operator-=(int off) { row -= off; }
+    };
+
     // Signed-area contribution of an edge piece crossing one row from x to xn, with d = signed height, into
     // row (x clamped to [lo, hi]; column x is row[x - off]); a..b: the columns written. The increments are
     // floats whatever the row holds (a double row: see rowPiece).
-    template <class T>
-    static LEYENDA_ALWAYS_INLINE void pieceInto(T* row, int off, float lo, float hi, float x, float xn, float d,
+    template <class Row>
+    static LEYENDA_ALWAYS_INLINE void pieceInto(Row row, int off, float lo, float hi, float x, float xn, float d,
                                                 int& a, int& b) {
         float xa = std::clamp(std::min(x, xn), lo, hi), xb = std::clamp(std::max(x, xn), lo, hi);
         const int xai = floorInt(xa), xbi = ceilInt(xb);
@@ -4485,12 +4590,13 @@ private:
                 e.skip = uint32_t(s0 + top - g0) & 1023u;
                 e.n = uint32_t(s1 - s0) & 2047u;
                 e.up = dir > 0 ? 1u : 0u;
-                dEdges_.push_back(e);
+                if (uses_) mEdges_.push_back({e, place_});
+                else dEdges_.push_back(e);
             }
         }
         if (ys >= ye) return;
         if (capture_) {
-            capDy_ += ye - ys;
+            capDy_ += uses_ ? double(ye - ys) * uses_ : double(ye - ys);
             capLo_ = std::min<double>(capLo_, std::min(x0, x1));
             capHi_ = std::max<double>(capHi_, std::max(x0, x1));
             if (capture_ == kStoreOnly) return;
@@ -4501,6 +4607,16 @@ private:
         rmax_ = std::max(rmax_, r1);
         if (capture_ == kMeasure) return;
         if (sampling_) sampleEdge(x0, y0, x1, y1, ys, ye, dir);
+        if (uses_) [[unlikely]] {
+            if (net_ == 0) return;
+            // What the edge adds to each cell, times its count, in doubles: what adding it that often comes to there.
+            eachRow(x0, y0, x1, y1, ys, ye, [&](int iy, float x, float xn, float h) {
+                int a, b;
+                pieceInto(Times{deepRow(iy - Y0_), double(net_)}, 0, 0.f, float(W_), x, xn, h * dir, a, b);
+                mark(iy - Y0_, a, b);
+            });
+            return;
+        }
         eachRow(x0, y0, x1, y1, ys, ye, [&](int iy, float x, float xn, float h) { rowPiece(iy - Y0_, x, xn, h * dir); });
     }
 
@@ -9118,6 +9234,7 @@ private:
 public:
     LatShare* latShare_ = nullptr;  // set by rasterize: lattice vertices shared across its bands
     BoxPlan* boxPlan_ = nullptr;
+    EdgeShare* edgeShare_ = nullptr;  // set by rasterize: paths that repeat their edges (mergedEdges)
     NeedleShare* needleShare_ = nullptr;  // set by rasterize: needles of crossing-path fills (needleFill)
     DenseShare* denseShare_ = nullptr;  // set by rasterize: thin strokes' density, decided once for its bands
     StrokeLatShare* strokeLatShare_ = nullptr;  // set by rasterize: stroke lattices shared across its bands
@@ -9748,6 +9865,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
     std::vector<RasterStats> sts(static_cast<size_t>(T));
     LatShare latShare;
     NeedleShare needleShare;
+    EdgeShare edgeShare;
     DenseShare denseShare;
     StrokeLatShare strokeLatShare;
     ThinDenShare thinDen;
@@ -9777,6 +9895,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
         band.latShare_ = &latShare;
         band.boxPlan_ = &boxPlan;
         band.needleShare_ = &needleShare;
+        band.edgeShare_ = &edgeShare;
         band.denseShare_ = &denseShare;
         band.strokeLatShare_ = &strokeLatShare;
         band.thinDen_ = &thinDen;
@@ -9815,6 +9934,7 @@ static void rasterizeImpl(const PageDL& pd, const Viewport& vp, uint32_t* pixels
             st->imagePasses += s.imagePasses;
             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->fastPointGroups += s.fastPointGroups;
             st->needleFills += s.needleFills;
+            st->mergedFills += s.mergedFills;
             st->dropped |= s.dropped;
             for (int k = 0; k < 5; ++k) st->exactCells[k] += s.exactCells[k];
             st->exactSkipped += s.exactSkipped;

@@ -26,6 +26,7 @@
 #include "fastpath/fast_point_quadrature.h"
 #include "fastpath/stroke_lattice.h"
 #include "fastpath/strip_runs.h"
+#include "cpu/big_stack.h"
 #include "cpu/per_thread.h"
 #include "cpu/thread_limit.h"
 #include "gpu/gpu.h"
@@ -4953,9 +4954,29 @@ private:
         const double kx = std::hypot(dev.a, dev.b), ky = std::hypot(dev.c, dev.d);  // device px per pattern unit
         const double ax = std::fabs(S.xstep), ay = std::fabs(S.ystep);
         if (!(kx > 0) || !(ky > 0)) return nullptr;
-        if (stackSpent()) {  // tiles in tiles in tiles...: stop well before the thread's stack ends
-            st.dropped |= kDropPatternDepth;
-            return nullptr;
+        if (stackSpent()) {  // tiles in tiles in tiles...: on a large stack well before the thread's ends
+            struct Deep {
+                Band* band;
+                const Shading& S;
+                uint16_t ref;
+                const Mat& dev;
+                const Tile* tile = nullptr;
+                std::exception_ptr err = nullptr;
+            } deep{this, S, ref, dev};
+            const char* const top = stackTop_;
+            const ptrdiff_t budget = stackBudget_;
+            const bool ran = budget == kStackBudget && runOnLargeStack(kDeepStack, [](void* arg) {
+                Deep& w = *static_cast<Deep*>(arg);
+                w.band->stackTop_ = stackHere();
+                w.band->stackBudget_ = kDeepStack / 2;
+                try { w.tile = w.band->tileFor(w.S, w.ref, w.dev); }
+                catch (...) { w.err = std::current_exception(); }
+            }, &deep);
+            stackTop_ = top;
+            stackBudget_ = budget;
+            if (deep.err) std::rethrow_exception(deep.err);
+            if (!ran) st.dropped |= kDropPatternDepth;
+            return deep.tile;
         }
         if (std::max(ax * kx, ay * ky) > kDirectAbove && directFits(S, dev)) return directTile(S, ref, dev);
         Band& owner = cacheOwner();
@@ -5258,6 +5279,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &owner;
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         tb->filterSS_ = filterSS_;
         if (tileSS_ != 1) {  // inside a finer tile
             tb->vpx_ = vpx_;
@@ -5629,6 +5651,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         tb->vpx_ = float(t.k / scale);
         // Copies this small make a texture, as pattern cells do: a thin line widened to a pixel in each of
         // them would cover the whole area, so thin lines keep their true coverage. Larger ones are drawn as
@@ -5710,6 +5733,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         if (average || exact) tb->thinFull_ = false;
         tb->avgMode_ = average;
         // A finer tile: thin lines drawn a pixel wide keep the device pixel's width; with their true coverage
@@ -6668,6 +6692,7 @@ private:
         tb->tileDepth_ = tileDepth_ + 1;
         tb->root_ = &cacheOwner();
         tb->stackTop_ = stackTop_;
+        tb->stackBudget_ = stackBudget_;
         tb->vpx_ = float(texPerPx);
         tb->thinFull_ = false;
         tb->pointTex_ = true;
@@ -7689,7 +7714,7 @@ private:
     std::vector<std::vector<uint8_t>> shBufs_;
     std::vector<int8_t> blendIn_;
     int tileDepth_ = 0;
-    static constexpr int kMaxTileDepth = 64;
+    static constexpr int kMaxTileDepth = 256;
     int64_t nestedPx_ = 0;  // pixels of the tiles drawn two or more levels down, for this band
     static constexpr int64_t kNestedPx = int64_t(1) << 24;
     static constexpr int kTileSS = 6;                // rotated / sheared tiles: samples per device px side
@@ -8529,8 +8554,10 @@ private:
     float vpx_ = 1.f;  // band pixels per device pixel, for the policies stated in pixels (tiles for averages)
     bool avgMode_ = false;                      // drawing a cell to average it: nested patterns by their average
     static constexpr ptrdiff_t kStackBudget = 256 * 1024;  // of the stack below stackTop_ that tiles may use
+    static constexpr ptrdiff_t kDeepStack = 64 * 1024 * 1024;  // of the stack for tiles nested past that
+    ptrdiff_t stackBudget_ = kStackBudget;
     bool stackSpent() const {
-        return stackTop_ && stackTop_ - stackHere() > kStackBudget;  // the stack grows down on every target
+        return stackTop_ && stackTop_ - stackHere() > stackBudget_;  // the stack grows down on every target
     }
     std::map<uint32_t, uint32_t> avg_;          // average colour per tiling pattern (cacheRef)
     // device-space vertices of the lattice level last used by meshBuffer

@@ -2612,7 +2612,7 @@ std::string nestedPage(Nest kind, int n) {
 TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a small stack") {
     // 512 KB: what a secondary thread has on macOS. Larger frames get a larger stack.
     const size_t stack = RELEASE_FRAMES ? size_t(512) << 10 : size_t(16) << 20;
-    constexpr uint32_t kGroup = LP_DROP_GROUP_DEPTH, kPattern = LP_DROP_PATTERN_DEPTH;
+    constexpr uint32_t kGroup = LP_DROP_GROUP_DEPTH;
     struct Case {
         Nest kind;
         uint32_t dropped;  // what is reported dropped, with strict deep nesting and without
@@ -2620,7 +2620,7 @@ TEST_CASE("c api: deep nesting of every kind loads and draws on a thread with a 
     const Case cases[] = {
         {Nest::Form, 0},          {Nest::Alpha, kGroup}, {Nest::Isolated, kGroup}, {Nest::Knockout, kGroup},
         {Nest::Multiply, kGroup}, {Nest::Darken, kGroup}, {Nest::Hue, kGroup},     {Nest::SoftMask, kGroup},
-        {Nest::Mix, kGroup},      {Nest::Clip, 0},       {Nest::Type3, 0},         {Nest::Pattern, kPattern},
+        {Nest::Mix, kGroup},      {Nest::Clip, 0},       {Nest::Type3, 0},         {Nest::Pattern, 0},
     };
     struct Run {
         lp_document* doc;
